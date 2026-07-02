@@ -1,19 +1,21 @@
 # Calibration constants and functions for HESS signals
 
 # Coefficients
-COEFF_ISC = -0.009107293454962
+# ISC, VBUS and VSC recalibrated 2026-07-02 against reference measurements
+# (see boost-fw/"Measurement errors.txt"). Values match the fixed-point
+# constants used by the FPGA scalers exactly:
+#   COEFF  = gain_int / 2**20  (per ADC count)
+#   OFFSET = offset_int / 2**20
+COEFF_ISC = 16 * -537 / 2**20     # -8.1940e-3 A/count
 COEFF_IBAT = -0.008971907544623
-COEFF_VBUS = 0.021136390543381
-COEFF_VSC = 0.007465131795654
+COEFF_VBUS = 8 * 2651 / 2**20     # 2.0226e-2 V/count
+COEFF_VSC = 2 * 3865 / 2**20      # 7.3719e-3 V/count
 
 # Offsets
-OFFSET_ISC = 18.983079680355484 + 0.2
+OFFSET_ISC = 18161527 / 2**20     # +17.32018 A
 OFFSET_IBAT = 18.733570241497013 + 0.275
-OFFSET_VBUS = 0.078517163987334
-OFFSET_VSC = -0.254899031191860
-
-# Scaling factor for VBUS streaming
-SCALE_VBUS = 46.5 / 48.0
+OFFSET_VBUS = 1935737 / 2**20     # +1.84606 V
+OFFSET_VSC = 473560 / 2**20       # +0.45162 V
 
 def conv_isc(dato: float) -> float:
     """Convert raw value to Short Circuit current (Isc) in Amperes."""
@@ -24,8 +26,8 @@ def conv_ibat(dato: float) -> float:
     return COEFF_IBAT * float(dato) + OFFSET_IBAT
 
 def conv_vbus(dato: float) -> float:
-    """Convert raw value to Bus voltage (Vbus) in Volts (with scaling factor)."""
-    return COEFF_VBUS * float(dato) * SCALE_VBUS + OFFSET_VBUS
+    """Convert raw value to Bus voltage (Vbus) in Volts."""
+    return COEFF_VBUS * float(dato) + OFFSET_VBUS
 
 def conv_vsc(dato: float) -> float:
     """Convert raw value to Supercapacitor voltage (Vsc) in Volts."""
