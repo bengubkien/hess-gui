@@ -6,15 +6,15 @@
 # constants used by the FPGA scalers exactly:
 #   COEFF  = gain_int / 2**20  (per ADC count)
 #   OFFSET = offset_int / 2**20
-COEFF_ISC = 16 * -537 / 2**20     # -8.1940e-3 A/count
+COEFF_ISC = 16 * -591 / 2**20     # -9.0179e-3 A/count (recalibrated 2026-08-18)
 COEFF_IBAT = -0.008971907544623
-COEFF_VBUS = 8 * 2692 / 2**20     # 2.0538e-2 V/count (recalibrated 2026-07-04)
+COEFF_VBUS = 8 * 2756 / 2**20     # 2.1027e-2 V/count (recalibrated 2026-08-18)
 COEFF_VSC = 2 * 3865 / 2**20      # 7.3719e-3 V/count
 
 # Offsets
-OFFSET_ISC = 18161527 / 2**20     # +17.32018 A
+OFFSET_ISC = 19994879 / 2**20     # +19.06860 A (recalibrated 2026-08-18)
 OFFSET_IBAT = 18.733570241497013 + 0.275
-OFFSET_VBUS = 891129 / 2**20      # +0.84985 V (recalibrated 2026-07-04)
+OFFSET_VBUS = -354180 / 2**20     # -0.33777 V (recalibrated 2026-08-18)
 OFFSET_VSC = 473560 / 2**20       # +0.45162 V
 
 def conv_isc(dato: float) -> float:
