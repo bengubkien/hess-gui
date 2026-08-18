@@ -4,29 +4,85 @@ Use this to collect calibration data: the numbers printed here are exactly
 what the FPGA sampled, independent of whatever version of calibration.py
 this machine happens to have checked out.
 
-    python -m tools.raw_counts COM3
+    python -m tools.raw_counts                  # auto-detect the port
+    python -m tools.raw_counts /dev/ttyUSB0     # Linux, explicit
+    python -m tools.raw_counts COM3             # Windows, explicit
+    python -m tools.raw_counts 50               # auto-detect, 50 samples
+    python -m tools.raw_counts COM3 50          # port + sample count
 
 Column order is physical: I_sc, I_bat, V_bus, V_sc.
 """
+import platform
 import sys
 from struct import pack
+
+from serial import SerialException
+from serial.tools import list_ports
+
 from interfaz.serial_protocol.protocol import HessSerialPort
 
-CMD = 7                                    # KLV_all
+CMD = 7                                     # KLV_all
 NAMES = ["I_sc", "I_bat", "V_bus", "V_sc"]  # payload order for key 7
 
-def main():
-    port = sys.argv[1] if len(sys.argv) > 1 else "COM3"
-    n = int(sys.argv[2]) if len(sys.argv) > 2 else 20
 
-    sp = HessSerialPort(port, 921600, bytesize=8, stopbits=1, timeout=1.0)
+def list_available():
+    return list(list_ports.comports())
+
+
+def resolve_port(arg):
+    """Pick a device path, auto-detecting when one wasn't given."""
+    if arg:
+        # the GUI stores bare names on Linux ("ttyUSB0"); accept either form
+        if platform.system() == "Linux" and not arg.startswith("/dev/"):
+            arg = "/dev/" + arg
+        return arg
+    ports = list_available()
+    return ports[0].device if len(ports) == 1 else None
+
+
+def main():
+    args = sys.argv[1:]
+    # allow a bare sample count as the only argument
+    if args and args[0].isdigit():
+        args = [None] + args
+    port_arg = args[0] if args else None
+    n = int(args[1]) if len(args) > 1 else 20
+
+    port = resolve_port(port_arg)
+    if port is None:
+        ports = list_available()
+        if not ports:
+            print("No serial ports found. Is the board plugged in?", file=sys.stderr)
+        else:
+            print("Several ports found - name one explicitly:", file=sys.stderr)
+            for p in ports:
+                print(f"    {p.device}    {p.description}", file=sys.stderr)
+        return 1
+
+    try:
+        sp = HessSerialPort(port, 921600, bytesize=8, stopbits=1, timeout=1.0)
+    except SerialException as exc:
+        print(f"Could not open {port}: {exc}", file=sys.stderr)
+        ports = list_available()
+        if ports:
+            print("Available ports:", file=sys.stderr)
+            for p in ports:
+                print(f"    {p.device}    {p.description}", file=sys.stderr)
+        if platform.system() == "Linux":
+            print("On Linux you may also need to be in the 'dialout' group:",
+                  file=sys.stderr)
+            print("    sudo usermod -aG dialout $USER   (then log out and back in)",
+                  file=sys.stderr)
+        return 1
+
+    print(f"# {port} @ 921600 - raw ADC counts, no calibration applied")
     sp.write(pack("B", CMD))
     got = 0
     try:
         while got < n:
             key, payload_len = sp.read_header()
             if key is None:
-                print("timeout - is SW[8] up?", file=sys.stderr)
+                print("Timed out waiting for data. Is SW[8] up?", file=sys.stderr)
                 return 1
             if key != CMD or not payload_len:
                 continue
@@ -38,9 +94,12 @@ def main():
             print("  ".join(f"{nm}={c:4d}" for nm, c in zip(NAMES, counts)))
             got += 1
     finally:
-        sp.write(pack("B", 0))          # STOP
-        sp.close()
+        try:
+            sp.write(pack("B", 0))      # STOP
+        finally:
+            sp.close()
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
