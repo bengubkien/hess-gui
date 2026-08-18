@@ -44,12 +44,25 @@ CALIBRATION_MAP = {
     7: [conv_isc, conv_ibat, conv_vbus, conv_vsc]
 }
 
-def calibrate(key: int, index: int, raw_val: float) -> float:
+class CalibrationError(ValueError):
+    """A packet could not be calibrated: unknown key or signal index.
+
+    Raised instead of silently returning the uncalibrated ADC count, which
+    looks like a plausible reading and hides framing errors.
     """
-    Calibrate a raw value based on the command key and the signal index.
-    If the key or index is not found, returns the raw value unchanged.
+
+
+def calibrate(key: int, index: int, raw_val: float) -> float:
+    """Convert a raw ADC count to engineering units.
+
+    key   -- KLV key of the packet the sample came from
+    index -- position of the signal within that packet
     """
     funcs = CALIBRATION_MAP.get(key)
-    if funcs and 0 <= index < len(funcs):
-        return funcs[index](raw_val)
-    return float(raw_val)
+    if funcs is None:
+        raise CalibrationError(f"no calibration defined for KLV key {key}")
+    if not 0 <= index < len(funcs):
+        raise CalibrationError(
+            f"signal index {index} out of range for key {key} "
+            f"({len(funcs)} signal(s))")
+    return funcs[index](raw_val)

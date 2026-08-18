@@ -14,6 +14,7 @@ Column order is physical: I_sc, I_bat, V_bus, V_sc.
 """
 import platform
 import sys
+import time
 from struct import pack
 
 from serial import SerialException
@@ -76,23 +77,25 @@ def main():
         return 1
 
     print(f"# {port} @ 921600 - raw ADC counts, no calibration applied")
+    sp.reset_stream()
     sp.write(pack("B", CMD))
     got = 0
+    deadline = time.monotonic() + 10.0
     try:
         while got < n:
-            key, payload_len = sp.read_header()
-            if key is None:
-                print("Timed out waiting for data. Is SW[8] up?", file=sys.stderr)
+            if time.monotonic() > deadline:
+                print("Timed out waiting for data. Is the comms switch on?",
+                      file=sys.stderr)
                 return 1
-            if key != CMD or not payload_len:
-                continue
-            payload = sp.read(payload_len)
-            if len(payload) < payload_len:
-                continue
-            counts = [int.from_bytes(payload[i:i + 2], "big")
-                      for i in range(0, payload_len, 2)]
-            print("  ".join(f"{nm}={c:4d}" for nm, c in zip(NAMES, counts)))
-            got += 1
+            for key, payload in sp.read_packets(accept_keys={CMD}):
+                counts = HessSerialPort.words(payload)
+                if len(counts) != len(NAMES):
+                    continue
+                print("  ".join(f"{nm}={c:4d}" for nm, c in zip(NAMES, counts)))
+                got += 1
+                deadline = time.monotonic() + 10.0
+                if got >= n:
+                    break
     finally:
         try:
             sp.write(pack("B", 0))      # STOP

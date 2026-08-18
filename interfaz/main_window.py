@@ -1,5 +1,6 @@
 import os
 import platform
+import time
 from struct import pack
 
 from PyQt6 import uic
@@ -362,22 +363,20 @@ class MainWindow(QMainWindow):
             # The streaming worker will read the reference from serial, update self.ctrl['ref_val'],
             # and emit the ref_refreshed signal which is connected to self.spinbox_ref_value.setValue.
         else:
-            key = 0
-            payload_len = 0
-            while key != wait:
-                header = self.serial_object.read_header()
-                key = header[0]
-                payload_len = header[1]
-                if key is None:
-                    break
+            value = None
+            deadline = time.monotonic() + 2.0
+            while value is None and time.monotonic() < deadline:
+                for key, payload in self.serial_object.read_packets(accept_keys={wait}):
+                    if len(payload) == 4:
+                        value = int.from_bytes(payload, byteorder='big') / (2 ** 20)
+                        break
 
-            if key == wait and payload_len is not None:
-                valor_bytes = b''
-                for i in range(payload_len):
-                    valor_bytes += self.serial_object.read(1)
-                entero = int.from_bytes(valor_bytes, byteorder='big')
-                float_value = entero / (2**20)
-                self.spinbox_ref_value.setValue(float_value)
+            if value is None:
+                styles.set_status_text(
+                    self.label_status,
+                    "No reply from the board (is the comms switch on?)", "error")
+            else:
+                self.spinbox_ref_value.setValue(value)
                 styles.set_status_text(self.label_status, "Reference refreshed", "success")
 
     def update_command(self):
