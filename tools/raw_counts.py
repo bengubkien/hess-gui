@@ -22,8 +22,12 @@ from serial.tools import list_ports
 
 from interfaz.serial_protocol.protocol import HessSerialPort
 
-CMD = 7                                     # KLV_all
-NAMES = ["I_sc", "I_bat", "V_bus", "V_sc"]  # payload order for key 7
+# Comando por defecto: 7 = todas las senales. Con --cmd N se puede pedir otro,
+# para comprobar si el problema depende del canal que se transmite.
+CMD_POR_DEFECTO = 7
+NOMBRES = {1: ["I_sc"], 2: ["I_bat"], 3: ["V_bus"], 4: ["V_sc"],
+           5: ["I_sc", "V_bus"], 6: ["I_bat", "V_sc"],
+           7: ["I_sc", "I_bat", "V_bus", "V_sc"]}
 
 
 def list_available():
@@ -43,6 +47,15 @@ def resolve_port(arg):
 
 def main():
     args = sys.argv[1:]
+    cmd = CMD_POR_DEFECTO
+    if "--cmd" in args:
+        k = args.index("--cmd")
+        cmd = int(args[k + 1])
+        del args[k:k + 2]
+    if cmd not in NOMBRES:
+        print(f"comando {cmd} no es de datos (validos 1-7)", file=sys.stderr)
+        return 1
+    nombres = NOMBRES[cmd]
     # allow a bare sample count as the only argument
     if args and args[0].isdigit():
         args = [None] + args
@@ -84,7 +97,7 @@ def main():
     # durante la captura (sobre todo por SSH) frena el lazo, el buffer se
     # atrasa y se pierden bytes, que es indistinguible de un fallo de la placa.
     sp.reset_stream()
-    sp.write(pack("B", CMD))
+    sp.write(pack("B", cmd))
     muestras = []
     deadline = time.monotonic() + 10.0
     try:
@@ -93,9 +106,9 @@ def main():
                 print("Timed out waiting for data. Is the comms switch on?",
                       file=sys.stderr)
                 break
-            for key, payload in sp.read_packets(accept_keys={CMD}):
+            for key, payload in sp.read_packets(accept_keys={cmd}):
                 counts = HessSerialPort.words(payload)
-                if len(counts) != len(NAMES):
+                if len(counts) != len(nombres):
                     continue
                 muestras.append(counts)
                 deadline = time.monotonic() + 10.0
@@ -109,7 +122,7 @@ def main():
 
     print(f"# {port} @ 921600 - cuentas crudas del ADC, sin calibrar")
     for counts in muestras:
-        print("  ".join(f"{nm}={c:4d}" for nm, c in zip(NAMES, counts)))
+        print("  ".join(f"{nm}={c:4d}" for nm, c in zip(nombres, counts)))
     print(f"# {len(muestras)} muestras | tramas rechazadas: {sp.frames_dropped}"
           f" | desbordes de buffer: {sp.overflows}")
     for motivo, cuenta in sorted(sp.rejects.items(), key=lambda kv: -kv[1]):
