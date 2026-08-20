@@ -27,6 +27,7 @@ class HessSerialPort(Serial):
         self._buf = bytearray()
         self.frames_dropped = 0
         self.overflows = 0      # veces que se descarto el buffer por atraso
+        self.rejects = {}       # motivo -> cuenta, para diagnostico
 
     # ------------------------------------------------------------------
     # stream handling
@@ -83,13 +84,17 @@ class HessSerialPort(Serial):
             key, length = buf[i + 1] >> 4, buf[i + 1] & 0x0F
             if length < 2 or length % 2:        # payload is whole 16-bit words
                 self.frames_dropped += 1
+                _motivo = "longitud invalida"
+                self.rejects[_motivo] = self.rejects.get(_motivo, 0) + 1
                 i += 1
                 continue
             if i + 2 + length > n:              # rest of the packet not here yet
                 break
             payload = bytes(buf[i + 2:i + 2 + length])
-            if not self._accept(key, payload, accept_keys):
+            motivo = self._reject_reason(key, payload, accept_keys)
+            if motivo:
                 self.frames_dropped += 1
+                self.rejects[motivo] = self.rejects.get(motivo, 0) + 1
                 i += 1                          # false sync: keep looking
                 continue
             packets.append((key, payload))
@@ -97,14 +102,14 @@ class HessSerialPort(Serial):
         return packets, i
 
     @staticmethod
-    def _accept(key, payload, accept_keys):
+    def _reject_reason(key, payload, accept_keys):
+        """Devuelve el motivo de rechazo, o None si el paquete es aceptable."""
         if accept_keys is not None and key not in accept_keys:
-            return False
+            return f"clave inesperada {key}"
         if key in DATA_KEYS:
-            # every word must be a possible ADC reading
             if any(w > MAX_ADC_COUNT for w in HessSerialPort.words(payload)):
-                return False
-        return True
+                return "palabra fuera del rango de 12 bits"
+        return None
 
     @staticmethod
     def words(payload):

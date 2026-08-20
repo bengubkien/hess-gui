@@ -108,6 +108,8 @@ def main():
         print("  ".join(f"{nm}={c:4d}" for nm, c in zip(NAMES, counts)))
     print(f"# {len(muestras)} muestras | tramas rechazadas: {sp.frames_dropped}"
           f" | desbordes de buffer: {sp.overflows}")
+    for motivo, cuenta in sorted(sp.rejects.items(), key=lambda kv: -kv[1]):
+        print(f"#   {cuenta:6d}  {motivo}")
     return 0
 
 
