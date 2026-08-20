@@ -97,8 +97,22 @@ class HessSerialPort(Serial):
                 self.rejects[motivo] = self.rejects.get(motivo, 0) + 1
                 i += 1                          # false sync: keep looking
                 continue
+            # Comprobacion de continuidad: los paquetes van pegados, asi que
+            # el byte siguiente tiene que ser el de sincronismo. Si no lo es,
+            # se perdieron bytes dentro de este paquete y sus palabras estan
+            # desplazadas, aunque cada una sea un numero de 12 bits valido.
+            # Se descarta y se resincroniza, en vez de entregar datos malos.
+            fin = i + 2 + length
+            if fin >= n:
+                break                       # falta el byte siguiente: esperar
+            if buf[fin] != SYNC:
+                self.frames_dropped += 1
+                _m = "paquete sin continuidad (bytes perdidos)"
+                self.rejects[_m] = self.rejects.get(_m, 0) + 1
+                i += 1
+                continue
             packets.append((key, payload))
-            i += 2 + length
+            i = fin
         return packets, i
 
     @staticmethod
