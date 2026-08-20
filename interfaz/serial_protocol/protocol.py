@@ -26,6 +26,7 @@ class HessSerialPort(Serial):
         super().__init__(*args, **kwargs)
         self._buf = bytearray()
         self.frames_dropped = 0
+        self.overflows = 0      # veces que se descarto el buffer por atraso
 
     # ------------------------------------------------------------------
     # stream handling
@@ -34,6 +35,7 @@ class HessSerialPort(Serial):
         """Discard buffered bytes. Safe between captures, never during one."""
         self._buf.clear()
         self.frames_dropped = 0
+        self.overflows = 0
         self.reset_input_buffer()
 
     @property
@@ -56,8 +58,12 @@ class HessSerialPort(Serial):
         if chunk:
             self._buf.extend(chunk)
         if len(self._buf) > _MAX_BUFFER:
-            self.frames_dropped += 1
-            del self._buf[:-(_MAX_BUFFER // 2)]
+            # El consumidor no da abasto. Recortar por la mitad dejaria al
+            # lector en mitad de un paquete y fabricaria muestras que parecen
+            # validas, que es justo el defecto que tenia el vaciado anterior.
+            # Se descarta todo y se resincroniza desde una cabecera limpia.
+            self._buf.clear()
+            self.overflows += 1
 
         if accept_keys is not None:
             accept_keys = frozenset(accept_keys)

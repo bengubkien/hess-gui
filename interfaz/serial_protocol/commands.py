@@ -1,3 +1,22 @@
+"""KLV command codes shared with the FPGA firmware.
+
+Data commands (1-7) stream raw 12-bit ADC counts; the host applies the
+calibration (see calibration.py). Reference commands (8-11) write a
+reference, and refresh commands (12-15) read one back.
+
+The FPGA samples five channels in a fixed order, set by acquisition_subsystem:
+
+    channel 1 -> i_sc      channel 2 -> v_bus     channel 3 -> i_bat
+    channel 4 -> v_sc      channel 5 -> v_bat     (v_bat is not telemetered)
+
+So the paired commands carry one cascade each: ISC_VBUS is the
+supercapacitor current with the bus voltage it regulates, and IBAT_VSC is
+the battery current with the supercapacitor voltage it regulates. ALL sends
+them in channel order: i_sc, i_bat, v_bus, v_sc.
+
+Keep get_data_names() and calibration.CALIBRATION_MAP in the same order as
+the payload: both are indexed by the signal's position within the packet.
+"""
 from enum import IntEnum
 
 class Command(IntEnum):

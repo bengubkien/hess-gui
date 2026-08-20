@@ -76,31 +76,38 @@ def main():
                   file=sys.stderr)
         return 1
 
-    print(f"# {port} @ 921600 - raw ADC counts, no calibration applied")
+    # Se captura en memoria y se imprime al final: escribir en la terminal
+    # durante la captura (sobre todo por SSH) frena el lazo, el buffer se
+    # atrasa y se pierden bytes, que es indistinguible de un fallo de la placa.
     sp.reset_stream()
     sp.write(pack("B", CMD))
-    got = 0
+    muestras = []
     deadline = time.monotonic() + 10.0
     try:
-        while got < n:
+        while len(muestras) < n:
             if time.monotonic() > deadline:
                 print("Timed out waiting for data. Is the comms switch on?",
                       file=sys.stderr)
-                return 1
+                break
             for key, payload in sp.read_packets(accept_keys={CMD}):
                 counts = HessSerialPort.words(payload)
                 if len(counts) != len(NAMES):
                     continue
-                print("  ".join(f"{nm}={c:4d}" for nm, c in zip(NAMES, counts)))
-                got += 1
+                muestras.append(counts)
                 deadline = time.monotonic() + 10.0
-                if got >= n:
+                if len(muestras) >= n:
                     break
     finally:
         try:
             sp.write(pack("B", 0))      # STOP
         finally:
             sp.close()
+
+    print(f"# {port} @ 921600 - cuentas crudas del ADC, sin calibrar")
+    for counts in muestras:
+        print("  ".join(f"{nm}={c:4d}" for nm, c in zip(NAMES, counts)))
+    print(f"# {len(muestras)} muestras | tramas rechazadas: {sp.frames_dropped}"
+          f" | desbordes de buffer: {sp.overflows}")
     return 0
 
 
