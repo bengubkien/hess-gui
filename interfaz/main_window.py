@@ -323,13 +323,15 @@ class MainWindow(QMainWindow):
             styles.set_status_text(self.label_status, "Select reference channel", "error")
             return
 
-        self.serial_object.write(pack('B', cmd))
-
         valor_escalonado = self.spinbox_ref_value.value() * (2**20)
-        valor_clampeado = max(min(valor_escalonado, (2 ** (32 - 1)) - 1), -(2 ** (32 - 1)))
-        valor_bytes = pack('>i', int(valor_clampeado))
-        for byte in valor_bytes:
-            self.serial_object.write(bytes([byte]))
+        valor_clampeado = max(min(valor_escalonado, (2 ** (32 - 1)) - 1),
+                              -(2 ** (32 - 1)))
+
+        # El comando y los cuatro bytes del valor se envian en UNA escritura.
+        # Enviarlos de a uno los reparte en transacciones USB distintas, con
+        # la latencia del adaptador entre medio (1 a 16 ms), y el
+        # decodificador de la placa abandona la secuencia por timeout.
+        self.serial_object.write(pack('B', cmd) + pack('>i', int(valor_clampeado)))
         styles.set_status_text(self.label_status, "Reference loaded", "success")
 
     def __stream_started__(self):
