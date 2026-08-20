@@ -2,7 +2,6 @@ import time
 from struct import pack
 from PyQt6.QtCore import QThread, pyqtSignal
 from interfaz.calibration import calibrate, CalibrationError
-from interfaz.filtering import Despiker
 from interfaz.serial_protocol.commands import Command, get_data_names
 from interfaz.serial_protocol.protocol import HessSerialPort
 
@@ -48,7 +47,6 @@ class StreamingWorker(QThread):
         t0 = time.perf_counter()
         last_plot = 0.0
         bad_samples = 0
-        despiker = Despiker(3)   # descarta muestras corrompidas en el enlace
         warned_backlog = False
 
         while not self.ctrl['break']:
@@ -89,9 +87,6 @@ class StreamingWorker(QThread):
 
                 # the newest sample is the live value; the rest of the batch is
                 # skipped rather than flooding the plot with thousands of points
-                if latest is not None:
-                    latest = despiker.apply(latest)
-
                 if latest is not None and now - last_plot >= 1.0 / PLOT_HZ:
                     self.time_elapsed = now
                     self.data_ready.emit(now, latest)
@@ -108,10 +103,9 @@ class StreamingWorker(QThread):
                 break
 
         dropped = self.serial_port.frames_dropped + bad_samples
-        if dropped or despiker.rejected:
+        if dropped:
             self.status_msg.emit(
-                f"{dropped} trama(s) descartada(s), "
-                f"{despiker.rejected} muestra(s) corrompida(s) filtrada(s).", "info")
+                f"{dropped} trama(s) descartada(s) por el lector.", "info")
 
         # Stop command on device
         try:

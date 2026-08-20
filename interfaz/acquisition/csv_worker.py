@@ -3,7 +3,6 @@ import time
 from struct import pack
 from PyQt6.QtCore import QThread, pyqtSignal
 from interfaz.calibration import calibrate, CalibrationError
-from interfaz.filtering import Despiker
 from interfaz.serial_protocol.commands import Command, get_data_names
 from interfaz.serial_protocol.protocol import HessSerialPort
 
@@ -29,7 +28,6 @@ class CsvAcquisitionWorker(QThread):
         self.duration = duration
         self.trigger_config = trigger_config
         self._is_running = True
-        self.despiker = Despiker(3)   # descarta muestras corrompidas en el enlace
 
     def stop(self):
         self._is_running = False
@@ -49,9 +47,8 @@ class CsvAcquisitionWorker(QThread):
             if len(counts) != len(signal_names):
                 continue
             try:
-                out.append(self.despiker.apply(
-                    {signal_names[i]: calibrate(key, i, c)
-                     for i, c in enumerate(counts)}))
+                out.append({signal_names[i]: calibrate(key, i, c)
+                            for i, c in enumerate(counts)})
             except CalibrationError:
                 continue
         return out
@@ -119,9 +116,7 @@ class CsvAcquisitionWorker(QThread):
                 pass
 
             dropped = self.serial_port.frames_dropped
-            note = (f" ({dropped} trama(s) descartada(s), "
-                    f"{self.despiker.rejected} muestra(s) filtrada(s))"
-                    if dropped or self.despiker.rejected else "")
+            note = f" ({dropped} trama(s) descartada(s))" if dropped else ""
             self.status_msg.emit(f"Captured {rows} samples{note}.", "success")
             self.finished.emit(filename)
 
