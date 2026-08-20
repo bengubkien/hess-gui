@@ -61,7 +61,11 @@ def main():
         return 1
 
     try:
-        sp = HessSerialPort(port, 921600, bytesize=8, stopbits=1, timeout=1.0)
+        # exclusive=True falla si otro proceso ya tiene el puerto abierto.
+        # Dos lectores sobre el mismo puerto se roban bytes entre si, que es
+        # indistinguible de que la placa los pierda.
+        sp = HessSerialPort(port, 921600, bytesize=8, stopbits=1,
+                            timeout=1.0, exclusive=True)
     except SerialException as exc:
         print(f"Could not open {port}: {exc}", file=sys.stderr)
         ports = list_available()
