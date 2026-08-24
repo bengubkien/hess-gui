@@ -1,12 +1,22 @@
+import csv
 import datetime
 import time
+from pathlib import Path
 from struct import pack
+
 from PyQt6.QtCore import QThread, pyqtSignal
+
+from interfaz.acquisition.export_logic import (
+    VALID_TRIGGER_EDGES,
+    interpolated_timestamps,
+    ordered_signal_subset,
+    threshold_crossed,
+)
 from interfaz.calibration import calibrate, CalibrationError
 from interfaz.serial_protocol.commands import Command, get_data_names
 from interfaz.serial_protocol.protocol import HessSerialPort
 
-PLOT_HZ = 50.0          # cap on live-plot updates; every sample still reaches the file
+PLOT_HZ = 50.0          # cap Qt signal traffic; every sample still reaches the file
 
 
 class CsvAcquisitionWorker(QThread):
@@ -14,19 +24,22 @@ class CsvAcquisitionWorker(QThread):
     finished = pyqtSignal(str)           # csv filename
     status_msg = pyqtSignal(str, str)    # message, type ("success", "error", "info")
 
-    def __init__(self, serial_port, command, duration, trigger_config):
+    def __init__(self, serial_port, command, duration, output_signals,
+                 trigger_config, output_directory=None):
         """
         trigger_config: dict with keys:
             - 'enabled': bool
-            - 'type': 'I' or 'U'
+            - 'channel': exact display name returned by get_data_names()
             - 'edge': 'rising' or 'falling'
             - 'value': float
         """
         super().__init__()
         self.serial_port = serial_port
         self.command = command
-        self.duration = duration
-        self.trigger_config = trigger_config
+        self.duration = float(duration)
+        self.output_signals = tuple(output_signals)
+        self.trigger_config = dict(trigger_config)
+        self.output_directory = Path(output_directory) if output_directory else Path.cwd()
         self._is_running = True
 
     def stop(self):
@@ -53,129 +66,121 @@ class CsvAcquisitionWorker(QThread):
                 continue
         return out
 
+    def _stop_device(self):
+        """Stop and flush only between captures, regardless of exit path."""
+        try:
+            self.serial_port.write(pack('B', Command.STOP))
+            self.serial_port.reset_stream()
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     def run(self):
         signal_names = get_data_names(self.command)
+        filename = ""
+        completed = False
+        rows = 0
 
         try:
+            if self.command != Command.ALL:
+                raise ValueError("CSV export requires the ALL telemetry command")
+            output_signals = ordered_signal_subset(signal_names, self.output_signals)
+            if not output_signals:
+                raise ValueError("select at least one signal to export")
+            if self.duration <= 0:
+                raise ValueError("export duration must be greater than zero")
+
             self.serial_port.reset_stream()
             self.serial_port.write(pack('B', self.command))
-        except Exception as e:
-            self.status_msg.emit(f"Failed to send command to device: {str(e)}", "error")
-            self.finished.emit("")
-            return
 
-        if self.trigger_config.get('enabled', False):
-            if not self.wait_for_trigger(signal_names):
-                try:
-                    self.serial_port.write(pack('B', Command.STOP))
-                except Exception:
-                    pass
-                return
+            pending_batch = []
+            if self.trigger_config.get('enabled', False):
+                pending_batch = self.wait_for_trigger(signal_names)
+                if pending_batch is None:
+                    return
 
-        now_dt = datetime.datetime.now()
-        filename = (f"{now_dt.year}-{now_dt.month:02d}-{now_dt.day:02d}-"
-                    f"{now_dt.hour:02d}_{now_dt.minute:02d}_{now_dt.second:02d}.csv")
-        headers = ["Time"] + signal_names
+            now_dt = datetime.datetime.now()
+            filename = str(self.output_directory / now_dt.strftime(
+                "%Y-%m-%d-%H_%M_%S_%f.csv"))
+            headers = ["Time"] + output_signals
 
-        try:
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write(",".join(headers) + "\n")
+            with open(filename, "w", encoding="utf-8", newline="") as file:
+                writer = csv.writer(file)
+                writer.writerow(headers)
 
                 t0 = time.perf_counter()
                 t_prev = 0.0
                 last_plot = 0.0
-                rows = 0
 
                 while self._is_running:
-                    batch = self._samples(signal_names)
+                    if pending_batch:
+                        batch = pending_batch
+                        pending_batch = []
+                    else:
+                        batch = self._samples(signal_names)
+
                     t_now = time.perf_counter() - t0
+                    if batch:
+                        stamps = interpolated_timestamps(t_prev, t_now, len(batch))
+                        for stamp, values in zip(stamps, batch):
+                            if stamp > self.duration:
+                                break
+                            writer.writerow(
+                                [f"{stamp:.6f}"] +
+                                [f"{values[name]:.4f}" for name in output_signals])
+                            rows += 1
+                        t_prev = t_now
+
+                        if t_now - last_plot >= 1.0 / PLOT_HZ:
+                            self.data_ready.emit(min(t_now, self.duration), batch[-1])
+                            last_plot = t_now
+
+                    # Process before checking the deadline: the part of the
+                    # final batch that belongs inside the duration is retained.
                     if t_now >= self.duration:
                         break
-                    if not batch:
-                        continue
 
-                    # spread the batch evenly over the interval it arrived in,
-                    # so the time axis reflects real elapsed time
-                    span = (t_now - t_prev) / len(batch)
-                    for n, values in enumerate(batch, start=1):
-                        stamp = t_prev + n * span
-                        row = [f"{stamp:.6f}"] + [f"{values[s]:.4f}" for s in signal_names]
-                        f.write(",".join(row) + "\n")
-                        rows += 1
-                    t_prev = t_now
-
-                    if t_now - last_plot >= 1.0 / PLOT_HZ:
-                        self.data_ready.emit(t_now, batch[-1])
-                        last_plot = t_now
-
-            try:
-                self.serial_port.write(pack('B', Command.STOP))
-                self.serial_port.reset_stream()
-            except Exception:
-                pass
-
-            dropped = self.serial_port.frames_dropped
-            note = f" ({dropped} trama(s) descartada(s))" if dropped else ""
+            completed = True
+            dropped = getattr(self.serial_port, "frames_dropped", 0)
+            overflows = getattr(self.serial_port, "overflows", 0)
+            health = []
+            if dropped:
+                health.append(f"{dropped} frame(s) dropped")
+            if overflows:
+                health.append(f"{overflows} serial buffer overflow(s)")
+            note = f" ({', '.join(health)})" if health else ""
             self.status_msg.emit(f"Captured {rows} samples{note}.", "success")
-            self.finished.emit(filename)
 
-        except Exception as e:
-            try:
-                self.serial_port.write(pack('B', Command.STOP))
-            except Exception:
-                pass
-            self.status_msg.emit(f"Error during CSV acquisition: {str(e)}", "error")
-            self.finished.emit("")
+        except Exception as exc:
+            self.status_msg.emit(f"Error during CSV export: {exc}", "error")
+        finally:
+            self._stop_device()
+            self.finished.emit(filename if completed else "")
 
     # ------------------------------------------------------------------
-    def wait_for_trigger(self, signal_names) -> bool:
+    def wait_for_trigger(self, signal_names):
+        """Wait for an exact channel crossing and keep the crossing sample."""
         edge = self.trigger_config.get('edge')
-        trigger_val = self.trigger_config.get('value', 0.0)
-        trigger_type = self.trigger_config.get('type')  # 'I' or 'U'
+        level = float(self.trigger_config.get('value', 0.0))
+        channel = self.trigger_config.get('channel')
 
-        if edge not in ('rising', 'falling'):
-            self.status_msg.emit("Select trigger edge (Rising/Falling)", "error")
-            return False
+        if edge not in VALID_TRIGGER_EDGES:
+            raise ValueError("select a rising or falling trigger edge")
+        if channel not in signal_names:
+            raise ValueError(f"trigger channel is not acquired: {channel!r}")
 
-        self.status_msg.emit("Waiting for trigger...", "info")
-
-        prev_val = None
-        trigger_armed = False
+        self.status_msg.emit(f"Waiting for {channel} trigger...", "info")
+        previous = None
 
         while self._is_running:
-            for values in self._samples(signal_names):
-                curr_val = self.trigger_signal(values, signal_names, trigger_type)
-                if curr_val is None:
-                    continue
-                if prev_val is None:
-                    prev_val = curr_val
-                    continue
-
-                delta = 0.0
-                if abs(curr_val - prev_val) > 0.05:
-                    delta = curr_val - prev_val
-                    prev_val = curr_val
-
-                if edge == 'rising' and curr_val < trigger_val:
-                    trigger_armed = True
-                elif edge == 'falling' and curr_val > trigger_val:
-                    trigger_armed = True
-
-                if trigger_armed:
-                    if edge == 'rising' and delta > 0 and curr_val > trigger_val:
-                        self.status_msg.emit("Trigger activated!", "success")
-                        return True
-                    if edge == 'falling' and delta < 0 and curr_val < trigger_val:
-                        self.status_msg.emit("Trigger activated!", "success")
-                        return True
-        return False
-
-    @staticmethod
-    def trigger_signal(values, signal_names, trigger_type):
-        """Pick the current or voltage channel out of a calibrated sample."""
-        wanted = "current" if trigger_type == 'I' else "voltage"
-        for name in signal_names:
-            if wanted in name.lower():
-                return values.get(name)
-        return values.get(signal_names[0]) if signal_names else None
+            batch = self._samples(signal_names)
+            for index, values in enumerate(batch):
+                current = values[channel]
+                if previous is not None and threshold_crossed(
+                        previous, current, level, edge):
+                    self.status_msg.emit("Trigger activated!", "success")
+                    # Preserve the crossing sample and everything already read
+                    # after it instead of silently dropping the batch tail.
+                    return batch[index:]
+                previous = current
+        return None

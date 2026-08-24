@@ -4,8 +4,9 @@ import time
 from struct import pack
 
 from PyQt6 import uic
-from PyQt6.QtCore import QSize
-from PyQt6.QtWidgets import QMainWindow, QApplication
+from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QMainWindow,
+                             QVBoxLayout, QWidget)
 from PyQt6.QtCore import pyqtSignal, QTimer
 
 from interfaz.serial_protocol.protocol import HessSerialPort
@@ -16,17 +17,27 @@ from interfaz.serial_protocol.commands import Command, get_data_names
 from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
 from interfaz.acquisition.streaming_worker import StreamingWorker
 from interfaz.plotting.plot_manager import PlotManager
+from interfaz.calibration import calibrate
 from interfaz import styles
 from interfaz.icons import transport_icon, ICON_PX
 from interfaz.theme import ThemeManager
+
+
+_TRIGGER_CHANNEL_LABELS = {
+    "Supercapacitor current": "iSC",
+    "Battery current": "iBAT",
+    "Bus voltage": "vBUS",
+    "Supercapacitor voltage": "vSC",
+    "Battery voltage": "vBAT",
+}
 
 class MainWindow(QMainWindow):
     enable_lectura_signal = pyqtSignal()
     disable_lectura_signal = pyqtSignal()
     enable_trigger_signal = pyqtSignal()
     disable_trigger_signal = pyqtSignal()
-    enable_formato_signal = pyqtSignal()
-    disable_formato_signal = pyqtSignal()
+    enable_mode_signal = pyqtSignal()
+    disable_mode_signal = pyqtSignal()
     enable_ref_signal = pyqtSignal()
     disable_ref_signal = pyqtSignal()
     enable_load_ref_signal = pyqtSignal()
@@ -39,6 +50,9 @@ class MainWindow(QMainWindow):
         ui_path = os.path.join(os.path.dirname(__file__), 'main_window.ui')
         uic.loadUi(ui_path, self)
         self.setWindowTitle("HESS Interface")
+        self._compose_settings_columns()
+        self._responsive_layout_mode = None
+        self._update_responsive_layout()
 
         # Theme management: apply the global stylesheet and wire the toggle.
         # PlotManager must exist before the first apply(), which recolors any
@@ -51,19 +65,42 @@ class MainWindow(QMainWindow):
 
         styles.set_status_text(self.label_status, "Ready", "info")
 
-        # Initialise Input Masks
-        self.input_csv_time.setInputMask("99.99")
-        self.input_trigger_value.setInputMask("9.99")
-        self.input_csv_time.setText("02.00")
-        self.input_trigger_value.setText("1.00")
+        # Compact export controls. Ranges and suffixes are explicit instead of
+        # being accidental consequences of a text mask.
+        self.spin_export_duration.setDecimals(2)
+        self.spin_export_duration.setRange(0.01, 3600.0)
+        self.spin_export_duration.setSingleStep(0.10)
+        self.spin_export_duration.setButtonSymbols(
+            QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_export_duration.setSuffix(" s")
+        self.spin_export_duration.setValue(2.0)
+
+        for name in get_data_names(Command.ALL):
+            self.combo_trigger_channel.addItem(
+                _TRIGGER_CHANNEL_LABELS.get(name, name), name)
+        self.combo_trigger_edge.addItem("Skip", None)
+        self.combo_trigger_edge.addItem("Rising", "rising")
+        self.combo_trigger_edge.addItem("Falling", "falling")
+        self.combo_trigger_channel.setCurrentIndex(
+            get_data_names(Command.ALL).index("Bus voltage"))
+        self.spin_trigger_level.setDecimals(2)
+        self.spin_trigger_level.setSingleStep(0.05)
+        self.spin_trigger_level.setButtonSymbols(
+            QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spin_trigger_level.setValue(24.0)
+        self.combo_trigger_channel.currentIndexChanged.connect(
+            self._update_trigger_level_range)
+        self.combo_trigger_edge.currentIndexChanged.connect(
+            self._update_trigger_controls)
+        self._update_trigger_level_range()
 
         # Connect GUI Buttons
         self.btn_refresh_ports.clicked.connect(self.refresh_ports)
         self.btn_connect.clicked.connect(self.connect_serial)
-        self.btn_connect.clicked.connect(self.enable_formato_signal)
+        self.btn_connect.clicked.connect(self.enable_mode_signal)
         self.btn_disconnect.clicked.connect(self.disconnect_serial)
         self.btn_disconnect.clicked.connect(self.disable_lectura_signal)
-        self.btn_disconnect.clicked.connect(self.disable_formato_signal)
+        self.btn_disconnect.clicked.connect(self.disable_mode_signal)
         self.btn_disconnect.clicked.connect(self.disable_trigger_signal)
         self.btn_load_ref.clicked.connect(self.load_reference)
         self.btn_refresh_ref.clicked.connect(self.refresh_reference)
@@ -74,11 +111,10 @@ class MainWindow(QMainWindow):
         self._apply_transport_icons(self.theme.current())
 
         # Acquisition modes selection
-        self.radio_csv.toggled.connect(self.switch_to_csv)
+        self.radio_export.toggled.connect(self.switch_to_export)
         self.radio_streaming.toggled.connect(self.switch_to_streaming)
 
         self.stream_started = False
-        self.comando = 0            # CSV only: which columns to record
         self._active_signals = []   # what the running acquisition carries
         self._paused = False        # pause keeps the traces; a fresh run clears
         self.ctrl = {'break': False, 'ref_key': 0, 'ref_val': 0}
@@ -91,8 +127,8 @@ class MainWindow(QMainWindow):
         self.disable_lectura_signal.connect(self.lectura_disable)
         self.enable_trigger_signal.connect(self.trigger_enable)
         self.disable_trigger_signal.connect(self.trigger_disable)
-        self.enable_formato_signal.connect(self.formato_enable)
-        self.disable_formato_signal.connect(self.formato_disable)
+        self.enable_mode_signal.connect(self.mode_enable)
+        self.disable_mode_signal.connect(self.mode_disable)
         self.enable_load_ref_signal.connect(self.ref_load_enable)
         self.disable_load_ref_signal.connect(self.ref_load_disable)
 
@@ -102,16 +138,11 @@ class MainWindow(QMainWindow):
         self.radio_ref_vbus.clicked.connect(self.ref_load_enable)
         self.radio_ref_vsc.clicked.connect(self.ref_load_enable)
 
-        # Connect command configuration checkboxes
-        self.check_isc.stateChanged.connect(self.update_command)
-        self.check_ibat.stateChanged.connect(self.update_command)
-        self.check_vbus.stateChanged.connect(self.update_command)
-        self.check_vsc.stateChanged.connect(self.update_command)
-        # check_vbat is connected so the status label stays current, but
-        # update_command() deliberately ignores it: CSV still picks a narrow
-        # command and v_bat only rides along inside ALL. See
-        # docs/csv_export_rework.txt section 1.
-        self.check_vbat.stateChanged.connect(self.update_command)
+        # In both modes the board streams ALL. The checkboxes choose the
+        # signals the user wants to view, and in Export mode the CSV columns.
+        for checkbox in (self.check_isc, self.check_ibat, self.check_vbus,
+                         self.check_vsc, self.check_vbat):
+            checkbox.stateChanged.connect(self.update_signal_selection)
 
         # Spinbox Configuration
         self.spinbox_ref_value.setDecimals(3)
@@ -119,6 +150,59 @@ class MainWindow(QMainWindow):
 
         # Prepopulate ports list
         self.refresh_ports()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_responsive_layout_mode"):
+            self._update_responsive_layout()
+
+    def _compose_settings_columns(self):
+        """Group connection/reference controls apart from mode settings."""
+        self.left_column = QWidget(self.centralwidget)
+        self.left_column.setObjectName("left_column")
+        self.left_column_layout = QVBoxLayout(self.left_column)
+        self.left_column_layout.setContentsMargins(0, 0, 0, 0)
+        self.left_column_layout.setSpacing(8)
+
+        # Reference actions belong to the Reference card, not the Streaming
+        # card that happened to contain it in the original Designer layout.
+        self.verticalLayout_12.addWidget(self.btn_refresh_ref)
+        self.verticalLayout_12.addWidget(self.btn_load_ref)
+
+        self.left_column_layout.addWidget(self.frame_2)
+        self.left_column_layout.addWidget(self.frame_7)
+        self.left_column_layout.addStretch(1)
+
+        # Mode, Export and Streaming form one settings column, in workflow
+        # order. Moving a widget automatically removes it from its old layout.
+        self.verticalLayout_2.addWidget(self.frame_4)
+        self.verticalLayout_2.addStretch(1)
+
+    def _update_responsive_layout(self):
+        """Keep two flexible columns and give settings more room when wide."""
+        mode = "wide" if self.width() >= 820 else "compact"
+        if mode == self._responsive_layout_mode:
+            return
+
+        columns = (self.left_column, self.center_column)
+        for widget in columns:
+            self.body_layout.removeWidget(widget)
+
+        alignment = Qt.AlignmentFlag.AlignTop
+        for column, widget in enumerate(columns):
+            self.body_layout.addWidget(widget, 0, column, 1, 1, alignment)
+
+        # Equal widths remain readable near the minimum size. On wide windows,
+        # the denser settings column receives a little more of the spare room.
+        stretches = (2, 3) if mode == "wide" else (1, 1)
+
+        for column, stretch in enumerate(stretches):
+            self.body_layout.setColumnStretch(column, stretch)
+        self.body_layout.setColumnStretch(2, 0)
+        self.body_layout.setRowStretch(0, 0)
+        self.body_layout.setRowStretch(1, 1)
+        self._responsive_layout_mode = mode
+        self.body_layout.invalidate()
 
     def _on_theme_changed(self, palette):
         """React to a theme switch: update the toggle label and every open plot."""
@@ -205,8 +289,11 @@ class MainWindow(QMainWindow):
             # Resuming keeps the traces and carries the time axis on; starting
             # cold clears them.
             self.start_streaming(fresh=not self._paused)
+        elif self.radio_export.isChecked():
+            self.start_export_acquisition()
         else:
-            self.start_csv_acquisition()
+            styles.set_status_text(self.label_status, "Select Export or Streaming", "error")
+            return
         self._paused = False
 
     def pause(self):
@@ -227,14 +314,15 @@ class MainWindow(QMainWindow):
         self.plots.close_all()
         super().closeEvent(event)
 
-    def switch_to_csv(self):
-        if not self.radio_csv.isChecked():
+    def switch_to_export(self):
+        if not self.radio_export.isChecked():
             return
         if self._is_acquiring():
             self.stop_acquisition()      # leaving streaming: quiet the board
         self._paused = False
         self.enable_trigger_signal.emit()
         self.enable_lectura_signal.emit()
+        self.update_signal_selection()
 
     def switch_to_streaming(self):
         """Selecting Streaming turns the stream on.
@@ -308,8 +396,8 @@ class MainWindow(QMainWindow):
         styles.set_button_style(self.btn_refresh_ports, False)
         styles.set_button_style(self.btn_connect, False)
 
-        if self.radio_csv.isChecked():
-            self.switch_to_csv()
+        if self.radio_export.isChecked():
+            self.switch_to_export()
         elif self.radio_streaming.isChecked():
             self.switch_to_streaming()
 
@@ -331,7 +419,7 @@ class MainWindow(QMainWindow):
         self._update_transport()
 
     def lectura_enable(self):
-        styles.set_label_style(self.label_readings, True, is_title=True)
+        styles.set_label_style(self.label_signals, True, is_title=True)
         styles.set_button_style(self.btn_plot, True)
         styles.set_checkable_style(self.check_isc, True)
         styles.set_checkable_style(self.check_ibat, True)
@@ -341,7 +429,7 @@ class MainWindow(QMainWindow):
         self._update_transport()
 
     def lectura_disable(self):
-        styles.set_label_style(self.label_readings, False, is_title=True)
+        styles.set_label_style(self.label_signals, False, is_title=True)
         styles.set_button_style(self.btn_plot, False)
         styles.set_button_style(self.btn_play, False)
         styles.set_button_style(self.btn_pause, False)
@@ -352,37 +440,52 @@ class MainWindow(QMainWindow):
         styles.set_checkable_style(self.check_vbat, False)
 
     def trigger_enable(self):
-        styles.set_label_style(self.label_csv_time, True, is_title=True)
-        styles.set_label_style(self.label_trigger, True, is_title=True)
-        styles.set_label_style(self.label_edge, True, is_title=True)
-
-        styles.set_checkable_style(self.radio_trigger_i, True)
-        styles.set_checkable_style(self.radio_trigger_u, True)
-        styles.set_checkable_style(self.radio_rising_edge, True)
-        styles.set_checkable_style(self.radio_falling_edge, True)
-        styles.set_checkable_style(self.input_csv_time, True)
-        styles.set_checkable_style(self.input_trigger_value, True)
+        styles.set_label_style(self.label_export_settings, True, is_title=True)
+        styles.set_label_style(self.label_duration, True)
+        styles.set_label_style(self.label_trigger_edge, True)
+        styles.set_checkable_style(self.spin_export_duration, True)
+        styles.set_checkable_style(self.combo_trigger_edge, True)
+        self._update_trigger_controls()
 
     def trigger_disable(self):
-        styles.set_label_style(self.label_csv_time, False, is_title=True)
-        styles.set_label_style(self.label_trigger, False, is_title=True)
-        styles.set_label_style(self.label_edge, False, is_title=True)
+        for label in (self.label_export_settings, self.label_duration,
+                      self.label_trigger_level, self.label_trigger_channel,
+                      self.label_trigger_edge):
+            styles.set_label_style(label, False, is_title=label is self.label_export_settings)
+        for widget in (self.spin_export_duration, self.spin_trigger_level,
+                       self.combo_trigger_channel, self.combo_trigger_edge):
+            styles.set_checkable_style(widget, False)
 
-        styles.set_checkable_style(self.radio_trigger_i, False)
-        styles.set_checkable_style(self.radio_trigger_u, False)
-        styles.set_checkable_style(self.radio_rising_edge, False)
-        styles.set_checkable_style(self.radio_falling_edge, False)
-        styles.set_checkable_style(self.input_csv_time, False)
-        styles.set_checkable_style(self.input_trigger_value, False)
+    def _update_trigger_controls(self):
+        """Enable channel/level only when a threshold edge is selected."""
+        active = (self.combo_trigger_edge.isEnabled() and
+                  self.combo_trigger_edge.currentData() is not None)
+        styles.set_label_style(self.label_trigger_level, active)
+        styles.set_label_style(self.label_trigger_channel, active)
+        styles.set_checkable_style(self.spin_trigger_level, active)
+        styles.set_checkable_style(self.combo_trigger_channel, active)
 
-    def formato_enable(self):
-        styles.set_label_style(self.label_format, True, is_title=True)
-        styles.set_checkable_style(self.radio_csv, True)
+    def _update_trigger_level_range(self):
+        """Follow the selected channel's calibrated ADC range and unit."""
+        channel = self.combo_trigger_channel.currentData()
+        signal_names = get_data_names(Command.ALL)
+        if channel not in signal_names:
+            return
+        index = signal_names.index(channel)
+        endpoints = (calibrate(Command.ALL, index, 0),
+                     calibrate(Command.ALL, index, 0x0FFF))
+        self.spin_trigger_level.setRange(min(endpoints), max(endpoints))
+        self.spin_trigger_level.setSuffix(
+            " A" if "current" in channel.lower() else " V")
+
+    def mode_enable(self):
+        styles.set_label_style(self.label_mode, True, is_title=True)
+        styles.set_checkable_style(self.radio_export, True)
         styles.set_checkable_style(self.radio_streaming, True)
 
-    def formato_disable(self):
-        styles.set_label_style(self.label_format, False, is_title=True)
-        styles.set_checkable_style(self.radio_csv, False)
+    def mode_disable(self):
+        styles.set_label_style(self.label_mode, False, is_title=True)
+        styles.set_checkable_style(self.radio_export, False)
         styles.set_checkable_style(self.radio_streaming, False)
 
     def ref_enable(self):
@@ -485,88 +588,59 @@ class MainWindow(QMainWindow):
                 self.spinbox_ref_value.setValue(value)
                 styles.set_status_text(self.label_status, "Reference refreshed", "success")
 
-    def update_command(self):
-        isc = self.check_isc.isChecked()
-        ibat = self.check_ibat.isChecked()
-        vbus = self.check_vbus.isChecked()
-        vsc = self.check_vsc.isChecked()
-
-        if isc and ibat and vbus and vsc:
-            self.comando = 7
-        elif isc and vbus and not ibat and not vsc:
-            self.comando = 5
-        elif ibat and vsc and not isc and not vbus:
-            self.comando = 6
-        elif isc and not ibat and not vbus and not vsc:
-            self.comando = 1
-        elif ibat and not isc and not vbus and not vsc:
-            self.comando = 2
-        elif vbus and not isc and not ibat and not vsc:
-            self.comando = 3
-        elif vsc and not isc and not ibat and not vbus:
-            self.comando = 4
-        else:
-            self.comando = 0
-
-        if self.radio_streaming.isChecked():
-            # Streaming carries every channel, so the checkboxes only pick what
-            # to plot and no combination can be wrong.
+    def update_signal_selection(self):
+        """Keep Export feedback useful without restricting signal combinations."""
+        if (not self.radio_export.isChecked() or self._is_acquiring()):
             return
-        if self.comando != 0:
-            styles.set_status_text(self.label_status, "Valid command configuration", "success")
-        else:
-            # CSV records exactly the columns asked for, and the board has no
-            # command for some pairs -- there is no "both currents".
+        selected = self._checked_signals()
+        if selected:
             styles.set_status_text(
                 self.label_status,
-                "The board cannot record this combination to CSV", "error")
+                f"{len(selected)} signal(s) selected for export", "success")
+        else:
+            styles.set_status_text(
+                self.label_status, "Select at least one signal to export", "info")
 
-    def start_csv_acquisition(self):
-        if self.comando == 0:
-            styles.set_status_text(self.label_status, "Configure valid signal combination", "error")
+    def start_export_acquisition(self):
+        if not self._connected() or self._is_acquiring():
+            return
+        output_signals = self._checked_signals()
+        if not output_signals:
+            styles.set_status_text(
+                self.label_status, "Select at least one signal to export", "error")
             return
 
-        if not self.radio_rising_edge.isChecked() and not self.radio_falling_edge.isChecked():
-            styles.set_status_text(self.label_status, "Select trigger edge", "error")
-            return
-
-        try:
-            duration = float(self.input_csv_time.text())
-        except ValueError:
-            duration = 2.0
-
-        try:
-            trigger_val = float(self.input_trigger_value.text())
-        except ValueError:
-            trigger_val = 1.0
-
-        # Route samples to whichever windows are open; opens one showing
-        # everything if the user has not set any up.
-        self._active_signals = get_data_names(self.comando)
-        self.plots.begin(self._active_signals, open_default=True)
-
+        edge = self.combo_trigger_edge.currentData()
         trigger_config = {
-            'enabled': True,
-            'type': 'I' if self.radio_trigger_i.isChecked() else 'U',
-            'edge': 'rising' if self.radio_rising_edge.isChecked() else ('falling' if self.radio_falling_edge.isChecked() else None),
-            'value': trigger_val
+            'enabled': edge is not None,
+            'channel': self.combo_trigger_channel.currentData(),
+            'edge': edge,
+            'value': self.spin_trigger_level.value(),
         }
 
-        self.csv_worker = CsvAcquisitionWorker(self.serial_object, self.comando, duration, trigger_config)
+        # The board always sends every channel. Checkboxes select CSV columns;
+        # the default plot uses the same subset while later plot windows may use
+        # any channel present in the ALL stream.
+        self._active_signals = get_data_names(Command.ALL)
+        self.plots.begin(output_signals, open_default=True)
+
+        self.csv_worker = CsvAcquisitionWorker(
+            self.serial_object, Command.ALL, self.spin_export_duration.value(),
+            output_signals, trigger_config)
         self.csv_worker.data_ready.connect(self.plots.dispatch)
         self.csv_worker.status_msg.connect(self.handle_worker_status)
-        self.csv_worker.finished.connect(self.csv_acquisition_finished)
+        self.csv_worker.finished.connect(self.export_acquisition_finished)
 
         self.csv_worker.start()
         self._update_transport()
 
-    def csv_acquisition_finished(self, filename):
+    def export_acquisition_finished(self, filename):
         self.enable_lectura_signal.emit()
         self._update_transport()
         if filename:
             styles.set_status_text(self.label_status, f"Saved CSV: {filename}", "success")
         else:
-            styles.set_status_text(self.label_status, "CSV Acquisition stopped", "info")
+            styles.set_status_text(self.label_status, "Export stopped", "info")
 
     def start_streaming(self, fresh=True):
         """Stream every channel.
