@@ -10,7 +10,8 @@ this machine happens to have checked out.
     python -m tools.raw_counts 50               # auto-detect, 50 samples
     python -m tools.raw_counts COM3 50          # port + sample count
 
-Column order is physical: I_sc, I_bat, V_bus, V_sc.
+Column order follows the packet payload; for command 7 that is
+I_sc, I_bat, V_bus, V_sc, V_bat.
 """
 import platform
 import sys
@@ -20,14 +21,12 @@ from struct import pack
 from serial import SerialException
 from serial.tools import list_ports
 
+from interfaz.serial_protocol.commands import get_short_names
 from interfaz.serial_protocol.protocol import HessSerialPort
 
 # Comando por defecto: 7 = todas las senales. Con --cmd N se puede pedir otro,
 # para comprobar si el problema depende del canal que se transmite.
 CMD_POR_DEFECTO = 7
-NOMBRES = {1: ["I_sc"], 2: ["I_bat"], 3: ["V_bus"], 4: ["V_sc"],
-           5: ["I_sc", "V_bus"], 6: ["I_bat", "V_sc"],
-           7: ["I_sc", "I_bat", "V_bus", "V_sc"]}
 
 
 def list_available():
@@ -52,10 +51,10 @@ def main():
         k = args.index("--cmd")
         cmd = int(args[k + 1])
         del args[k:k + 2]
-    if cmd not in NOMBRES:
+    nombres = get_short_names(cmd)
+    if not nombres:
         print(f"comando {cmd} no es de datos (validos 1-7)", file=sys.stderr)
         return 1
-    nombres = NOMBRES[cmd]
     # allow a bare sample count as the only argument
     if args and args[0].isdigit():
         args = [None] + args

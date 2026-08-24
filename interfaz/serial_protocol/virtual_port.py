@@ -37,7 +37,7 @@ CHANNELS = {
     Command.VSC:      ('v_sc',),
     Command.ISC_VBUS: ('i_sc', 'v_bus'),
     Command.IBAT_VSC: ('i_bat', 'v_sc'),
-    Command.ALL:      ('i_sc', 'i_bat', 'v_bus', 'v_sc'),
+    Command.ALL:      ('i_sc', 'i_bat', 'v_bus', 'v_sc', 'v_bat'),
 }
 
 REF_WRITE = {Command.REF_ISC: 'i_sc', Command.REF_IBAT: 'i_bat',
@@ -67,6 +67,10 @@ def waveforms(t: float, refs: dict) -> dict:
         # axis is stretched to fit a current swinging over its whole range.
         'v_bus': refs['v_bus'] + 0.4 * math.sin(2 * math.pi * t / 1.1),
         'v_sc':  refs['v_sc'] + 3.0 * _triangle(t, 11.0),
+        # v_bat has no reference to swing around: it is a measurement only,
+        # with no write command in the protocol. A battery under load sags
+        # slowly, so a small drift is a more honest stand-in than a sine.
+        'v_bat': 24.0 - 0.5 * _triangle(t, 23.0),
     }
 
 

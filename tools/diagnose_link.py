@@ -31,11 +31,11 @@ from struct import pack
 from serial import SerialException
 from serial.tools import list_ports
 
+from interfaz.serial_protocol.commands import get_short_names
 from interfaz.serial_protocol.protocol import HessSerialPort
 
 BAUD = 921600
 UMBRAL_CUENTAS = 50      # separa el jitter normal (~2) de una corrupcion (>80)
-NOMBRES = {3: ["V_bus"], 4: ["V_sc"], 7: ["I_sc", "I_bat", "V_bus", "V_sc"]}
 
 
 # ----------------------------------------------------------------------
@@ -153,7 +153,7 @@ def main():
     print()
     filas = []
     for modo, cmd in ensayos:
-        nombres = NOMBRES[cmd]
+        nombres = get_short_names(cmd)
         try:
             sp = abrir(port)
         except SerialException as exc:

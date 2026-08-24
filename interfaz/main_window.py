@@ -107,6 +107,11 @@ class MainWindow(QMainWindow):
         self.check_ibat.stateChanged.connect(self.update_command)
         self.check_vbus.stateChanged.connect(self.update_command)
         self.check_vsc.stateChanged.connect(self.update_command)
+        # check_vbat is connected so the status label stays current, but
+        # update_command() deliberately ignores it: CSV still picks a narrow
+        # command and v_bat only rides along inside ALL. See
+        # docs/csv_export_rework.txt section 1.
+        self.check_vbat.stateChanged.connect(self.update_command)
 
         # Spinbox Configuration
         self.spinbox_ref_value.setDecimals(3)
@@ -127,14 +132,16 @@ class MainWindow(QMainWindow):
     def _checked_signals(self) -> list:
         """Names of the ticked reading checkboxes, in packet order.
 
-        Derived from get_data_names() rather than hardcoded so the names always
-        match the ones the acquisition workers put in their sample dicts.
+        Indexed into the ALL packet's name list rather than hardcoded, so the
+        names always match the ones the acquisition workers put in their sample
+        dicts. Positions rather than per-signal commands: v_bat has no command
+        of its own -- the 4-bit KLV key space is full -- so its only identity is
+        where it sits inside ALL.
         """
-        pairs = ((self.check_isc, Command.ISC),
-                 (self.check_ibat, Command.IBAT),
-                 (self.check_vbus, Command.VBUS),
-                 (self.check_vsc, Command.VSC))
-        return [get_data_names(cmd)[0] for box, cmd in pairs if box.isChecked()]
+        names = get_data_names(Command.ALL)
+        boxes = (self.check_isc, self.check_ibat, self.check_vbus,
+                 self.check_vsc, self.check_vbat)
+        return [names[i] for i, box in enumerate(boxes) if box.isChecked()]
 
     def generate_plot(self):
         """Open a window showing the ticked signals.
@@ -330,6 +337,7 @@ class MainWindow(QMainWindow):
         styles.set_checkable_style(self.check_ibat, True)
         styles.set_checkable_style(self.check_vbus, True)
         styles.set_checkable_style(self.check_vsc, True)
+        styles.set_checkable_style(self.check_vbat, True)
         self._update_transport()
 
     def lectura_disable(self):
@@ -341,6 +349,7 @@ class MainWindow(QMainWindow):
         styles.set_checkable_style(self.check_ibat, False)
         styles.set_checkable_style(self.check_vbus, False)
         styles.set_checkable_style(self.check_vsc, False)
+        styles.set_checkable_style(self.check_vbat, False)
 
     def trigger_enable(self):
         styles.set_label_style(self.label_csv_time, True, is_title=True)
