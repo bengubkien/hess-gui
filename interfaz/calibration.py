@@ -7,13 +7,13 @@
 #   COEFF  = gain_int / 2**20  (per ADC count)
 #   OFFSET = offset_int / 2**20
 COEFF_ISC = 16 * -591 / 2**20     # -9.0179e-3 A/count (recalibrated 2026-08-18)
-COEFF_IBAT = -0.008971907544623
+COEFF_IBAT = -9512 / 2**20        # -9.0714e-3 A/count (recalibrated 2026-08-24, 8 pts 0.12-4.54 A)
 COEFF_VBUS = 8 * 2682 / 2**20     # 2.0462e-2 V/count (recalibrated 2026-08-18, 6 pts 9.2-32.3 V)
 COEFF_VSC = 2 * 3865 / 2**20      # 7.3719e-3 V/count
 
 # Offsets
 OFFSET_ISC = 19994879 / 2**20     # +19.06860 A (recalibrated 2026-08-18)
-OFFSET_IBAT = 18.733570241497013 + 0.275
+OFFSET_IBAT = 20014668 / 2**20    # +19.08747 A (recalibrated 2026-08-24)
 OFFSET_VBUS = 904320 / 2**20      # +0.86243 V (recalibrated 2026-08-18)
 OFFSET_VSC = 473560 / 2**20       # +0.45162 V
 
