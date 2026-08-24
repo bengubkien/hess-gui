@@ -213,9 +213,43 @@ QPushButton[primary="true"]:disabled {{
     border-color: {p.border};
 }}
 
+/* Transport buttons carry painted icons (see interfaz/icons.py), so they only
+   need the padding trimmed to keep the glyph centred in a narrow button. */
+QPushButton#btn_play, QPushButton#btn_pause {{
+    padding: 6px 10px;
+}}
+
 /* Title-bar style icon button (theme toggle). */
 QPushButton#btn_theme_toggle {{
     padding: 6px 12px;
+}}
+
+/* ---- Menus ------------------------------------------------------------- */
+/* Right-click context menus on the text inputs. Unstyled QMenus fall back to
+   the platform palette, which is light even when the app is in dark mode. */
+QMenu {{
+    background-color: {p.surface};
+    color: {p.text};
+    border: 1px solid {p.border};
+    border-radius: 8px;
+    padding: 4px;
+}}
+QMenu::item {{
+    background-color: transparent;
+    padding: 6px 20px;
+    border-radius: 6px;
+}}
+QMenu::item:selected {{
+    background-color: {p.accent};
+    color: {p.on_accent};
+}}
+QMenu::item:disabled {{
+    color: {p.text_muted};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {p.border};
+    margin: 4px 6px;
 }}
 
 /* ---- Checkboxes & radio buttons ---------------------------------------- */

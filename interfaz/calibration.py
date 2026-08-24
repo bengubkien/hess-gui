@@ -66,3 +66,27 @@ def calibrate(key: int, index: int, raw_val: float) -> float:
             f"signal index {index} out of range for key {key} "
             f"({len(funcs)} signal(s))")
     return funcs[index](raw_val)
+
+
+def to_counts(key: int, index: int, value: float) -> int:
+    """Inverse of :func:`calibrate`: engineering units -> raw ADC count.
+
+    Used by the virtual test device to synthesise packets the normal receive
+    path can decode. Every conversion is affine, so probing the forward
+    function at two points recovers it exactly -- there is no second copy of
+    the coefficients to fall out of step the next time they are recalibrated.
+
+    The result is clamped to the ADC's 12-bit range, which is also what the
+    framing layer accepts (see protocol.MAX_ADC_COUNT).
+    """
+    funcs = CALIBRATION_MAP.get(key)
+    if funcs is None:
+        raise CalibrationError(f"no calibration defined for KLV key {key}")
+    if not 0 <= index < len(funcs):
+        raise CalibrationError(
+            f"signal index {index} out of range for key {key} "
+            f"({len(funcs)} signal(s))")
+    f = funcs[index]
+    zero = f(0.0)
+    slope = f(1.0) - zero
+    return max(0, min(round((value - zero) / slope), 0x0FFF))
