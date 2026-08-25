@@ -23,7 +23,8 @@ bytes, i.e. seven 16-bit signals; five are used.
 Keep get_data_names() and calibration.CALIBRATION_MAP in the same order as
 the payload: both are indexed by the signal's position within the packet.
 """
-from enum import IntEnum
+from enum import IntEnum, IntFlag
+from struct import pack
 
 class Command(IntEnum):
     STOP = 0
@@ -48,6 +49,68 @@ class Command(IntEnum):
     REFRESH_VBUS = 15
 
 VALID_DATA_COMMANDS = {1, 2, 3, 4, 5, 6, 7}
+
+#: Configuration writes, host -> board only.
+#:
+#: This direction of the link has never been KLV: it carries bare bytes with no
+#: sync, key or length. A configuration write is the reference-write pattern
+#: with a register address in front:
+#:
+#:     0x1F | address | value[31:24] | value[23:16] | value[15:8] | value[7:0]
+#:
+#: 0x1F sits above the 0-15 range of every existing command, so it cannot be
+#: mistaken for one. Send the whole thing in a single write(): split across two
+#: USB transactions the adapter inserts 1-16 ms between them, and the board
+#: gives up on an unfinished sequence after 100 ms.
+CONFIG_CMD = 0x1F
+
+#: Only register 0 exists so far. The rest of the address space is reserved for
+#: controller gains, so adding them later needs no protocol change.
+CONFIG_ADDR_FLAGS = 0x00
+
+
+class ControlFlag(IntFlag):
+    """Bits of configuration register 0, the control configuration word.
+
+    The values are the bit positions the board's control_config bus uses, not a
+    compact packing: bits 4-6 are genuinely unused. Keeping the numbering means
+    neither side has to reorder anything, so there is one fewer place to get it
+    wrong.
+
+    These replace what used to be physical switches. The board keeps only the
+    two PWM enables, which energise the power stages and so must not depend on
+    software.
+    """
+
+    #: Reserved for the PI/STC selector. The firmware ignores it while its
+    #: USE_STC parameter is 0, and the super-twisting branch is disconnected.
+    CONTROLLER_STC = 1 << 0
+
+    #: Converter 1: cascade closed, i.e. the bus voltage PI generates the
+    #: supercapacitor current reference. Cleared, the current loop follows the
+    #: reference written from here instead.
+    CASCADE_VBUS = 1 << 1
+
+    #: Converter 2: same, for the supercapacitor voltage PI and the battery
+    #: current loop.
+    CASCADE_VSC = 1 << 2
+
+    FEEDFORWARD = 1 << 3
+
+    #: Only the bus voltage PI has gain scheduling; the supercapacitor voltage
+    #: PI is a fixed-gain module and ignores this bit.
+    GAIN_SCHEDULING = 1 << 7
+
+
+def config_write(address: int, value: int) -> bytes:
+    """Bytes of one configuration register write, ready for a single write()."""
+    return (pack('B', CONFIG_CMD) + pack('B', address & 0xFF)
+            + pack('>I', value & 0xFFFFFFFF))
+
+
+def control_config_write(flags: int) -> bytes:
+    """Bytes that write the control configuration word (register 0)."""
+    return config_write(CONFIG_ADDR_FLAGS, int(flags))
 
 def is_valid_command(cmd_val: int) -> bool:
     return cmd_val in VALID_DATA_COMMANDS

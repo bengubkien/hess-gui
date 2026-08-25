@@ -5,15 +5,17 @@ from struct import pack
 
 from PyQt6 import uic
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QMainWindow,
-                             QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QFrame,
+                             QLabel, QMainWindow, QVBoxLayout, QWidget)
 from PyQt6.QtCore import pyqtSignal, QTimer
 
 from interfaz.serial_protocol.protocol import HessSerialPort
 from interfaz.serial_protocol.ports import available_ports
 from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
                                                    VIRTUAL_PORT_LABEL)
-from interfaz.serial_protocol.commands import Command, get_data_names
+from interfaz.serial_protocol.commands import (Command, ControlFlag,
+                                                control_config_write,
+                                                get_data_names)
 from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
 from interfaz.acquisition.streaming_worker import StreamingWorker
 from interfaz.plotting.plot_manager import PlotManager
@@ -52,6 +54,7 @@ class MainWindow(QMainWindow):
         uic.loadUi(ui_path, self)
         self.setWindowTitle("HESS GUI")
         self._compose_settings_columns()
+        self._compose_control_column()
         self._responsive_layout_mode = None
         self._update_responsive_layout()
 
@@ -182,29 +185,169 @@ class MainWindow(QMainWindow):
         self.verticalLayout_2.addWidget(self.frame_4)
         self.verticalLayout_2.addStretch(1)
 
+    def _compose_control_column(self):
+        """Control configuration: what used to be the switches on the board.
+
+        Built here rather than in the .ui file for the same reason the left
+        column is -- the grouping is a layout decision, not a Designer one.
+        """
+        self.right_column = QWidget(self.centralwidget)
+        self.right_column.setObjectName("right_column")
+        self.right_column_layout = QVBoxLayout(self.right_column)
+        self.right_column_layout.setContentsMargins(0, 0, 0, 0)
+        self.right_column_layout.setSpacing(8)
+
+        card = QFrame(self.right_column)
+        card.setObjectName("frame_control")
+        # Dynamic property the global stylesheet keys off to paint a surface
+        # (see interfaz.theme); plain frames stay transparent.
+        card.setProperty("card", True)
+        card.setFrameShape(QFrame.Shape.StyledPanel)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(8, 8, 8, 8)
+        card_layout.setSpacing(5)
+
+        self.label_control = QLabel("Control", card)
+        self.label_control.setProperty("role", "title")
+        self.label_control.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_layout.addWidget(self.label_control)
+
+        # Order follows the signal path: the outer loops first, then the terms
+        # layered on top of them.
+        specs = (
+            ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
+             "Bus voltage cascade",
+             "Closed: the bus voltage PI sets the supercapacitor current "
+             "reference.\nOpen: that current follows the reference loaded "
+             "here."),
+            ("check_cascade_vsc", ControlFlag.CASCADE_VSC,
+             "SC voltage cascade",
+             "Closed: the supercapacitor voltage PI sets the battery current "
+             "reference.\nOpen: that current follows the reference loaded "
+             "here."),
+            ("check_feedforward", ControlFlag.FEEDFORWARD,
+             "Feedforward",
+             "Adds the feedforward term to both duty cycles."),
+            ("check_gain_scheduling", ControlFlag.GAIN_SCHEDULING,
+             "Gain scheduling",
+             "Bus voltage loop only: the supercapacitor voltage PI is a "
+             "fixed-gain module and ignores this bit."),
+        )
+
+        self._control_checks = {}
+        for attr, flag, text, tip in specs:
+            box = QCheckBox(text, card)
+            box.setObjectName(attr)
+            box.setToolTip(tip)
+            box.setEnabled(False)
+            card_layout.addWidget(box)
+            setattr(self, attr, box)
+            self._control_checks[flag] = box
+            box.toggled.connect(self._on_control_config_changed)
+
+        self.label_control_hint = QLabel(
+            "PWM enables stay on the board (SW0, SW1).", card)
+        self.label_control_hint.setWordWrap(True)
+        self.label_control_hint.setEnabled(False)
+        card_layout.addWidget(self.label_control_hint)
+
+        self.right_column_layout.addWidget(card)
+        self.right_column_layout.addStretch(1)
+
+        # The board is only told what to do once the operator actually asks for
+        # something. Pushing this panel's defaults the moment a second copy of
+        # the interface connects would open both cascades on a board that is
+        # already running.
+        self._control_config_asserted = False
+        self._control_config_timer = QTimer(self)
+        self._control_config_timer.setInterval(1000)
+        self._control_config_timer.timeout.connect(self._refresh_control_config)
+        self._control_config_timer.start()
+
+    # ------------------------------------------------------------------
+    # control configuration
+    # ------------------------------------------------------------------
+    def _control_flags(self) -> int:
+        """The configuration word the checkboxes currently describe."""
+        flags = 0
+        for flag, box in self._control_checks.items():
+            if box.isChecked():
+                flags |= int(flag)
+        return flags
+
+    def _send_control_config(self) -> bool:
+        if not self._connected():
+            return False
+        try:
+            self.serial_object.write(control_config_write(self._control_flags()))
+        except Exception as e:
+            styles.set_status_text(
+                self.label_status, f"Control configuration failed: {e}", "error")
+            return False
+        return True
+
+    def _on_control_config_changed(self):
+        if not self._connected():
+            styles.set_status_text(self.label_status, "Serial not connected", "error")
+            return
+        if self._send_control_config():
+            self._control_config_asserted = True
+            styles.set_status_text(
+                self.label_status, "Control configuration sent", "success")
+
+    def _refresh_control_config(self):
+        """Re-send periodically so a board reset cannot leave this panel lying.
+
+        There is no readback: the board never reports its configuration, and
+        with the switches gone nothing else shows it either. Power-cycling or
+        reprogramming the board silently returns it to all zeros while these
+        boxes still show whatever was last chosen. Re-sending the same word
+        once a second is idempotent and closes that gap without needing a new
+        packet type.
+        """
+        if self._control_config_asserted and self._connected():
+            self._send_control_config()
+
+    def _set_control_config_enabled(self, enabled: bool):
+        for box in self._control_checks.values():
+            styles.set_checkable_style(box, enabled)
+        styles.set_label_style(self.label_control, enabled, is_title=True)
+        styles.set_label_style(self.label_control_hint, enabled)
+
     def _update_responsive_layout(self):
-        """Keep two flexible columns and give settings more room when wide."""
-        mode = "wide" if self.width() >= 820 else "compact"
+        """Three columns when there is room; the control card wraps below if not."""
+        mode = "wide" if self.width() >= 1100 else "compact"
         if mode == self._responsive_layout_mode:
             return
 
-        columns = (self.left_column, self.center_column)
+        columns = (self.left_column, self.center_column, self.right_column)
         for widget in columns:
             self.body_layout.removeWidget(widget)
 
         alignment = Qt.AlignmentFlag.AlignTop
-        for column, widget in enumerate(columns):
-            self.body_layout.addWidget(widget, 0, column, 1, 1, alignment)
-
-        # Equal widths remain readable near the minimum size. On wide windows,
-        # the denser settings column receives a little more of the spare room.
-        stretches = (2, 3) if mode == "wide" else (1, 1)
+        if mode == "wide":
+            for column, widget in enumerate(columns):
+                self.body_layout.addWidget(widget, 0, column, 1, 1, alignment)
+            # The denser settings column receives a little more of the spare room.
+            stretches = (2, 3, 2)
+        else:
+            # Three columns below ~1100 px leave every card too narrow to read,
+            # so the control card wraps onto its own row instead of squeezing
+            # the other two.
+            self.body_layout.addWidget(self.left_column, 0, 0, 1, 1, alignment)
+            self.body_layout.addWidget(self.center_column, 0, 1, 1, 1, alignment)
+            self.body_layout.addWidget(self.right_column, 1, 0, 1, 2, alignment)
+            stretches = (1, 1, 0)
 
         for column, stretch in enumerate(stretches):
             self.body_layout.setColumnStretch(column, stretch)
-        self.body_layout.setColumnStretch(2, 0)
+        self.body_layout.setColumnStretch(3, 0)
+
+        # Keep the cards pinned to the top: the stretch goes on the first row
+        # that has nothing in it.
         self.body_layout.setRowStretch(0, 0)
-        self.body_layout.setRowStretch(1, 1)
+        self.body_layout.setRowStretch(1, 1 if mode == "wide" else 0)
+        self.body_layout.setRowStretch(2, 0 if mode == "wide" else 1)
         self._responsive_layout_mode = mode
         self.body_layout.invalidate()
 
@@ -395,6 +538,9 @@ class MainWindow(QMainWindow):
 
         styles.set_status_text(self.label_status, f"Connected to: {self.port}", "success")
         self.enable_ref_signal.emit()
+        # Enabled, but nothing is sent yet: the board keeps whatever it has
+        # until the operator changes something here. See _refresh_control_config.
+        self._set_control_config_enabled(True)
 
         styles.set_button_style(self.btn_disconnect, True)
         styles.set_button_style(self.btn_refresh_ports, False)
@@ -415,6 +561,10 @@ class MainWindow(QMainWindow):
                 pass
         self.disable_ref_signal.emit()
         self.disable_load_ref_signal.emit()
+        self._set_control_config_enabled(False)
+        # Reconnecting starts over: the next session must not resume pushing a
+        # configuration the operator has not asked for again.
+        self._control_config_asserted = False
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
 
         styles.set_button_style(self.btn_connect, True)
@@ -587,7 +737,8 @@ class MainWindow(QMainWindow):
             if value is None:
                 styles.set_status_text(
                     self.label_status,
-                    "No reply from the board (is the comms switch on?)", "error")
+                    "No reply from the board (check the cable and the port)",
+                    "error")
             else:
                 self.spinbox_ref_value.setValue(value)
                 styles.set_status_text(self.label_status, "Reference refreshed", "success")

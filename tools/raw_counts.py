@@ -102,7 +102,7 @@ def main():
     try:
         while len(muestras) < n:
             if time.monotonic() > deadline:
-                print("Timed out waiting for data. Is the comms switch on?",
+                print("Timed out waiting for data. Check the cable and the port.",
                       file=sys.stderr)
                 break
             for key, payload in sp.read_packets(accept_keys={cmd}):

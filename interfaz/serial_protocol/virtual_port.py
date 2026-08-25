@@ -18,7 +18,8 @@ from struct import unpack
 from serial import Serial
 
 from interfaz.calibration import to_counts
-from interfaz.serial_protocol.commands import Command
+from interfaz.serial_protocol.commands import (Command, CONFIG_CMD,
+                                                CONFIG_ADDR_FLAGS)
 from interfaz.serial_protocol.protocol import HessSerialPort, SYNC
 
 #: Sentinel stored as the port combo userData for the test device.
@@ -105,6 +106,11 @@ class VirtualHessPort(HessSerialPort):
         self._t0 = time.perf_counter()
         self._generated = 0
         self._refs = dict(DEFAULT_REFS)
+        #: Last control configuration word written (register 0). Stored so a
+        #: write is accepted and can be inspected from a test; it deliberately
+        #: does not alter the synthetic waveforms, which model a plant, not a
+        #: controller.
+        self.control_config = 0
 
         self.is_open = True
 
@@ -145,7 +151,12 @@ class VirtualHessPort(HessSerialPort):
     def write(self, data) -> int:
         cmd = data[0] if data else Command.STOP
         with self._lock:
-            if cmd in CHANNELS:
+            if cmd == CONFIG_CMD:
+                # 0x1F | address | 4 value bytes. An unimplemented address is
+                # dropped, the same as the board does.
+                if len(data) >= 6 and data[1] == CONFIG_ADDR_FLAGS:
+                    self.control_config = unpack('>I', bytes(data[2:6]))[0] & 0xFF
+            elif cmd in CHANNELS:
                 self._command = cmd
                 self._t0 = time.perf_counter()
                 self._generated = 0
