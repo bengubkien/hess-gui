@@ -219,11 +219,6 @@ QPushButton#btn_play, QPushButton#btn_pause {{
     padding: 6px 10px;
 }}
 
-/* Title-bar style icon button (theme toggle). */
-QPushButton#btn_theme_toggle {{
-    padding: 6px 12px;
-}}
-
 /* ---- Menus ------------------------------------------------------------- */
 /* Right-click context menus on the text inputs. Unstyled QMenus fall back to
    the platform palette, which is light even when the app is in dark mode. */

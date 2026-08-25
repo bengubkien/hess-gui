@@ -21,6 +21,7 @@ from interfaz.calibration import calibrate
 from interfaz import styles
 from interfaz.icons import transport_icon, ICON_PX
 from interfaz.theme import ThemeManager
+from interfaz.theme_switch import ThemeSwitch
 
 
 _TRIGGER_CHANNEL_LABELS = {
@@ -49,7 +50,7 @@ class MainWindow(QMainWindow):
         # Load Qt Designer layout relative to module location
         ui_path = os.path.join(os.path.dirname(__file__), 'main_window.ui')
         uic.loadUi(ui_path, self)
-        self.setWindowTitle("HESS Interface")
+        self.setWindowTitle("HESS GUI")
         self._compose_settings_columns()
         self._responsive_layout_mode = None
         self._update_responsive_layout()
@@ -59,8 +60,11 @@ class MainWindow(QMainWindow):
         # open plot windows through _on_theme_changed.
         self.theme = ThemeManager(QApplication.instance(), self)
         self.plots = PlotManager(self.theme, self)
+        self.theme_switch = ThemeSwitch(self.theme.current(), self)
+        self.header_layout.addWidget(self.theme_switch)
+        self.theme_switch.set_state(self.theme.is_dark())
         self.theme.theme_changed.connect(self._on_theme_changed)
-        self.btn_theme_toggle.clicked.connect(self.theme.toggle)
+        self.theme_switch.toggled.connect(lambda _: self.theme.toggle())
         self.theme.apply()
 
         styles.set_status_text(self.label_status, "Ready", "info")
@@ -205,8 +209,8 @@ class MainWindow(QMainWindow):
         self.body_layout.invalidate()
 
     def _on_theme_changed(self, palette):
-        """React to a theme switch: update the toggle label and every open plot."""
-        self.btn_theme_toggle.setText("Light mode" if self.theme.is_dark() else "Dark mode")
+        """React to a theme switch: recolor the toggle and every open plot."""
+        self.theme_switch.apply_theme(palette)
         self._apply_transport_icons(palette)
         self.plots.apply_theme(palette)
 
