@@ -5,7 +5,6 @@ from interfaz.calibration import calibrate, CalibrationError
 from interfaz.serial_protocol.commands import Command, get_data_names
 from interfaz.serial_protocol.protocol import HessSerialPort
 
-REF_KEYS = frozenset({12, 13, 14, 15})
 PLOT_HZ = 50.0                      # cap on how often the live plot is updated
 
 
@@ -13,14 +12,11 @@ class StreamingWorker(QThread):
     data_ready = pyqtSignal(float, dict) # timestamp, values_dict
     finished = pyqtSignal()
     status_msg = pyqtSignal(str, str)    # message, type ("success", "error", "info")
-    ref_refreshed = pyqtSignal(float)
 
     def __init__(self, serial_port, command, ctrl):
         """
         ctrl: dict shared with MainWindow containing keys:
             - 'break': bool
-            - 'ref_key': int
-            - 'ref_val': float
         """
         super().__init__()
         self.serial_port = serial_port
@@ -41,7 +37,6 @@ class StreamingWorker(QThread):
             return
 
         self.ctrl['break'] = False
-        self.ctrl['ref_key'] = 0
         self.time_elapsed = 0.0
 
         t0 = time.perf_counter()
@@ -51,9 +46,8 @@ class StreamingWorker(QThread):
 
         while not self.ctrl['break']:
             try:
-                pending_ref = self.ctrl['ref_key']
-                accept = {self.command} | ({pending_ref} if pending_ref else set())
-                packets = self.serial_port.read_packets(accept_keys=accept)
+                packets = self.serial_port.read_packets(
+                    accept_keys={self.command})
                 now = time.perf_counter() - t0
 
                 if not packets:
@@ -64,14 +58,7 @@ class StreamingWorker(QThread):
                 # every one just to discard it would starve the GUI.
                 newest = None
                 for key, payload in packets:
-                    if key in REF_KEYS:
-                        if key == pending_ref and len(payload) == 4:
-                            val = int.from_bytes(payload, byteorder='big') / (2 ** 20)
-                            self.ctrl['ref_val'] = val
-                            self.ctrl['ref_key'] = 0
-                            pending_ref = 0
-                            self.ref_refreshed.emit(val)
-                    elif len(payload) == 2 * n_expected:
+                    if len(payload) == 2 * n_expected:
                         newest = (key, payload)
                     else:
                         bad_samples += 1

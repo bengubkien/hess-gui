@@ -839,39 +839,20 @@
           </widget>
          </item>
          <item>
-          <widget class="QDoubleSpinBox" name="spinbox_ref_value">
-           <property name="enabled">
-            <bool>false</bool>
-           </property>
-           <property name="cursor">
-            <cursorShape>IBeamCursor</cursorShape>
-           </property>
-           <property name="alignment">
-            <set>Qt::AlignCenter</set>
-           </property>
-          </widget>
-         </item>
-         <item>
-          <layout class="QHBoxLayout" name="reference_buttons_layout">
+          <layout class="QHBoxLayout" name="reference_value_layout">
            <property name="spacing">
             <number>6</number>
            </property>
-           <property name="topMargin">
-            <number>4</number>
-           </property>
            <item>
-            <widget class="QPushButton" name="btn_refresh_ref">
+            <widget class="QDoubleSpinBox" name="spinbox_ref_value">
              <property name="enabled">
               <bool>false</bool>
              </property>
              <property name="cursor">
-              <cursorShape>PointingHandCursor</cursorShape>
+              <cursorShape>IBeamCursor</cursorShape>
              </property>
-             <property name="toolTip">
-              <string>Read the reference the board is currently using</string>
-             </property>
-             <property name="text">
-              <string>REFRESH</string>
+             <property name="alignment">
+              <set>Qt::AlignCenter</set>
              </property>
             </widget>
            </item>
@@ -887,7 +868,7 @@
               <cursorShape>PointingHandCursor</cursorShape>
              </property>
              <property name="toolTip">
-              <string>Write the value above to the board</string>
+              <string>Write the value beside it to the board</string>
              </property>
              <property name="text">
               <string>LOAD</string>

@@ -168,7 +168,6 @@ class MainWindow(QMainWindow):
         self.btn_disconnect.clicked.connect(self.disable_mode_signal)
         self.btn_disconnect.clicked.connect(self.disable_trigger_signal)
         self.btn_load_ref.clicked.connect(self.load_reference)
-        self.btn_refresh_ref.clicked.connect(self.refresh_reference)
 
         self.btn_plot.clicked.connect(self.generate_plot)
         self.btn_play.clicked.connect(self.play)
@@ -182,7 +181,9 @@ class MainWindow(QMainWindow):
         self.stream_started = False
         self._active_signals = []   # what the running acquisition carries
         self._paused = False        # pause keeps the traces; a fresh run clears
-        self.ctrl = {'break': False, 'ref_key': 0, 'ref_val': 0}
+        self.ctrl = {'break': False}
+        # Readback key -> reference the board reported at connect.
+        self._board_refs = {}
         self.serial_object = None
 
         # Link Thread / Worker Management signals
@@ -202,6 +203,7 @@ class MainWindow(QMainWindow):
                       self.radio_ref_vbus, self.radio_ref_vsc):
             radio.clicked.connect(self.ref_load_enable)
             radio.clicked.connect(self._update_ref_range)
+            radio.clicked.connect(self._show_board_reference)
 
         # In both modes the board streams ALL. The checkboxes choose the
         # signals the user wants to view, and in Export mode the CSV columns.
@@ -215,6 +217,8 @@ class MainWindow(QMainWindow):
         self.spinbox_ref_value.setButtonSymbols(
             QAbstractSpinBox.ButtonSymbols.NoButtons)
         self._update_ref_range()
+        # The box takes the spare width; LOAD keeps its natural size beside it.
+        self.reference_value_layout.setStretch(0, 1)
 
         # Everything past the connection card is dead until a board answers.
         # Starting in the disabled look says so; the cards used to open with
@@ -758,6 +762,9 @@ class MainWindow(QMainWindow):
 
         styles.set_status_text(self.label_status, f"Connected to: {self.port}", "success")
         self.enable_ref_signal.emit()
+        # Make the board hand over the references it is already holding, so
+        # the value box never shows a number nobody has confirmed.
+        self.sync_board_references()
         # Enabled, but nothing is sent yet: the board keeps whatever it has
         # until the operator changes something here. See _refresh_control_config.
         self._set_control_config_enabled(True)
@@ -781,6 +788,7 @@ class MainWindow(QMainWindow):
                 pass
         self.disable_ref_signal.emit()
         self.disable_load_ref_signal.emit()
+        self._board_refs.clear()
         self._set_control_config_enabled(False)
         # Reconnecting starts over: the next session must not resume pushing a
         # configuration the operator has not asked for again.
@@ -915,12 +923,10 @@ class MainWindow(QMainWindow):
     def ref_load_enable(self):
         styles.set_checkable_style(self.spinbox_ref_value, True)
         styles.set_button_style(self.btn_load_ref, True)
-        styles.set_button_style(self.btn_refresh_ref, True)
 
     def ref_load_disable(self):
         styles.set_checkable_style(self.spinbox_ref_value, False)
         styles.set_button_style(self.btn_load_ref, False)
-        styles.set_button_style(self.btn_refresh_ref, False)
 
     def load_reference(self):
         if self.serial_object is None or not self.serial_object.is_open:
@@ -954,50 +960,56 @@ class MainWindow(QMainWindow):
         self.serial_object.write(pack('B', cmd) + pack('>i', int(valor_clampeado)))
         styles.set_status_text(self.label_status, "Reference loaded", "success")
 
-    def refresh_reference(self):
-        if self.serial_object is None or not self.serial_object.is_open:
-            styles.set_status_text(self.label_status, "Serial not connected", "error")
+    def _reference_keys(self):
+        """Reference radio -> readback command for that channel."""
+        return {self.radio_ref_isc: Command.REFRESH_ISC,
+                self.radio_ref_ibat: Command.REFRESH_IBAT,
+                self.radio_ref_vbus: Command.REFRESH_VBUS,
+                self.radio_ref_vsc: Command.REFRESH_VSC}
+
+    def sync_board_references(self):
+        """Read the four references the board is holding, right after connect.
+
+        This used to be the REFRESH button: one channel at a time, whenever
+        the operator remembered to press it, so the value box could sit on a
+        number the board had never confirmed. Asking once at connect covers
+        every channel before any of them can be shown.
+
+        The four commands go out together and the replies are collected under
+        a single deadline; asking one at a time would multiply the wait for a
+        board that is not answering at all.
+        """
+        self._board_refs.clear()
+        if not self._connected():
             return
 
-        if self.radio_ref_isc.isChecked():
-            print("Refreshing I1 ref")
-            wait = Command.REFRESH_ISC
-        elif self.radio_ref_ibat.isChecked():
-            print("Refreshing I2 ref")
-            wait = Command.REFRESH_IBAT
-        elif self.radio_ref_vbus.isChecked():
-            print("Refreshing V1 ref")
-            wait = Command.REFRESH_VBUS
-        elif self.radio_ref_vsc.isChecked():
-            print("Refreshing V2 ref")
-            wait = Command.REFRESH_VSC
-        else:
-            styles.set_status_text(self.label_status, "Select reference channel", "error")
-            return
+        pending = set(self._reference_keys().values())
+        for key in pending:
+            self.serial_object.write(pack('B', key))
 
-        self.serial_object.write(pack('B', wait))
+        deadline = time.monotonic() + 2.0
+        while pending and time.monotonic() < deadline:
+            for key, payload in self.serial_object.read_packets(accept_keys=pending):
+                if len(payload) == 4:
+                    # Signed: both current references are bipolar, and reading
+                    # them unsigned turns a small negative one into a huge
+                    # positive number.
+                    self._board_refs[key] = int.from_bytes(
+                        payload, byteorder='big', signed=True) / (2 ** 20)
+                    pending.discard(key)
 
-        if self.stream_started:
-            self.ctrl['ref_key'] = wait
-            # The streaming worker will read the reference from serial, update self.ctrl['ref_val'],
-            # and emit the ref_refreshed signal which is connected to self.spinbox_ref_value.setValue.
-        else:
-            value = None
-            deadline = time.monotonic() + 2.0
-            while value is None and time.monotonic() < deadline:
-                for key, payload in self.serial_object.read_packets(accept_keys={wait}):
-                    if len(payload) == 4:
-                        value = int.from_bytes(payload, byteorder='big') / (2 ** 20)
-                        break
+        if pending:
+            styles.set_status_text(
+                self.label_status,
+                "The board did not report its loaded reference", "error")
+        self._show_board_reference()
 
-            if value is None:
-                styles.set_status_text(
-                    self.label_status,
-                    "No reply from the board (check the cable and the port)",
-                    "error")
-            else:
-                self.spinbox_ref_value.setValue(value)
-                styles.set_status_text(self.label_status, "Reference refreshed", "success")
+    def _show_board_reference(self):
+        """Put the board's own value for the selected channel in the box."""
+        for radio, key in self._reference_keys().items():
+            if radio.isChecked() and key in self._board_refs:
+                self.spinbox_ref_value.setValue(self._board_refs[key])
+                return
 
     def update_signal_selection(self):
         """Keep Export feedback useful without restricting signal combinations."""
@@ -1079,7 +1091,6 @@ class MainWindow(QMainWindow):
         self.streaming_worker.data_ready.connect(self.plots.dispatch)
         self.streaming_worker.data_ready.connect(self._on_sample)
         self.streaming_worker.status_msg.connect(self.handle_worker_status)
-        self.streaming_worker.ref_refreshed.connect(self.spinbox_ref_value.setValue)
         self.streaming_worker.finished.connect(self.streaming_finished)
 
         self.streaming_worker.start()
