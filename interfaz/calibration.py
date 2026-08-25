@@ -10,18 +10,14 @@ COEFF_ISC = 16 * -591 / 2**20     # -9.0179e-3 A/count (recalibrated 2026-08-18)
 COEFF_IBAT = -9512 / 2**20        # -9.0714e-3 A/count (recalibrated 2026-08-24, 8 pts 0.12-4.54 A)
 COEFF_VBUS = 8 * 2682 / 2**20     # 2.0462e-2 V/count (recalibrated 2026-08-18, 6 pts 9.2-32.3 V)
 COEFF_VSC = 2 * 3865 / 2**20      # 7.3719e-3 V/count
-# WARNING: v_bat has never been calibrated against a reference on this board.
-# These are the hss-vehicular values, carried over unchanged, and they are the
-# only channel still in that state. Treat readings as provisional until they
-# are checked with tools/raw_counts.py against a known battery voltage.
-COEFF_VBAT = 7938 / 2**20         # 7.5703e-3 V/count (inherited, unverified)
+COEFF_VBAT = 7755 / 2**20         # 7.3957e-3 V/count (recalibrated 2026-08-25, 6 pts 10.0-24.0 V)
 
 # Offsets
 OFFSET_ISC = 19994879 / 2**20     # +19.06860 A (recalibrated 2026-08-18)
 OFFSET_IBAT = 20014668 / 2**20    # +19.08747 A (recalibrated 2026-08-24)
 OFFSET_VBUS = 904320 / 2**20      # +0.86243 V (recalibrated 2026-08-18)
 OFFSET_VSC = 473560 / 2**20       # +0.45162 V
-OFFSET_VBAT = -59165 / 2**20      # -0.05642 V (inherited, unverified)
+OFFSET_VBAT = -86298 / 2**20      # -0.08230 V (recalibrated 2026-08-25)
 
 def conv_isc(dato: float) -> float:
     """Convert raw value to Short Circuit current (Isc) in Amperes."""
