@@ -6,7 +6,8 @@ from struct import pack
 from PyQt6 import uic
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QFrame,
-                             QLabel, QMainWindow, QVBoxLayout, QWidget)
+                             QHBoxLayout, QLabel, QMainWindow, QSizePolicy,
+                             QVBoxLayout, QWidget)
 from PyQt6.QtCore import pyqtSignal, QTimer
 
 from interfaz.serial_protocol.protocol import HessSerialPort
@@ -15,7 +16,8 @@ from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT
                                                    VIRTUAL_PORT_LABEL)
 from interfaz.serial_protocol.commands import (Command, ControlFlag,
                                                 control_config_write,
-                                                get_data_names)
+                                                get_data_names,
+                                                get_short_names)
 from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
 from interfaz.acquisition.streaming_worker import StreamingWorker
 from interfaz.plotting.plot_manager import PlotManager
@@ -26,13 +28,67 @@ from interfaz.theme import ThemeManager
 from interfaz.theme_switch import ThemeSwitch
 
 
-_TRIGGER_CHANNEL_LABELS = {
-    "Supercapacitor current": "iSC",
-    "Battery current": "iBAT",
-    "Bus voltage": "vBUS",
-    "Supercapacitor voltage": "vSC",
-    "Battery voltage": "vBAT",
+#: Short label for each signal, used wherever the full name does not fit: the
+#: trigger channel combo and the live readouts in the status bar.
+#:
+#: Taken from the protocol's own table rather than written out again here, and
+#: lower-cased to match the notation the control panel and the firmware use
+#: (`v_bus`, `i_sc`). One spelling of a signal across the whole window.
+_SIGNAL_LABELS = {
+    name: short.lower() for name, short
+    in zip(get_data_names(Command.ALL), get_short_names(Command.ALL))
 }
+
+#: The control configuration bits, grouped by the converter they act on.
+#:
+#: The board's two converters are not interchangeable and the bits are not
+#: symmetric -- gain scheduling exists on converter 1 only -- so the panel says
+#: which is which instead of presenting four unrelated switches. Converter 1 is
+#: the supercapacitor side: its inner loop drives i_sc and its outer loop
+#: regulates the bus. Converter 2 is the battery side: i_bat inside, the
+#: supercapacitor voltage outside. See boost-fw control_subsystem.v.
+#:
+#: Each entry is (caption, signal path, rows), and each row is
+#: (attribute, flag, checkbox text, status-bar chip, tooltip). An empty signal
+#: path leaves the caption on its own.
+#:
+#: Both cascade bits carry the same label: inside a sub-card that already names
+#: its converter, "Outer voltage loop" says everything the longer name did. The
+#: chips have to stand alone in the status bar, so those keep the number.
+_CONTROL_GROUPS = (
+    ("Converter 1 · Supercapacitor", "v_bus → i_sc", (
+        ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
+         "Outer voltage loop", "PI_V-1",
+         "Closed: the bus voltage PI sets the supercapacitor current "
+         "reference.\nOpen: that current follows the reference loaded here."),
+        ("check_gain_scheduling", ControlFlag.GAIN_SCHEDULING,
+         "Voltage gain scheduling", "GS-1",
+         "Bus voltage loop only: the supercapacitor voltage PI is a "
+         "fixed-gain module and ignores this bit."),
+    )),
+    ("Converter 2 · Battery", "v_sc → i_bat", (
+        ("check_cascade_vsc", ControlFlag.CASCADE_VSC,
+         "Outer voltage loop", "PI_V-2",
+         "Closed: the supercapacitor voltage PI sets the battery current "
+         "reference.\nOpen: that current follows the reference loaded here."),
+    )),
+    ("Both converters", "", (
+        ("check_feedforward", ControlFlag.FEEDFORWARD,
+         "Feedforward", "FF",
+         "Adds the feedforward term to both duty cycles."),
+    )),
+)
+
+
+def _unit_of(signal_name: str) -> str:
+    """Engineering unit of a signal, from its name.
+
+    The five channels are three voltages and two currents, and the names say
+    which is which; a second table mapping name to unit would only be one more
+    thing to keep in step with the packet.
+    """
+    return "A" if "current" in signal_name.lower() else "V"
+
 
 class MainWindow(QMainWindow):
     enable_lectura_signal = pyqtSignal()
@@ -55,8 +111,10 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("HESS GUI")
         self._compose_settings_columns()
         self._compose_control_column()
+        self._compose_status_bar()
+        self._assemble_columns()
         self._responsive_layout_mode = None
-        self._update_responsive_layout()
+        self._update_status_density()
 
         # Theme management: apply the global stylesheet and wire the toggle.
         # PlotManager must exist before the first apply(), which recolors any
@@ -84,7 +142,7 @@ class MainWindow(QMainWindow):
 
         for name in get_data_names(Command.ALL):
             self.combo_trigger_channel.addItem(
-                _TRIGGER_CHANNEL_LABELS.get(name, name), name)
+                _SIGNAL_LABELS.get(name, name), name)
         self.combo_trigger_edge.addItem("Skip", None)
         self.combo_trigger_edge.addItem("Rising", "rising")
         self.combo_trigger_edge.addItem("Falling", "falling")
@@ -140,10 +198,10 @@ class MainWindow(QMainWindow):
         self.disable_load_ref_signal.connect(self.ref_load_disable)
 
         # Connect references checkboxes to load enable
-        self.radio_ref_isc.clicked.connect(self.ref_load_enable)
-        self.radio_ref_ibat.clicked.connect(self.ref_load_enable)
-        self.radio_ref_vbus.clicked.connect(self.ref_load_enable)
-        self.radio_ref_vsc.clicked.connect(self.ref_load_enable)
+        for radio in (self.radio_ref_isc, self.radio_ref_ibat,
+                      self.radio_ref_vbus, self.radio_ref_vsc):
+            radio.clicked.connect(self.ref_load_enable)
+            radio.clicked.connect(self._update_ref_range)
 
         # In both modes the board streams ALL. The checkboxes choose the
         # signals the user wants to view, and in Export mode the CSV columns.
@@ -154,6 +212,19 @@ class MainWindow(QMainWindow):
         # Spinbox Configuration
         self.spinbox_ref_value.setDecimals(3)
         self.spinbox_ref_value.setSingleStep(0.005)
+        self.spinbox_ref_value.setButtonSymbols(
+            QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self._update_ref_range()
+
+        # Everything past the connection card is dead until a board answers.
+        # Starting in the disabled look says so; the cards used to open with
+        # bright titles over controls that ignored every click.
+        self.mode_disable()
+        self.lectura_disable()
+        self.trigger_disable()
+        self.ref_disable()
+        self.ref_load_disable()
+        self._set_control_config_enabled(False)
 
         # Prepopulate ports list
         self.refresh_ports()
@@ -161,41 +232,40 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "_responsive_layout_mode"):
-            self._update_responsive_layout()
+            self._update_status_density()
 
     def _compose_settings_columns(self):
-        """Group connection/reference controls apart from mode settings."""
+        """Wrap the connection card in a column of its own.
+
+        The .ui file declares the cards and this decides which column each ends
+        up in. Keeping that split means a card can be moved between columns
+        without reopening Designer, which is how the Reference card came to sit
+        under Control (see _compose_control_column).
+        """
         self.left_column = QWidget(self.centralwidget)
         self.left_column.setObjectName("left_column")
         self.left_column_layout = QVBoxLayout(self.left_column)
         self.left_column_layout.setContentsMargins(0, 0, 0, 0)
-        self.left_column_layout.setSpacing(8)
-
-        # Reference actions belong to the Reference card, not the Streaming
-        # card that happened to contain it in the original Designer layout.
-        self.verticalLayout_12.addWidget(self.btn_refresh_ref)
-        self.verticalLayout_12.addWidget(self.btn_load_ref)
+        self.left_column_layout.setSpacing(10)
 
         self.left_column_layout.addWidget(self.frame_2)
-        self.left_column_layout.addWidget(self.frame_7)
         self.left_column_layout.addStretch(1)
 
-        # Mode, Export and Streaming form one settings column, in workflow
-        # order. Moving a widget automatically removes it from its old layout.
-        self.verticalLayout_2.addWidget(self.frame_4)
         self.verticalLayout_2.addStretch(1)
 
     def _compose_control_column(self):
-        """Control configuration: what used to be the switches on the board.
+        """Control configuration, and the references the open loops follow.
 
-        Built here rather than in the .ui file for the same reason the left
-        column is -- the grouping is a layout decision, not a Designer one.
+        The two belong together: every switch here decides whether a loop takes
+        its reference from the board's own outer loop or from the value typed
+        into the Reference card below it, so reading one without the other says
+        nothing about what the converters are actually doing.
         """
         self.right_column = QWidget(self.centralwidget)
         self.right_column.setObjectName("right_column")
         self.right_column_layout = QVBoxLayout(self.right_column)
         self.right_column_layout.setContentsMargins(0, 0, 0, 0)
-        self.right_column_layout.setSpacing(8)
+        self.right_column_layout.setSpacing(10)
 
         card = QFrame(self.right_column)
         card.setObjectName("frame_control")
@@ -204,54 +274,22 @@ class MainWindow(QMainWindow):
         card.setProperty("card", True)
         card.setFrameShape(QFrame.Shape.StyledPanel)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(8, 8, 8, 8)
-        card_layout.setSpacing(5)
+        card_layout.setContentsMargins(12, 10, 12, 12)
+        card_layout.setSpacing(8)
 
         self.label_control = QLabel("Control", card)
         self.label_control.setProperty("role", "title")
         self.label_control.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(self.label_control)
 
-        # Order follows the signal path: the outer loops first, then the terms
-        # layered on top of them.
-        specs = (
-            ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
-             "Bus voltage cascade",
-             "Closed: the bus voltage PI sets the supercapacitor current "
-             "reference.\nOpen: that current follows the reference loaded "
-             "here."),
-            ("check_cascade_vsc", ControlFlag.CASCADE_VSC,
-             "SC voltage cascade",
-             "Closed: the supercapacitor voltage PI sets the battery current "
-             "reference.\nOpen: that current follows the reference loaded "
-             "here."),
-            ("check_feedforward", ControlFlag.FEEDFORWARD,
-             "Feedforward",
-             "Adds the feedforward term to both duty cycles."),
-            ("check_gain_scheduling", ControlFlag.GAIN_SCHEDULING,
-             "Gain scheduling",
-             "Bus voltage loop only: the supercapacitor voltage PI is a "
-             "fixed-gain module and ignores this bit."),
-        )
-
         self._control_checks = {}
-        for attr, flag, text, tip in specs:
-            box = QCheckBox(text, card)
-            box.setObjectName(attr)
-            box.setToolTip(tip)
-            box.setEnabled(False)
-            card_layout.addWidget(box)
-            setattr(self, attr, box)
-            self._control_checks[flag] = box
-            box.toggled.connect(self._on_control_config_changed)
-
-        self.label_control_hint = QLabel(
-            "PWM enables stay on the board (SW0, SW1).", card)
-        self.label_control_hint.setWordWrap(True)
-        self.label_control_hint.setEnabled(False)
-        card_layout.addWidget(self.label_control_hint)
+        self._control_captions = []
+        for caption, path, rows in _CONTROL_GROUPS:
+            card_layout.addWidget(self._build_control_group(card, caption,
+                                                            path, rows))
 
         self.right_column_layout.addWidget(card)
+        self.right_column_layout.addWidget(self.frame_7)
         self.right_column_layout.addStretch(1)
 
         # The board is only told what to do once the operator actually asks for
@@ -263,6 +301,187 @@ class MainWindow(QMainWindow):
         self._control_config_timer.setInterval(1000)
         self._control_config_timer.timeout.connect(self._refresh_control_config)
         self._control_config_timer.start()
+
+    def _build_control_group(self, parent, caption, path, rows) -> QFrame:
+        """One converter's worth of control bits, as a sub-card.
+
+        The caption names the converter and the hint beside it names the
+        cascade in the firmware's own notation, so a switch can be traced back
+        to the loop it opens without opening the tooltip.
+        """
+        group = QFrame(parent)
+        group.setProperty("subcard", True)
+        group.setFrameShape(QFrame.Shape.StyledPanel)
+        group_layout = QVBoxLayout(group)
+        group_layout.setContentsMargins(10, 7, 10, 8)
+        group_layout.setSpacing(2)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 2)
+        head.setSpacing(10)
+        title = QLabel(caption.upper(), group)
+        title.setProperty("role", "caption")
+        title.setEnabled(False)
+        self._control_captions.append(title)
+        head.addWidget(title)
+        head.addStretch(1)
+        # Only the per-converter groups name a cascade. The group that acts on
+        # both has no single path to point at, so it gets no hint.
+        if path:
+            hint = QLabel(path, group)
+            hint.setProperty("role", "captionHint")
+            hint.setEnabled(False)
+            self._control_captions.append(hint)
+            head.addWidget(hint)
+        group_layout.addLayout(head)
+
+        for attr, flag, text, _chip, tip in rows:
+            box = QCheckBox(text, group)
+            box.setObjectName(attr)
+            box.setToolTip(tip)
+            box.setEnabled(False)
+            group_layout.addWidget(box)
+            setattr(self, attr, box)
+            self._control_checks[flag] = box
+            box.toggled.connect(self._on_control_config_changed)
+
+        return group
+
+    # ------------------------------------------------------------------
+    # status bar
+    # ------------------------------------------------------------------
+    def _compose_status_bar(self):
+        """Fill the bottom strip: message, live readings, control-loop state.
+
+        The strip used to carry nothing but the last message. The two things an
+        operator otherwise has to go looking for -- what the board is measuring
+        right now, and which loops are closed -- are the two things that belong
+        somewhere always visible, so they live here rather than in a panel that
+        competes with the settings for space.
+        """
+        # The message takes whatever room the readings leave, and is clipped
+        # rather than pushing them off the end of a narrow window.
+        self.label_status.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                        QSizePolicy.Policy.Preferred)
+
+        self.readout_strip = QFrame(self.status_bar)
+        self.readout_strip.setObjectName("readout_strip")
+        readout_layout = QHBoxLayout(self.readout_strip)
+        readout_layout.setContentsMargins(0, 0, 0, 0)
+        readout_layout.setSpacing(14)
+
+        # Keyed by the same names the acquisition workers put in their sample
+        # dicts, so a readout cannot drift from the packet it displays.
+        self._readouts = {}
+        for name in get_data_names(Command.ALL):
+            unit = _unit_of(name)
+            cell = QHBoxLayout()
+            cell.setContentsMargins(0, 0, 0, 0)
+            cell.setSpacing(5)
+
+            title = QLabel(_SIGNAL_LABELS.get(name, name), self.readout_strip)
+            title.setProperty("role", "readoutName")
+            value = QLabel("--", self.readout_strip)
+            value.setProperty("role", "readoutValue")
+            value.setProperty("state", "idle")
+            value.setToolTip(name)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight |
+                               Qt.AlignmentFlag.AlignVCenter)
+            # Fixed width plus a monospaced font: the numbers change eight
+            # times a second and must not shuffle the row while they do.
+            value.setMinimumWidth(68)
+
+            cell.addWidget(title)
+            cell.addWidget(value)
+            readout_layout.addLayout(cell)
+            self._readouts[name] = (value, unit)
+
+        self.chip_strip = QFrame(self.status_bar)
+        self.chip_strip.setObjectName("chip_strip")
+        chip_layout = QHBoxLayout(self.chip_strip)
+        chip_layout.setContentsMargins(0, 0, 0, 0)
+        chip_layout.setSpacing(5)
+
+        self._control_chips = {}
+        for caption, _path, rows in _CONTROL_GROUPS:
+            for _attr, flag, text, chip_text, tip in rows:
+                chip = QLabel(chip_text, self.chip_strip)
+                chip.setProperty("role", "chip")
+                chip.setProperty("state", "idle")
+                # A chip stands alone down here, away from the sub-card that
+                # says which converter it belongs to, and both cascades share
+                # a label -- so the tooltip carries the converter itself.
+                chip.setToolTip(f"{caption} — {text}\n{tip}")
+                chip_layout.addWidget(chip)
+                self._control_chips[flag] = chip
+
+        self._readout_separator = self._status_separator()
+        self.status_layout.addWidget(self.readout_strip)
+        self.status_layout.addWidget(self._readout_separator)
+        self.status_layout.addWidget(self.chip_strip)
+
+        self._latest_sample = None
+        # Samples arrive up to 50 times a second, which is far faster than a
+        # number can be read. The labels are repainted on a timer instead, so
+        # the rate the eye sees is set here and not by the link.
+        self._readout_timer = QTimer(self)
+        self._readout_timer.setInterval(125)
+        self._readout_timer.timeout.connect(self._refresh_readouts)
+        self._readout_timer.start()
+        # Explicitly not connected: the port is opened further down __init__,
+        # so there is nothing yet for _connected() to look at.
+        self._update_control_chips(False)
+
+    def _status_separator(self) -> QFrame:
+        """A hairline between two zones of the status bar."""
+        line = QFrame(self.status_bar)
+        line.setProperty("role", "separator")
+        line.setFixedWidth(1)
+        line.setFixedHeight(16)
+        return line
+
+    def _on_sample(self, _timestamp, values):
+        """Keep the newest sample; _refresh_readouts is what displays it."""
+        self._latest_sample = values
+
+    def _refresh_readouts(self):
+        """Repaint the live readings from the newest sample.
+
+        A finished run leaves its last values on screen, greyed: blanking them
+        the moment the stream stops throws away the end of the run, which is
+        usually the part worth reading.
+        """
+        sample = self._latest_sample
+        if sample is None:
+            state = "idle"
+        elif self._is_acquiring():
+            state = "live"
+        else:
+            state = "stale"
+
+        for name, (label, unit) in self._readouts.items():
+            value = None if sample is None else sample.get(name)
+            text = "--" if value is None else f"{value:.2f} {unit}"
+            if label.text() != text:
+                label.setText(text)
+            styles.set_state(label, state)
+
+    def _update_control_chips(self, connected=None):
+        """Mirror the control panel in the status bar.
+
+        Three states rather than two: a chip that is merely unticked and one
+        that nobody has asked the board about yet mean different things, and
+        showing both as "off" would claim knowledge the interface does not
+        have -- the board never reports its configuration back.
+        """
+        if connected is None:
+            connected = self._connected()
+        for flag, chip in self._control_chips.items():
+            if not connected:
+                state = "idle"
+            else:
+                state = "on" if self._control_checks[flag].isChecked() else "off"
+            styles.set_state(chip, state)
 
     # ------------------------------------------------------------------
     # control configuration
@@ -287,6 +506,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _on_control_config_changed(self):
+        self._update_control_chips()
         if not self._connected():
             styles.set_status_text(self.label_status, "Serial not connected", "error")
             return
@@ -311,45 +531,45 @@ class MainWindow(QMainWindow):
     def _set_control_config_enabled(self, enabled: bool):
         for box in self._control_checks.values():
             styles.set_checkable_style(box, enabled)
+        for label in self._control_captions:
+            styles.set_label_style(label, enabled)
         styles.set_label_style(self.label_control, enabled, is_title=True)
-        styles.set_label_style(self.label_control_hint, enabled)
+        self._update_control_chips(enabled)
 
-    def _update_responsive_layout(self):
-        """Three columns when there is room; the control card wraps below if not."""
+    def _assemble_columns(self):
+        """Lay the three columns out side by side, pinned to the top.
+
+        The columns never wrap. They fit side by side from about 860 px, which
+        is narrower than the window is allowed to get, so the only thing a
+        wrapping mode could ever do here is stack a column the window has no
+        height for and clip the one beside it.
+        """
+        alignment = Qt.AlignmentFlag.AlignTop
+        columns = (self.left_column, self.center_column, self.right_column)
+        for column, widget in enumerate(columns):
+            self.body_layout.addWidget(widget, 0, column, 1, 1, alignment)
+
+        # The denser settings column receives a little more of the spare room.
+        for column, stretch in enumerate((2, 3, 2)):
+            self.body_layout.setColumnStretch(column, stretch)
+        # Spare height goes to the empty row below, so the cards stay at the top.
+        self.body_layout.setRowStretch(0, 0)
+        self.body_layout.setRowStretch(1, 1)
+
+    def _update_status_density(self):
+        """Drop the live readings when the status bar runs out of room.
+
+        Five readings and the chips need around 800 px between them. Below
+        roughly 1100 px of window there is not enough left over for a message
+        anyone can read, and a status bar that cannot show its status is a
+        worse trade than one reading fewer.
+        """
         mode = "wide" if self.width() >= 1100 else "compact"
         if mode == self._responsive_layout_mode:
             return
-
-        columns = (self.left_column, self.center_column, self.right_column)
-        for widget in columns:
-            self.body_layout.removeWidget(widget)
-
-        alignment = Qt.AlignmentFlag.AlignTop
-        if mode == "wide":
-            for column, widget in enumerate(columns):
-                self.body_layout.addWidget(widget, 0, column, 1, 1, alignment)
-            # The denser settings column receives a little more of the spare room.
-            stretches = (2, 3, 2)
-        else:
-            # Three columns below ~1100 px leave every card too narrow to read,
-            # so the control card wraps onto its own row instead of squeezing
-            # the other two.
-            self.body_layout.addWidget(self.left_column, 0, 0, 1, 1, alignment)
-            self.body_layout.addWidget(self.center_column, 0, 1, 1, 1, alignment)
-            self.body_layout.addWidget(self.right_column, 1, 0, 1, 2, alignment)
-            stretches = (1, 1, 0)
-
-        for column, stretch in enumerate(stretches):
-            self.body_layout.setColumnStretch(column, stretch)
-        self.body_layout.setColumnStretch(3, 0)
-
-        # Keep the cards pinned to the top: the stretch goes on the first row
-        # that has nothing in it.
-        self.body_layout.setRowStretch(0, 0)
-        self.body_layout.setRowStretch(1, 1 if mode == "wide" else 0)
-        self.body_layout.setRowStretch(2, 0 if mode == "wide" else 1)
+        self.readout_strip.setVisible(mode == "wide")
+        self._readout_separator.setVisible(mode == "wide")
         self._responsive_layout_mode = mode
-        self.body_layout.invalidate()
 
     def _on_theme_changed(self, palette):
         """React to a theme switch: recolor the toggle and every open plot."""
@@ -574,6 +794,7 @@ class MainWindow(QMainWindow):
 
     def lectura_enable(self):
         styles.set_label_style(self.label_signals, True, is_title=True)
+        styles.set_label_style(self.label_signals_caption, True)
         styles.set_button_style(self.btn_plot, True)
         styles.set_checkable_style(self.check_isc, True)
         styles.set_checkable_style(self.check_ibat, True)
@@ -584,6 +805,7 @@ class MainWindow(QMainWindow):
 
     def lectura_disable(self):
         styles.set_label_style(self.label_signals, False, is_title=True)
+        styles.set_label_style(self.label_signals_caption, False)
         styles.set_button_style(self.btn_plot, False)
         styles.set_button_style(self.btn_play, False)
         styles.set_button_style(self.btn_pause, False)
@@ -619,18 +841,52 @@ class MainWindow(QMainWindow):
         styles.set_checkable_style(self.spin_trigger_level, active)
         styles.set_checkable_style(self.combo_trigger_channel, active)
 
-    def _update_trigger_level_range(self):
-        """Follow the selected channel's calibrated ADC range and unit."""
-        channel = self.combo_trigger_channel.currentData()
+    def _channel_span(self, channel) -> tuple:
+        """The calibrated span of one channel, from the ADC's two endpoints.
+
+        Both ends come from :func:`calibrate`, so a recalibration moves the
+        limits with the readings instead of leaving a stale constant behind.
+        """
         signal_names = get_data_names(Command.ALL)
-        if channel not in signal_names:
-            return
         index = signal_names.index(channel)
         endpoints = (calibrate(Command.ALL, index, 0),
                      calibrate(Command.ALL, index, 0x0FFF))
-        self.spin_trigger_level.setRange(min(endpoints), max(endpoints))
-        self.spin_trigger_level.setSuffix(
-            " A" if "current" in channel.lower() else " V")
+        return min(endpoints), max(endpoints)
+
+    def _update_trigger_level_range(self):
+        """Follow the selected channel's calibrated ADC range and unit."""
+        channel = self.combo_trigger_channel.currentData()
+        if channel not in get_data_names(Command.ALL):
+            return
+        low, high = self._channel_span(channel)
+        self.spin_trigger_level.setRange(low, high)
+        self.spin_trigger_level.setSuffix(f" {_unit_of(channel)}")
+
+    def _selected_reference(self):
+        """Signal name of the ticked reference radio, or None."""
+        for radio, name in ((self.radio_ref_isc, "Supercapacitor current"),
+                            (self.radio_ref_ibat, "Battery current"),
+                            (self.radio_ref_vbus, "Bus voltage"),
+                            (self.radio_ref_vsc, "Supercapacitor voltage")):
+            if radio.isChecked():
+                return name
+        return None
+
+    def _update_ref_range(self):
+        """Give the reference box the selected channel's range and unit.
+
+        Qt's default range is 0 to 99.99, which silently refuses every negative
+        current reference -- and both current channels are bipolar. The
+        measurable span is the honest limit, widened to include zero so a loop
+        can always be asked to hold at nothing.
+        """
+        channel = self._selected_reference()
+        if channel is None:
+            self.spinbox_ref_value.setSuffix("")
+            return
+        low, high = self._channel_span(channel)
+        self.spinbox_ref_value.setRange(min(low, 0.0), max(high, 0.0))
+        self.spinbox_ref_value.setSuffix(f" {_unit_of(channel)}")
 
     def mode_enable(self):
         styles.set_label_style(self.label_mode, True, is_title=True)
@@ -642,19 +898,19 @@ class MainWindow(QMainWindow):
         styles.set_checkable_style(self.radio_export, False)
         styles.set_checkable_style(self.radio_streaming, False)
 
+    def _set_reference_enabled(self, enabled: bool):
+        styles.set_label_style(self.label_reference, enabled, is_title=True)
+        styles.set_label_style(self.label_ref_channel, enabled)
+        styles.set_label_style(self.label_ref_value, enabled)
+        for radio in (self.radio_ref_isc, self.radio_ref_ibat,
+                      self.radio_ref_vbus, self.radio_ref_vsc):
+            styles.set_checkable_style(radio, enabled)
+
     def ref_enable(self):
-        styles.set_label_style(self.label_reference, True, is_title=True)
-        styles.set_checkable_style(self.radio_ref_isc, True)
-        styles.set_checkable_style(self.radio_ref_ibat, True)
-        styles.set_checkable_style(self.radio_ref_vbus, True)
-        styles.set_checkable_style(self.radio_ref_vsc, True)
+        self._set_reference_enabled(True)
 
     def ref_disable(self):
-        styles.set_label_style(self.label_reference, False, is_title=True)
-        styles.set_checkable_style(self.radio_ref_isc, False)
-        styles.set_checkable_style(self.radio_ref_ibat, False)
-        styles.set_checkable_style(self.radio_ref_vbus, False)
-        styles.set_checkable_style(self.radio_ref_vsc, False)
+        self._set_reference_enabled(False)
 
     def ref_load_enable(self):
         styles.set_checkable_style(self.spinbox_ref_value, True)
@@ -783,6 +1039,7 @@ class MainWindow(QMainWindow):
             self.serial_object, Command.ALL, self.spin_export_duration.value(),
             output_signals, trigger_config)
         self.csv_worker.data_ready.connect(self.plots.dispatch)
+        self.csv_worker.data_ready.connect(self._on_sample)
         self.csv_worker.status_msg.connect(self.handle_worker_status)
         self.csv_worker.finished.connect(self.export_acquisition_finished)
 
@@ -820,6 +1077,7 @@ class MainWindow(QMainWindow):
         self.stream_started = True
         self.streaming_worker = StreamingWorker(self.serial_object, Command.ALL, self.ctrl)
         self.streaming_worker.data_ready.connect(self.plots.dispatch)
+        self.streaming_worker.data_ready.connect(self._on_sample)
         self.streaming_worker.status_msg.connect(self.handle_worker_status)
         self.streaming_worker.ref_refreshed.connect(self.spinbox_ref_value.setValue)
         self.streaming_worker.finished.connect(self.streaming_finished)

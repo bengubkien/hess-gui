@@ -7,9 +7,13 @@ individual widgets never need inline stylesheets.
 
 Widgets opt into styling through dynamic properties read by the QSS:
     * ``card="true"``      on group frames        -> surface background + border
+    * ``subcard="true"``   on groups inside a card -> lighter nested surface
     * ``role="title"``     on section headings    -> larger, bold accent text
+    * ``role="caption"``   on field/group labels  -> small muted uppercase text
+    * ``role="chip"``      on status-bar pills    -> rounded state indicator
     * ``primary="true"``   on call-to-action buttons -> filled accent button
     * ``level="..."``      on ``label_status``    -> info / success / error color
+    * ``state="..."``      on chips and readouts  -> on / off / idle / live / stale
 """
 
 from dataclasses import dataclass
@@ -53,6 +57,11 @@ class Palette:
 
 # Font stack: native Windows UI font first, with cross-platform fallbacks.
 FONT_FAMILY = '"Segoe UI", "Inter", "Roboto", "Helvetica Neue", Arial, sans-serif'
+
+# Monospace stack for the live readouts in the status bar. Tabular digits keep
+# a value from shifting sideways every time it changes sign or crosses ten.
+MONO_FAMILY = ('"Cascadia Mono", "Consolas", "SF Mono", "DejaVu Sans Mono", '
+               '"Courier New", monospace')
 
 
 DARK = Palette(
@@ -138,6 +147,21 @@ QFrame[card="true"] {{
     border-radius: 12px;
 }}
 
+/* Groups nested inside a card. A lighter surface and a tighter radius keep
+   them visibly subordinate to the card that holds them. */
+QFrame[subcard="true"] {{
+    background-color: {p.surface_alt};
+    border: 1px solid {p.border};
+    border-radius: 8px;
+}}
+/* An unchecked indicator is normally painted in `surface_alt`, which is what a
+   sub-card is filled with -- it would vanish. Only the unchecked state is
+   redirected, so the accent fill of a ticked box is left alone. */
+QFrame[subcard="true"] QCheckBox::indicator:unchecked,
+QFrame[subcard="true"] QRadioButton::indicator:unchecked {{
+    background-color: {p.surface};
+}}
+
 /* ---- Labels ------------------------------------------------------------ */
 QLabel {{
     background-color: transparent;
@@ -161,16 +185,93 @@ QLabel[role="appTitle"] {{
     color: {p.text};
 }}
 
-/* Bottom status strip; color is driven by its `level` dynamic property. */
+/* Small uppercase labels that name a field or a group of controls. Deliberately
+   quiet: they are signposts, not content. */
+QLabel[role="caption"] {{
+    font-size: 8pt;
+    font-weight: 700;
+    color: {p.text_muted};
+    padding: 1px 0;
+}}
+/* The muted color is already the disabled color, so a disabled caption needs no
+   rule of its own -- but saying so keeps it from picking up the generic one. */
+QLabel[role="caption"]:disabled {{
+    color: {p.text_muted};
+}}
+/* The right-hand half of a group caption: what the group actually does, in the
+   same notation as the firmware's signal names. */
+QLabel[role="captionHint"] {{
+    font-family: {MONO_FAMILY};
+    font-size: 8pt;
+    color: {p.text_muted};
+}}
+QLabel[role="captionHint"]:disabled {{
+    color: {p.text_muted};
+}}
+
+/* ---- Status bar -------------------------------------------------------- */
+/* A full-width strip: the message on the left, the live readings and the
+   control-loop state on the right. */
+QFrame#status_bar {{
+    background-color: {p.surface};
+    border-top: 1px solid {p.border};
+}}
+
+/* Message zone; color is driven by its `level` dynamic property. */
 QLabel#label_status {{
     color: {p.text_muted};
-    font-size: 10pt;
-    padding: 6px 4px;
-    border-top: 1px solid {p.border};
+    font-size: 9.5pt;
+    padding: 2px 0;
 }}
 QLabel#label_status[level="success"] {{ color: {p.success}; }}
 QLabel#label_status[level="error"]   {{ color: {p.error}; }}
 QLabel#label_status[level="info"]    {{ color: {p.info}; }}
+
+/* Live readings: a muted name and a brighter value, both monospaced. The name
+   is a signal identifier (`v_bus`), spelled the way the control panel and the
+   firmware spell it, and a proportional bold crushes the underscore against
+   the baseline until it reads as `vbus`. */
+QLabel[role="readoutName"] {{
+    font-family: {MONO_FAMILY};
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: {p.text_muted};
+}}
+QLabel[role="readoutValue"] {{
+    font-family: {MONO_FAMILY};
+    font-size: 9.5pt;
+    font-weight: 600;
+    color: {p.text};
+}}
+/* `stale` is the last reading of a finished run, `idle` is no reading at all. */
+QLabel[role="readoutValue"][state="stale"] {{ color: {p.text_muted}; }}
+QLabel[role="readoutValue"][state="idle"]  {{ color: {p.text_muted}; }}
+
+/* Control-loop chips: filled when the loop is closed, outlined when it is
+   open, borderless while there is no board to ask. */
+QLabel[role="chip"] {{
+    font-size: 8pt;
+    font-weight: 700;
+    padding: 3px 9px;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    background-color: transparent;
+    color: {p.text_muted};
+}}
+QLabel[role="chip"][state="off"] {{
+    border-color: {p.border};
+}}
+QLabel[role="chip"][state="on"] {{
+    background-color: {p.accent};
+    border-color: {p.accent};
+    color: {p.on_accent};
+}}
+
+/* Hairline separator between the status-bar zones. */
+QFrame[role="separator"] {{
+    background-color: {p.border};
+    border: none;
+}}
 
 /* ---- Buttons ----------------------------------------------------------- */
 QPushButton {{
@@ -310,11 +411,14 @@ QComboBox QAbstractItemView {{
     selection-color: {p.on_accent};
     outline: none;
 }}
+/* Every spin box here is typed into rather than nudged, so all of them hide
+   their arrows. A styled subcontrol still reserves its box once the stylesheet
+   gives it a width, which quietly ate 18px of every numeric field and clipped
+   the unit off the end of it. Zero width gives that room back. */
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
 QSpinBox::up-button, QSpinBox::down-button {{
-    width: 18px;
-    border-left: 1px solid {p.border};
-    background-color: {p.surface_alt};
+    width: 0;
+    border: none;
 }}
 """
 
