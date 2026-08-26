@@ -5,6 +5,11 @@ The whole UI is driven from the stylesheet applied to the QApplication, so Qt's
 ``:disabled`` / ``:hover`` / ``:focus`` pseudo-states handle state changes and
 individual widgets never need inline stylesheets.
 
+The palette is monochrome: every surface, outline and piece of emphasis is a
+step on one neutral ramp, and the accent is simply its far end. Colour is spent
+only where it carries information -- the success and error status colours, and
+the plot series -- so that anything coloured in this window means something.
+
 Widgets opt into styling through dynamic properties read by the QSS:
     * ``card="true"``      on group frames        -> surface background + border
     * ``subcard="true"``   on groups inside a card -> lighter nested surface
@@ -36,18 +41,30 @@ class Palette:
     text: str          # primary foreground
     text_muted: str    # secondary / disabled foreground
 
-    # Accent (brand) and its interaction states
+    # Accent and its interaction states.
+    #
+    # Monochrome by design: the accent is the far end of the neutral ramp --
+    # near-white on dark, near-black on light -- so emphasis comes from
+    # contrast rather than from a hue. It still behaves like an accent
+    # everywhere it is used (filled buttons, checked boxes, focus rings, the
+    # switch knobs), which is why it keeps the name.
     accent: str
     accent_hover: str
     accent_pressed: str
     on_accent: str     # text/icon color drawn on top of the accent
 
-    # Status colors
+    # Status colors. The two that carry a verdict stay chromatic: red is the
+    # only thing in an error message that is legible before the sentence is
+    # read, and a greyscale one would have to be read to be noticed. `info`
+    # goes neutral, because it marks a message rather than a verdict.
     success: str
     error: str
     info: str
 
-    # Matplotlib plot
+    # Matplotlib plot. The series keep their hues: five traces separated only
+    # by shade of grey stop being separable the moment two of them cross, and
+    # a plot is the one place in this window where colour is the data rather
+    # than decoration.
     plot_bg: str
     plot_grid: str
     plot_axis: str
@@ -64,51 +81,60 @@ MONO_FAMILY = ('"Cascadia Mono", "Consolas", "SF Mono", "DejaVu Sans Mono", '
                '"Courier New", monospace')
 
 
+#: Four steps of neutral for the surfaces, then a text pair, then the accent at
+#: the bright end of the same ramp. Titles land brighter than body text rather
+#: than a different colour from it, so the hierarchy survives being printed,
+#: screenshotted or read by someone who cannot separate two hues.
 DARK = Palette(
     name="dark",
-    window="#15171c",
-    surface="#1e2128",
-    surface_alt="#272b33",
-    border="#363b45",
-    text="#e6e8ec",
-    text_muted="#7c828d",
-    accent="#3b82f6",
-    accent_hover="#5a96f8",
-    accent_pressed="#2f6fd6",
-    on_accent="#ffffff",
-    success="#22c55e",
-    error="#ef4444",
-    info="#60a5fa",
-    plot_bg="#1e2128",
-    plot_grid="#363b45",
-    plot_axis="#5b626d",
-    plot_text="#e6e8ec",
-    plot_series=("#3b82f6", "#22c55e", "#f59e0b", "#ef4444",
-                 "#a855f7", "#06b6d4", "#ec4899"),
+    window="#0f1114",
+    surface="#16181c",
+    surface_alt="#1e2126",
+    border="#2b2f36",
+    text="#dfe1e5",
+    text_muted="#8b919b",
+    accent="#f4f5f7",
+    accent_hover="#ffffff",
+    accent_pressed="#d3d6db",
+    on_accent="#101216",
+    success="#5cc98f",
+    error="#f0736b",
+    #: Neutral on purpose: an informational message is the resting state of the
+    #: status label, and the QSS already paints that muted.
+    info="#8b919b",
+    plot_bg="#16181c",
+    plot_grid="#2b2f36",
+    plot_axis="#5f656e",
+    plot_text="#dfe1e5",
+    plot_series=("#7aa2f7", "#6cc49a", "#e0af68", "#f0736b",
+                 "#bb9af7", "#5fc9d6", "#e58fb1"),
 )
 
 
+#: The same ramp inverted. The accent is darker than the body text here, for
+#: the same reason it is brighter than it on dark: the emphatic end of the
+#: scale is the end furthest from the page.
 LIGHT = Palette(
     name="light",
-    window="#f4f5f7",
+    window="#f6f7f8",
     surface="#ffffff",
-    surface_alt="#eef0f3",
-    border="#d4d8df",
-    text="#1b1e24",
-    text_muted="#8a909a",
-    accent="#2563eb",
-    accent_hover="#3b82f6",
-    accent_pressed="#1d4ed8",
+    surface_alt="#f0f1f3",
+    border="#dcdfe4",
+    text="#24272c",
+    text_muted="#6e747d",
+    accent="#0d0f12",
+    accent_hover="#2b2f36",
+    accent_pressed="#000000",
     on_accent="#ffffff",
-    success="#16a34a",
-    error="#dc2626",
-    info="#2563eb",
+    success="#2f8f5b",
+    error="#c9453d",
+    info="#6e747d",
     plot_bg="#ffffff",
-    plot_grid="#d4d8df",
-    plot_axis="#8a909a",
-    plot_text="#1b1e24",
-    plot_series=("#2563eb", "#16a34a", "#d97706", "#dc2626",
-                 "#9333ea", "#0891b2", "#db2777"),
+    plot_grid="#dcdfe4",
+    plot_axis="#9aa0a8",
+    plot_text="#24272c",
+    plot_series=("#3b6bb8", "#2f8f5b", "#b8791f", "#c9453d",
+                 "#8259c4", "#2b8b9c", "#b8547f"),
 )
 
 
