@@ -82,23 +82,43 @@ class ControlFlag(IntFlag):
     software.
     """
 
-    #: Reserved for the PI/STC selector. The firmware ignores it while its
-    #: USE_STC parameter is 0, and the super-twisting branch is disconnected.
+    #: The PI/STC selector: set picks the super-twisting architecture. The
+    #: firmware ignores it while its USE_STC parameter is 0, which is how the
+    #: board ships today -- the super-twisting branch is inside a generate that
+    #: does not elaborate, so nothing downstream of this bit exists yet.
     CONTROLLER_STC = 1 << 0
 
     #: Converter 1: cascade closed, i.e. the bus voltage PI generates the
     #: supercapacitor current reference. Cleared, the current loop follows the
     #: reference written from here instead.
+    #:
+    #: PI architecture only. The super-twisting surfaces take the external
+    #: references directly and never pass through the cascade mux, so this bit
+    #: means nothing once CONTROLLER_STC is set.
     CASCADE_VBUS = 1 << 1
 
     #: Converter 2: same, for the supercapacitor voltage PI and the battery
-    #: current loop.
+    #: current loop. PI architecture only, for the same reason.
     CASCADE_VSC = 1 << 2
 
+    #: Architecture independent: the feedforward term is summed into the duty
+    #: cycle after the PI/STC mux, in duty_cycle_calculator, so it applies to
+    #: whichever law produced the feedback term.
     FEEDFORWARD = 1 << 3
 
+    #: Adaptive gain law, per converter: the super-twisting gains follow the
+    #: adaptation law instead of staying at their fixed tuned values. Bits 4
+    #: and 5 keep the converter-1-then-converter-2 order the cascade bits use.
+    #: STC architecture only.
+    #:
+    #: Firmware side these are the two adaptive_law enables. That module is in
+    #: the repository but is not instantiated, is not in boost.qsf and has no
+    #: testbench, so nothing acts on these bits yet either.
+    ADAPTIVE_SC = 1 << 4
+    ADAPTIVE_BAT = 1 << 5
+
     #: Only the bus voltage PI has gain scheduling; the supercapacitor voltage
-    #: PI is a fixed-gain module and ignores this bit.
+    #: PI is a fixed-gain module and ignores this bit. PI architecture only.
     GAIN_SCHEDULING = 1 << 7
 
 

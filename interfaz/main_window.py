@@ -4,10 +4,11 @@ import time
 from struct import pack
 
 from PyQt6 import uic
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import (QEasingCurve, QParallelAnimationGroup, QSize, Qt,
+                          QVariantAnimation)
 from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QFrame,
                              QHBoxLayout, QLabel, QMainWindow, QSizePolicy,
-                             QVBoxLayout, QWidget)
+                             QStackedWidget, QVBoxLayout, QWidget)
 from PyQt6.QtCore import pyqtSignal, QTimer
 
 from interfaz.serial_protocol.protocol import HessSerialPort
@@ -24,7 +25,8 @@ from interfaz.plotting.plot_manager import PlotManager
 from interfaz.calibration import calibrate
 from interfaz import styles
 from interfaz.icons import transport_icon, ICON_PX
-from interfaz.theme import ThemeManager
+from interfaz.segmented_switch import SegmentedSwitch, SLIDE_MS
+from interfaz.theme import DARK, ThemeManager
 from interfaz.theme_switch import ThemeSwitch
 
 
@@ -55,7 +57,7 @@ _SIGNAL_LABELS = {
 #: Both cascade bits carry the same label: inside a sub-card that already names
 #: its converter, "Outer voltage loop" says everything the longer name did. The
 #: chips have to stand alone in the status bar, so those keep the number.
-_CONTROL_GROUPS = (
+_PI_GROUPS = (
     ("Converter 1 · Supercapacitor", "v_bus → i_sc", (
         ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
          "Outer voltage loop", "PI_V-1",
@@ -72,12 +74,78 @@ _CONTROL_GROUPS = (
          "Closed: the supercapacitor voltage PI sets the battery current "
          "reference.\nOpen: that current follows the reference loaded here."),
     )),
+)
+
+#: The same two converters under the super-twisting architecture.
+#:
+#: The captions are deliberately identical to the PI ones so that flipping the
+#: switch swaps the contents of two sub-cards rather than rebuilding the panel:
+#: the converters do not change, only the law driving them.
+#:
+#: The hints change, though, and they say the real difference. There is no
+#: cascade here -- s_sc and s_bat are built from the measurements and the
+#: external references directly and go straight to a duty cycle -- so the
+#: arrow points at d_1 and d_2 instead of at an inner loop's reference.
+_STC_GROUPS = (
+    ("Converter 1 · Supercapacitor", "s_sc → d_1", (
+        ("check_adaptive_sc", ControlFlag.ADAPTIVE_SC,
+         "Adaptive gain law", "ASTW-1",
+         "Closed: λ and α follow the adaptation law, rising while |s_sc| is "
+         "outside the detector tube and falling inside it.\nOpen: the gains "
+         "hold the fixed values the controller was tuned with."),
+    )),
+    ("Converter 2 · Battery", "s_bat → d_2", (
+        ("check_adaptive_bat", ControlFlag.ADAPTIVE_BAT,
+         "Adaptive gain law", "ASTW-2",
+         "Closed: λ and α follow the adaptation law, rising while |s_bat| is "
+         "outside the detector tube and falling inside it.\nOpen: the gains "
+         "hold the fixed values the controller was tuned with."),
+    )),
+)
+
+#: Bits that survive the architecture switch, in a sub-card of their own below
+#: it. Feedforward is summed into the duty cycle *after* the PI/STC mux
+#: (duty_cycle_calculator), so it belongs to neither law and would be a lie on
+#: either page. Keeping it out of the swap also keeps the card from reflowing
+#: around the one control that did not change.
+_SHARED_GROUPS = (
     ("Both converters", "", (
         ("check_feedforward", ControlFlag.FEEDFORWARD,
          "Feedforward", "FF",
-         "Adds the feedforward term to both duty cycles."),
+         "Adds the feedforward term to both duty cycles. Applies to whichever "
+         "architecture is selected: it is summed in after the controller."),
     )),
 )
+
+#: The architectures the switch chooses between, in track order: index 0 is the
+#: left-hand label, index 1 the right-hand one. Each entry is
+#: (label, flag contributed to the configuration word, groups, tooltip).
+#:
+#: Two, and the widget that selects them holds two. A third law is not another
+#: position on that slider -- see interfaz.segmented_switch.
+_ARCHITECTURES = (
+    ("PI", ControlFlag(0), _PI_GROUPS,
+     "Cascaded proportional-integral control: an outer voltage loop feeding "
+     "an inner current loop on each converter."),
+    ("STC", ControlFlag.CONTROLLER_STC, _STC_GROUPS,
+     "Super-twisting sliding-mode control: a second-order sliding surface per "
+     "converter, driving its duty cycle directly with no cascade."),
+)
+
+
+def _flags_of(groups) -> tuple:
+    """Every configuration bit a set of groups owns, flattened."""
+    return tuple(row[1] for _caption, _path, rows in groups for row in rows)
+
+
+def _architecture_tooltip() -> str:
+    """One tooltip naming both architectures, for the switch and its chip.
+
+    Both halves rather than only the selected one: the question a tooltip on a
+    two-position switch answers is what the other position would do.
+    """
+    return "Control architecture.\n\n" + "\n\n".join(
+        f"{name} — {tip}" for name, _flag, _groups, tip in _ARCHITECTURES)
 
 
 def _unit_of(signal_name: str) -> str:
@@ -127,6 +195,9 @@ class MainWindow(QMainWindow):
         self.theme.theme_changed.connect(self._on_theme_changed)
         self.theme_switch.toggled.connect(lambda _: self.theme.toggle())
         self.theme.apply()
+        # Needs the stylesheet: both of these are measurements, and the padding
+        # they measure comes from the QSS.
+        self._pin_control_panel_geometry()
 
         styles.set_status_text(self.label_status, "Ready", "info")
 
@@ -288,9 +359,63 @@ class MainWindow(QMainWindow):
 
         self._control_checks = {}
         self._control_captions = []
-        for caption, path, rows in _CONTROL_GROUPS:
+
+        # The architecture selector, centred under the title. It sits above the
+        # sub-cards rather than among them because it decides what they are:
+        # everything below it changes meaning when the knob moves, and a
+        # control that reframes a panel cannot be one more row inside it.
+        #
+        # The palette is a placeholder: ThemeManager does not exist yet this
+        # early in __init__, and its apply() reaches the switch through
+        # _on_theme_changed before the window is ever shown.
+        left, right = (name for name, _f, _g, _t in _ARCHITECTURES)
+        self.arch_switch = SegmentedSwitch(left, right, DARK, card)
+        self.arch_switch.setAccessibleName("Control architecture")
+        self.arch_switch.setToolTip(_architecture_tooltip())
+        self.arch_switch.setEnabled(False)
+        switch_row = QHBoxLayout()
+        switch_row.setContentsMargins(0, 0, 0, 2)
+        switch_row.addStretch(1)
+        switch_row.addWidget(self.arch_switch)
+        switch_row.addStretch(1)
+        card_layout.addLayout(switch_row)
+
+        # One page per architecture, with the same captions on both so that
+        # flipping the switch swaps the contents of two sub-cards instead of
+        # rebuilding the panel. A stacked layout takes the height of its
+        # tallest page, so the card does not resize as the knob slides -- the
+        # PI page carries one row more than the STC page.
+        self.arch_pages = QStackedWidget(card)
+        self._arch_flags = []
+        self._arch_groups = []
+        for _name, flag, groups, _tip in _ARCHITECTURES:
+            page = QWidget(self.arch_pages)
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 0, 0, 0)
+            page_layout.setSpacing(8)
+            built = []
+            for caption, path, rows in groups:
+                group = self._build_control_group(page, caption, path, rows)
+                page_layout.addWidget(group)
+                built.append(group)
+            self._arch_groups.append(built)
+            # Keeps the shorter page's sub-cards pinned to the top, so a group
+            # does not drift down the card when the other page is the tall one.
+            page_layout.addStretch(1)
+            self.arch_pages.addWidget(page)
+            self._arch_flags.append((flag, _flags_of(groups)))
+        card_layout.addWidget(self.arch_pages)
+
+        # Bits that outlive the choice, below the swapping region.
+        for caption, path, rows in _SHARED_GROUPS:
             card_layout.addWidget(self._build_control_group(card, caption,
                                                             path, rows))
+        self._shared_flags = _flags_of(_SHARED_GROUPS)
+
+        # Holds the per-sub-card height animations of one flip, so that a
+        # second flip mid-slide replaces them instead of fighting them.
+        self._group_anim = QParallelAnimationGroup(self)
+        self.arch_switch.toggled.connect(self._on_architecture_changed)
 
         self.right_column_layout.addWidget(card)
         self.right_column_layout.addWidget(self.frame_7)
@@ -305,6 +430,58 @@ class MainWindow(QMainWindow):
         self._control_config_timer.setInterval(1000)
         self._control_config_timer.timeout.connect(self._refresh_control_config)
         self._control_config_timer.start()
+
+    def _pin_control_panel_geometry(self):
+        """Stop the architecture switch from moving anything it does not change.
+
+        Two measurements, both taken once the stylesheet is up because the
+        padding they depend on comes from the QSS.
+
+        The pages do not hold the same number of rows -- PI has one more than
+        STC -- and a stacked layout is as tall as its tallest page, so that
+        difference has to land somewhere. Left alone it pools at the bottom of
+        the shorter page as a hole. Handing it all to one sub-card closes the
+        hole but makes two groups that carry the same single row look unequal,
+        which is worse: on the STC page the asymmetry says something about the
+        converters that is not true.
+
+        So every group on a page takes the same share of its page's slack. A
+        page with nothing to make up (the tallest one) is left at its natural
+        heights, and groups that started equal stay equal. Any remainder that
+        does not divide goes to the trailing stretch, where at most a pixel of
+        it is ever visible.
+        """
+        naturals = [[group.sizeHint().height() for group in groups]
+                    for groups in self._arch_groups]
+        spacing = [self.arch_pages.widget(page).layout().spacing()
+                   for page in range(len(self._arch_groups))]
+        totals = [sum(heights) + gap * (len(heights) - 1)
+                  for heights, gap in zip(naturals, spacing)]
+        tallest = max(totals)
+
+        # Fixed rather than a minimum: a sub-card that may still grow leaves the
+        # layout free to hand it a spare pixel on one page and the trailing
+        # stretch on the other, which is enough to shift a boundary by one when
+        # the knob moves.
+        self._group_targets = []
+        for groups, heights, total in zip(self._arch_groups, naturals, totals):
+            share = (tallest - total) // len(groups)
+            targets = [height + share for height in heights]
+            for group, target in zip(groups, targets):
+                group.setFixedHeight(target)
+            self._group_targets.append(targets)
+
+        # The architecture chip is sized for the longest name it can show, so
+        # the pills beside it do not shuffle sideways on a flip.
+        widest = 0
+        for name, _flag, _groups, _tip in _ARCHITECTURES:
+            self.chip_architecture.setText(name)
+            widest = max(widest, self.chip_architecture.sizeHint().width())
+        self.chip_architecture.setFixedWidth(widest)
+        # Puts the chip back to the selected architecture after the loop above
+        # left it showing the last one measured. Not connected is stated rather
+        # than asked: the port is opened further down __init__.
+        self._update_control_chips(False)
 
     def _build_control_group(self, parent, caption, path, rows) -> QFrame:
         """One converter's worth of control bits, as a sub-card.
@@ -339,6 +516,12 @@ class MainWindow(QMainWindow):
             head.addWidget(hint)
         group_layout.addLayout(head)
 
+        # A group stretched to match a taller counterpart on another page
+        # carries its rows in the middle of the room it was given rather than
+        # pinned under the caption, so the extra height reads as a card with
+        # space in it instead of a gap someone forgot to close. Both stretches
+        # collapse to nothing on the page that set the height.
+        group_layout.addStretch(1)
         for attr, flag, text, _chip, tip in rows:
             box = QCheckBox(text, group)
             box.setObjectName(attr)
@@ -348,6 +531,7 @@ class MainWindow(QMainWindow):
             setattr(self, attr, box)
             self._control_checks[flag] = box
             box.toggled.connect(self._on_control_config_changed)
+        group_layout.addStretch(1)
 
         return group
 
@@ -402,22 +586,42 @@ class MainWindow(QMainWindow):
 
         self.chip_strip = QFrame(self.status_bar)
         self.chip_strip.setObjectName("chip_strip")
+        # Only as wide as the chips it holds. Left to take whatever width the
+        # status bar offered, the strip hands the surplus to its labels, and a
+        # pill's size then depends on how many other pills are on screen --
+        # so FF grew every time the shorter STC set replaced the PI one.
+        # The message label absorbs the difference instead; it is the one
+        # widget here with an Ignored width policy.
+        self.chip_strip.setSizePolicy(QSizePolicy.Policy.Maximum,
+                                      QSizePolicy.Policy.Preferred)
         chip_layout = QHBoxLayout(self.chip_strip)
         chip_layout.setContentsMargins(0, 0, 0, 0)
         chip_layout.setSpacing(5)
 
+        # The architecture leads the strip. With two laws on the board it is
+        # the fact the rest of the chips have to be read against: "PI_V-1 off"
+        # and "ASTW-1 off" are different sentences, and only this says which
+        # one is being spoken.
+        self.chip_architecture = QLabel(_ARCHITECTURES[0][0], self.chip_strip)
+        self.chip_architecture.setProperty("role", "chip")
+        self.chip_architecture.setProperty("state", "idle")
+        self.chip_architecture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.chip_architecture.setToolTip(_architecture_tooltip())
+        chip_layout.addWidget(self.chip_architecture)
+        chip_layout.addWidget(self._status_separator(self.chip_strip))
+
+        # Both architectures' chips are built up front and the inactive set is
+        # hidden. Rebuilding the strip on every flip would mean laying the
+        # status bar out again underneath a window that is otherwise still.
         self._control_chips = {}
-        for caption, _path, rows in _CONTROL_GROUPS:
-            for _attr, flag, text, chip_text, tip in rows:
-                chip = QLabel(chip_text, self.chip_strip)
-                chip.setProperty("role", "chip")
-                chip.setProperty("state", "idle")
-                # A chip stands alone down here, away from the sub-card that
-                # says which converter it belongs to, and both cascades share
-                # a label -- so the tooltip carries the converter itself.
-                chip.setToolTip(f"{caption} — {text}\n{tip}")
-                chip_layout.addWidget(chip)
-                self._control_chips[flag] = chip
+        self._arch_chips = []
+        for _name, _flag, groups, _tip in _ARCHITECTURES:
+            self._arch_chips.append(
+                [self._build_chip(chip_layout, caption, row)
+                 for caption, _path, rows in groups for row in rows])
+        for caption, _path, rows in _SHARED_GROUPS:
+            for row in rows:
+                self._build_chip(chip_layout, caption, row)
 
         self._readout_separator = self._status_separator()
         self.status_layout.addWidget(self.readout_strip)
@@ -436,9 +640,27 @@ class MainWindow(QMainWindow):
         # so there is nothing yet for _connected() to look at.
         self._update_control_chips(False)
 
-    def _status_separator(self) -> QFrame:
+    def _build_chip(self, layout, caption, row) -> QLabel:
+        """One status-bar chip for one configuration bit."""
+        _attr, flag, text, chip_text, tip = row
+        chip = QLabel(chip_text, self.chip_strip)
+        chip.setProperty("role", "chip")
+        chip.setProperty("state", "idle")
+        # A pill is its label plus the QSS padding, never wider: a chip that
+        # stretches puts its text off-centre inside its own background.
+        chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        # A chip stands alone down here, away from the sub-card that says which
+        # converter it belongs to, and both cascades share a label -- so the
+        # tooltip carries the converter itself.
+        chip.setToolTip(f"{caption} — {text}\n{tip}")
+        layout.addWidget(chip)
+        self._control_chips[flag] = chip
+        return chip
+
+    def _status_separator(self, parent=None) -> QFrame:
         """A hairline between two zones of the status bar."""
-        line = QFrame(self.status_bar)
+        line = QFrame(parent or self.status_bar)
         line.setProperty("role", "separator")
         line.setFixedWidth(1)
         line.setFixedHeight(16)
@@ -480,6 +702,18 @@ class MainWindow(QMainWindow):
         """
         if connected is None:
             connected = self._connected()
+
+        index = self.arch_switch.current_index()
+        name = _ARCHITECTURES[index][0]
+        if self.chip_architecture.text() != name:
+            self.chip_architecture.setText(name)
+        # Always filled once there is a board: an architecture is never "off",
+        # it is one or the other, and the chip says which.
+        styles.set_state(self.chip_architecture, "on" if connected else "idle")
+        for position, chips in enumerate(self._arch_chips):
+            for chip in chips:
+                chip.setVisible(position == index)
+
         for flag, chip in self._control_chips.items():
             if not connected:
                 state = "idle"
@@ -490,11 +724,71 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # control configuration
     # ------------------------------------------------------------------
+    def _on_architecture_changed(self, _checked):
+        """Swap the panel to the selected architecture and tell the board.
+
+        The selector is a bit of the same configuration word as everything else
+        on the panel, so there is no separate message: rebuilding the word is
+        what sends it.
+        """
+        previous = self.arch_pages.currentIndex()
+        index = self.arch_switch.current_index()
+        self.arch_pages.setCurrentIndex(index)
+        self._animate_architecture_swap(previous, index)
+        self._on_control_config_changed()
+
+    def _animate_architecture_swap(self, previous, index):
+        """Grow the incoming sub-cards out of the shape the outgoing ones held.
+
+        A stacked widget swaps pages whole, so without this the new sub-cards
+        appear already at their final size and the only thing that moved is the
+        text inside them. Starting each one at its counterpart's current height
+        and running it to its own turns the swap into the boxes reshaping,
+        which is the same event the knob is describing -- so it runs for exactly
+        as long as the knob takes to cross.
+
+        Starting from whatever the outgoing card measures right now, rather than
+        from a remembered value, is what makes a flip interrupted halfway pick
+        up from where it was left instead of jumping.
+        """
+        self._group_anim.stop()
+        self._group_anim.clear()
+        if previous == index or previous < 0:
+            return
+
+        for group, other, target in zip(self._arch_groups[index],
+                                        self._arch_groups[previous],
+                                        self._group_targets[index]):
+            start = other.height()
+            if start == target:
+                continue
+            step = QVariantAnimation(self)
+            step.setStartValue(start)
+            step.setEndValue(target)
+            step.setDuration(SLIDE_MS)
+            step.setEasingCurve(QEasingCurve.Type.OutCubic)
+            # setFixedHeight rather than a minimumHeight animation: a card
+            # animating upward from below its own sizeHint would snap straight
+            # to it, because a minimum under the hint does not bind.
+            step.valueChanged.connect(
+                lambda value, card=group: card.setFixedHeight(int(value)))
+            self._group_anim.addAnimation(step)
+
+        self._group_anim.start()
+
     def _control_flags(self) -> int:
-        """The configuration word the checkboxes currently describe."""
-        flags = 0
-        for flag, box in self._control_checks.items():
-            if box.isChecked():
+        """The configuration word the panel currently describes.
+
+        Only the selected architecture's bits are read. The other page keeps
+        whatever was ticked on it -- switching back has to find the panel as it
+        was left -- but a bit from a page that is not on screen has no business
+        in the word, and under STC a cascade bit would name a mux that is not
+        in the signal path at all.
+        """
+        architecture, active = self._arch_flags[self.arch_switch.current_index()]
+        flags = int(architecture)
+        for flag in active + self._shared_flags:
+            if self._control_checks[flag].isChecked():
                 flags |= int(flag)
         return flags
 
@@ -538,6 +832,7 @@ class MainWindow(QMainWindow):
         for label in self._control_captions:
             styles.set_label_style(label, enabled)
         styles.set_label_style(self.label_control, enabled, is_title=True)
+        self.arch_switch.setEnabled(enabled)
         self._update_control_chips(enabled)
 
     def _assemble_columns(self):
@@ -576,8 +871,9 @@ class MainWindow(QMainWindow):
         self._responsive_layout_mode = mode
 
     def _on_theme_changed(self, palette):
-        """React to a theme switch: recolor the toggle and every open plot."""
+        """React to a theme switch: recolor the toggles and every open plot."""
         self.theme_switch.apply_theme(palette)
+        self.arch_switch.apply_theme(palette)
         self._apply_transport_icons(palette)
         self.plots.apply_theme(palette)
 
