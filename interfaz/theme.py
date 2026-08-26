@@ -18,7 +18,8 @@ Widgets opt into styling through dynamic properties read by the QSS:
     * ``role="chip"``      on status-bar pills    -> rounded state indicator
     * ``primary="true"``   on call-to-action buttons -> filled accent button
     * ``level="..."``      on ``label_status``    -> info / success / error color
-    * ``state="..."``      on chips and readouts  -> on / off / idle / live / stale
+    * ``state="..."``      on chips and readouts  -> on / off / idle / pending /
+                                                    mismatch / live / stale
 """
 
 from dataclasses import dataclass
@@ -290,6 +291,21 @@ QLabel[role="chip"][state="off"] {{
 QLabel[role="chip"][state="on"] {{
     background-color: {p.accent};
     border-color: {p.accent};
+    color: {p.on_accent};
+}}
+/* `pending` is a bit the board was asked about but never confirmed: dashed,
+   because an outline that is merely thinner would read as `off`, and `off`
+   here means the board said so. It only appears when a transaction fails --
+   a healthy round trip resolves in tens of milliseconds, well before any
+   repaint -- so it never flickers past on an ordinary click.
+   `mismatch` is worse than either: the board answered, and disagreed. */
+QLabel[role="chip"][state="pending"] {{
+    border-color: {p.border};
+    border-style: dashed;
+}}
+QLabel[role="chip"][state="mismatch"] {{
+    background-color: {p.error};
+    border-color: {p.error};
     color: {p.on_accent};
 }}
 

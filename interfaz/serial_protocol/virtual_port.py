@@ -1,10 +1,17 @@
 """A synthetic HESS board, for exercising the interface without hardware.
 
 Selecting the test device in the port list connects to this instead of a real
-serial port. It answers the same command set and produces the same KLV byte
+serial port. It answers the same command frames and produces the same KLV byte
 stream, so samples travel the genuine framing, validation and calibration path
 rather than being injected straight into the plots -- what gets validated is
 the real receive pipeline.
+
+It also models the register file the way the firmware does, statuses included:
+an unknown address is refused rather than ignored, a write to a read-only
+register comes back as such, the configuration word is masked to eight bits and
+reported back masked, and a stream mode above 7 is rejected without changing
+anything. A GUI that handles the synthetic board's replies correctly handles
+the real one's.
 
 The waveforms are scaled the way the plant is: currents of a few amps against
 a bus of tens of volts. Drawn on one axis the currents flatten into a line at
@@ -13,13 +20,16 @@ the bottom, which is the case that multiple plot windows exist to solve.
 import math
 import threading
 import time
-from struct import unpack
 
 from serial import Serial
 
 from interfaz.calibration import to_counts
-from interfaz.serial_protocol.commands import (Command, CONFIG_CMD,
-                                                CONFIG_ADDR_FLAGS)
+from interfaz.serial_protocol.commands import Command
+from interfaz.serial_protocol.framing import (FRAME_LEN, PROTO_VERSION,
+                                              REFERENCE_REGISTERS, Op,
+                                              Register, Status, from_fixed,
+                                              parse_frame, response_packet,
+                                              to_fixed)
 from interfaz.serial_protocol.protocol import HessSerialPort, SYNC
 
 #: Sentinel stored as the port combo userData for the test device.
@@ -28,6 +38,24 @@ VIRTUAL_PORT_LABEL = "Virtual device"
 
 SAMPLE_HZ = 1000.0          # synthetic sample rate
 MAX_BURST = int(SAMPLE_HZ)  # at most 1 s of catch-up per generate()
+
+#: Build identifier the synthetic board reports. Deliberately not the firmware's
+#: own, so a trace or a log says which one answered.
+VIRTUAL_BUILD_ID = 0x00000000
+
+#: The command frame's sync byte. Named apart from protocol.SYNC (0xFF, the
+#: telemetry header) because both appear in this file and confusing them would
+#: be silent.
+SYNC_CMD = 0xAA
+
+_READ_ONLY_VALUES = {
+    Register.PROTO_VERSION: PROTO_VERSION,
+    Register.BUILD_ID: VIRTUAL_BUILD_ID,
+    # No capability bits: the synthetic board has no controller at all, so
+    # claiming the super-twisting architecture would be a lie in the one
+    # direction that matters.
+    Register.CAPS: 0,
+}
 
 #: Signal order per data command. Must match calibration.CALIBRATION_MAP,
 #: which is indexed by the signal position within the packet.
@@ -41,10 +69,10 @@ CHANNELS = {
     Command.ALL:      ('i_sc', 'i_bat', 'v_bus', 'v_sc', 'v_bat'),
 }
 
-REF_WRITE = {Command.REF_ISC: 'i_sc', Command.REF_IBAT: 'i_bat',
-             Command.REF_VBUS: 'v_bus', Command.REF_VSC: 'v_sc'}
-REF_READ = {Command.REFRESH_ISC: 'i_sc', Command.REFRESH_IBAT: 'i_bat',
-            Command.REFRESH_VBUS: 'v_bus', Command.REFRESH_VSC: 'v_sc'}
+#: Which reference register holds which signal. Inverted from the protocol's
+#: own table rather than written out again, so the two cannot disagree.
+REFERENCE_OF = {register: name
+                for name, register in REFERENCE_REGISTERS.items()}
 
 DEFAULT_REFS = {'i_sc': 0.0, 'i_bat': 1.5, 'v_bus': 24.0, 'v_sc': 12.0}
 
@@ -69,8 +97,8 @@ def waveforms(t: float, refs: dict) -> dict:
         'v_bus': refs['v_bus'] + 0.4 * math.sin(2 * math.pi * t / 1.1),
         'v_sc':  refs['v_sc'] + 3.0 * _triangle(t, 11.0),
         # v_bat has no reference to swing around: it is a measurement only,
-        # with no write command in the protocol. A battery under load sags
-        # slowly, so a small drift is a more honest stand-in than a sine.
+        # with no register of its own. A battery under load sags slowly, so a
+        # small drift is a more honest stand-in than a sine.
         'v_bat': 24.0 - 0.5 * _triangle(t, 23.0),
     }
 
@@ -93,23 +121,22 @@ class VirtualHessPort(HessSerialPort):
         # no hardware. HessSerialPort.__init__ is bypassed deliberately: it
         # forwards its arguments to Serial, which would try to open a device.
         Serial.__init__(self)
-        self._buf = bytearray()
-        self.frames_dropped = 0
-        self.overflows = 0
-        self.rejects = {}
+        self._init_framing()
 
         # write() runs on the GUI thread while read_packets() runs on the
         # acquisition thread, so every field below is guarded.
         self._lock = threading.RLock()
         self._pending = bytearray()
-        self._command = None
+        self._rx = bytearray()
         self._t0 = time.perf_counter()
         self._generated = 0
         self._refs = dict(DEFAULT_REFS)
-        #: Last control configuration word written (register 0). Stored so a
-        #: write is accepted and can be inspected from a test; it deliberately
-        #: does not alter the synthetic waveforms, which model a plant, not a
-        #: controller.
+
+        #: Register 0x01. None while stopped, mirroring the firmware's 0.
+        self._command = None
+        #: Register 0x00, the control configuration word. Stored so a write is
+        #: accepted and can be inspected from a test; it deliberately does not
+        #: alter the synthetic waveforms, which model a plant, not a controller.
         self.control_config = 0
 
         self.is_open = True
@@ -121,6 +148,7 @@ class VirtualHessPort(HessSerialPort):
         with self._lock:
             self._command = None
             self._pending.clear()
+            self._rx.clear()
         self.is_open = False
 
     def reset_input_buffer(self):
@@ -149,37 +177,90 @@ class VirtualHessPort(HessSerialPort):
         return b""
 
     def write(self, data) -> int:
-        cmd = data[0] if data else Command.STOP
+        """Accept bytes and act on every complete frame among them.
+
+        Bytes are buffered rather than assumed to arrive one frame at a time.
+        The board does the same, and a caller that splits a frame across two
+        writes should see the same behaviour here as on hardware -- which,
+        given the adapter's 1-16 ms between USB transactions, is a timeout.
+        """
         with self._lock:
-            if cmd == CONFIG_CMD:
-                # 0x1F | address | 4 value bytes. An unimplemented address is
-                # dropped, the same as the board does.
-                if len(data) >= 6 and data[1] == CONFIG_ADDR_FLAGS:
-                    self.control_config = unpack('>I', bytes(data[2:6]))[0] & 0xFF
-            elif cmd in CHANNELS:
-                self._command = cmd
-                self._t0 = time.perf_counter()
-                self._generated = 0
-            elif cmd == Command.STOP:
-                self._command = None
-            elif cmd in REF_WRITE and len(data) >= 5:
-                self._refs[REF_WRITE[cmd]] = unpack('>i', bytes(data[1:5]))[0] / (2 ** 20)
-            elif cmd in REF_READ:
-                self._queue_reference(cmd)
+            self._rx.extend(bytes(data))
+            self._consume_frames()
         return len(data)
+
+    # ------------------------------------------------------------------
+    # register file
+    # ------------------------------------------------------------------
+    def _consume_frames(self):
+        """Pull every complete frame out of the receive buffer and answer it."""
+        while len(self._rx) >= FRAME_LEN:
+            start = self._rx.find(SYNC_CMD)
+            if start < 0:
+                # No byte here can begin a frame, so none of them is worth
+                # keeping.
+                self._rx.clear()
+                return
+            if start:
+                del self._rx[:start]
+            if len(self._rx) < FRAME_LEN:
+                return
+            candidate = bytes(self._rx[:FRAME_LEN])
+            parsed = parse_frame(candidate)
+            if parsed is None:
+                # Bad CRC, or a sync byte that was really data. Step past it
+                # and look again -- and answer nothing, like the board.
+                del self._rx[:1]
+                continue
+            del self._rx[:FRAME_LEN]
+            self._execute(*parsed)
+
+    def _execute(self, op, address, value):
+        status, applied = self._apply(op, address, value)
+        self._pending.extend(response_packet(op, status, address, applied))
+
+    def _apply(self, op, address, value):
+        """Mirror of the firmware's dispatch. Returns (status, value stored)."""
+        if op == Op.WRITE:
+            if address == Register.CONFIG:
+                self.control_config = value & 0xFF
+                return Status.OK, self.control_config
+            if address == Register.STREAM:
+                if value > Command.ALL:
+                    return Status.RANGE, self._stream_mode()
+                self._set_stream(value)
+                return Status.OK, value
+            if address in REFERENCE_OF:
+                self._refs[REFERENCE_OF[address]] = from_fixed(value)
+                return Status.OK, value & 0xFFFFFFFF
+            if address in _READ_ONLY_VALUES:
+                return Status.READ_ONLY, _READ_ONLY_VALUES[address]
+            return Status.BAD_ADDR, 0
+
+        if op == Op.READ:
+            if address == Register.CONFIG:
+                return Status.OK, self.control_config
+            if address == Register.STREAM:
+                return Status.OK, self._stream_mode()
+            if address in REFERENCE_OF:
+                return Status.OK, to_fixed(self._refs[REFERENCE_OF[address]]) & 0xFFFFFFFF
+            if address in _READ_ONLY_VALUES:
+                return Status.OK, _READ_ONLY_VALUES[address]
+            return Status.BAD_ADDR, 0
+
+        return Status.BAD_OP, 0
+
+    def _stream_mode(self) -> int:
+        return int(self._command) if self._command is not None else 0
+
+    def _set_stream(self, value):
+        self._command = Command(value) if value else None
+        self._t0 = time.perf_counter()
+        self._generated = 0
 
     # ------------------------------------------------------------------
     # generation
     # ------------------------------------------------------------------
-    def _queue_reference(self, cmd):
-        raw = int(self._refs[REF_READ[cmd]] * (2 ** 20)) & 0xFFFFFFFF
-        self._pending.extend(bytes([SYNC, (cmd << 4) | 4]) + raw.to_bytes(4, 'big'))
-        if self._command is None:
-            # _parse only releases a packet once the following sync byte has
-            # arrived -- that is its guard against dropped bytes. While idle
-            # nothing follows this one, so supply the sync it is waiting for.
-            self._pending.append(SYNC)
-
     def _generate(self):
         """Top up the byte stream to match elapsed wall-clock time."""
         if self._command is None:
@@ -197,3 +278,4 @@ class VirtualHessPort(HessSerialPort):
                 to_counts(self._command, i, values[name])
                 for i, name in enumerate(names)]))
         self._generated = due
+

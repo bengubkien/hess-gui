@@ -1,8 +1,15 @@
-"""KLV command codes shared with the FPGA firmware.
+"""Telemetry keys and signal tables, shared with the FPGA firmware.
 
-Data commands (1-7) stream raw 12-bit ADC counts; the host applies the
-calibration (see calibration.py). Reference commands (8-11) write a
-reference, and refresh commands (12-15) read one back.
+This module is about the board -> PC direction only. Data packets (KLV keys
+1-7) stream raw 12-bit ADC counts and the host applies the calibration (see
+calibration.py). That direction is unchanged and validated; nothing here moved
+in the protocol rework.
+
+The other direction -- commands, references, configuration -- lives in
+framing.py. It used to live here too, as bare opcodes 0x00-0x0F plus a 0x1F
+escape hatch, dispatched on the raw value of whatever byte arrived. Selecting a
+stream is now a write to register 0x01, and loading a reference is a write to
+0x10-0x13, both inside a framed and checksummed nine-byte frame.
 
 The FPGA samples five channels in a fixed order, set by acquisition_subsystem:
 
@@ -14,19 +21,26 @@ supercapacitor current with the bus voltage it regulates, and IBAT_VSC is
 the battery current with the supercapacitor voltage it regulates. ALL sends
 i_sc, i_bat, v_bus, v_sc, v_bat -- five signals, a 12-byte packet.
 
-v_bat is reachable only through ALL: it has no command of its own, because
-the 4-bit KLV key field has no free code left. v_bat is appended last, so the
-first eight payload bytes of an ALL packet are unchanged from when it carried
-four signals. The 4-bit length field also caps any packet at 15 payload
+v_bat is reachable only through ALL: it has no key of its own, because the
+4-bit KLV key field has no free code left below 8. v_bat is appended last, so
+the first eight payload bytes of an ALL packet are unchanged from when it
+carried four signals. The 4-bit length field also caps any packet at 15 payload
 bytes, i.e. seven 16-bit signals; five are used.
 
 Keep get_data_names() and calibration.CALIBRATION_MAP in the same order as
 the payload: both are indexed by the signal's position within the packet.
 """
 from enum import IntEnum, IntFlag
-from struct import pack
+
 
 class Command(IntEnum):
+    """Telemetry stream modes -- the values register 0x01 accepts.
+
+    Writing STOP stops the stream. The board rejects anything above ALL with
+    Status.RANGE rather than applying it, because a mode the packer has no case
+    for would simply stop the telemetry with no indication why.
+    """
+
     STOP = 0
     ISC = 1
     IBAT = 2
@@ -35,57 +49,33 @@ class Command(IntEnum):
     ISC_VBUS = 5
     IBAT_VSC = 6
     ALL = 7
-    
-    # Reference commands
-    REF_ISC = 8
-    REF_IBAT = 9
-    REF_VSC = 10
-    REF_VBUS = 11
-    
-    # Refresh commands
-    REFRESH_ISC = 12
-    REFRESH_IBAT = 13
-    REFRESH_VSC = 14
-    REFRESH_VBUS = 15
+
 
 VALID_DATA_COMMANDS = {1, 2, 3, 4, 5, 6, 7}
 
-#: Configuration writes, host -> board only.
-#:
-#: This direction of the link has never been KLV: it carries bare bytes with no
-#: sync, key or length. A configuration write is the reference-write pattern
-#: with a register address in front:
-#:
-#:     0x1F | address | value[31:24] | value[23:16] | value[15:8] | value[7:0]
-#:
-#: 0x1F sits above the 0-15 range of every existing command, so it cannot be
-#: mistaken for one. Send the whole thing in a single write(): split across two
-#: USB transactions the adapter inserts 1-16 ms between them, and the board
-#: gives up on an unfinished sequence after 100 ms.
-CONFIG_CMD = 0x1F
-
-#: Only register 0 exists so far. The rest of the address space is reserved for
-#: controller gains, so adding them later needs no protocol change.
-CONFIG_ADDR_FLAGS = 0x00
-
 
 class ControlFlag(IntFlag):
-    """Bits of configuration register 0, the control configuration word.
+    """Bits of register 0x00, the control configuration word.
 
     The values are the bit positions the board's control_config bus uses, not a
-    compact packing: bits 4-6 are genuinely unused. Keeping the numbering means
+    compact packing: bit 6 is genuinely unused. Keeping the numbering means
     neither side has to reorder anything, so there is one fewer place to get it
     wrong.
 
     These replace what used to be physical switches. The board keeps only the
     two PWM enables, which energise the power stages and so must not depend on
     software.
+
+    The board masks this register to eight bits and reports back what it kept,
+    so a value that does not fit comes home visibly changed rather than
+    silently truncated.
     """
 
     #: The PI/STC selector: set picks the super-twisting architecture. The
     #: firmware ignores it while its USE_STC parameter is 0, which is how the
     #: board ships today -- the super-twisting branch is inside a generate that
-    #: does not elaborate, so nothing downstream of this bit exists yet.
+    #: does not elaborate, so nothing downstream of this bit exists yet. The
+    #: CAPS register (framing.Capability.STC) reports whether it does.
     CONTROLLER_STC = 1 << 0
 
     #: Converter 1: cascade closed, i.e. the bus voltage PI generates the
@@ -122,18 +112,9 @@ class ControlFlag(IntFlag):
     GAIN_SCHEDULING = 1 << 7
 
 
-def config_write(address: int, value: int) -> bytes:
-    """Bytes of one configuration register write, ready for a single write()."""
-    return (pack('B', CONFIG_CMD) + pack('B', address & 0xFF)
-            + pack('>I', value & 0xFFFFFFFF))
-
-
-def control_config_write(flags: int) -> bytes:
-    """Bytes that write the control configuration word (register 0)."""
-    return config_write(CONFIG_ADDR_FLAGS, int(flags))
-
 def is_valid_command(cmd_val: int) -> bool:
     return cmd_val in VALID_DATA_COMMANDS
+
 
 #: What each data command carries, in payload order: (display name, short
 #: label). One table, so the GUI and the command-line tools in tools/ cannot

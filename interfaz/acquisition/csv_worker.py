@@ -2,7 +2,6 @@ import csv
 import datetime
 import time
 from pathlib import Path
-from struct import pack
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -14,6 +13,7 @@ from interfaz.acquisition.export_logic import (
 )
 from interfaz.calibration import calibrate, CalibrationError
 from interfaz.serial_protocol.commands import Command, get_data_names
+from interfaz.serial_protocol.framing import Op, Register
 from interfaz.serial_protocol.protocol import HessSerialPort
 
 PLOT_HZ = 50.0          # cap Qt signal traffic; every sample still reaches the file
@@ -67,9 +67,14 @@ class CsvAcquisitionWorker(QThread):
         return out
 
     def _stop_device(self):
-        """Stop and flush only between captures, regardless of exit path."""
+        """Stop and flush only between captures, regardless of exit path.
+
+        The reply is not waited for. This runs on every exit path, including
+        the ones already handling a failure, and a board that has stopped
+        answering must not turn tearing down a capture into another stall.
+        """
         try:
-            self.serial_port.write(pack('B', Command.STOP))
+            self.serial_port.send_frame(Op.WRITE, Register.STREAM, Command.STOP)
             self.serial_port.reset_stream()
         except Exception:
             pass
@@ -91,7 +96,15 @@ class CsvAcquisitionWorker(QThread):
                 raise ValueError("export duration must be greater than zero")
 
             self.serial_port.reset_stream()
-            self.serial_port.write(pack('B', self.command))
+            # Confirmed, not just sent: without a reply there is no way to tell
+            # a board that ignored the command from one that is producing no
+            # samples, and the capture would run its whole duration to find out.
+            started = self.serial_port.write_register(Register.STREAM, self.command)
+            if started is None:
+                raise IOError("the board did not acknowledge the streaming command")
+            if not started.ok:
+                raise IOError(f"the board refused the streaming command: "
+                              f"{started.describe()}")
 
             pending_batch = []
             if self.trigger_config.get('enabled', False):

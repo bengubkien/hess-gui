@@ -16,12 +16,12 @@ I_sc, I_bat, V_bus, V_sc, V_bat.
 import platform
 import sys
 import time
-from struct import pack
 
 from serial import SerialException
 from serial.tools import list_ports
 
 from interfaz.serial_protocol.commands import get_short_names
+from interfaz.serial_protocol.framing import Op, Register
 from interfaz.serial_protocol.protocol import HessSerialPort
 
 # Comando por defecto: 7 = todas las senales. Con --cmd N se puede pedir otro,
@@ -96,7 +96,7 @@ def main():
     # durante la captura (sobre todo por SSH) frena el lazo, el buffer se
     # atrasa y se pierden bytes, que es indistinguible de un fallo de la placa.
     sp.reset_stream()
-    sp.write(pack("B", cmd))
+    sp.send_frame(Op.WRITE, Register.STREAM, cmd)
     muestras = []
     deadline = time.monotonic() + 10.0
     try:
@@ -115,7 +115,7 @@ def main():
                     break
     finally:
         try:
-            sp.write(pack("B", 0))      # STOP
+            sp.send_frame(Op.WRITE, Register.STREAM, 0)   # STOP
         finally:
             sp.close()
 

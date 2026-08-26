@@ -1,0 +1,313 @@
+"""The PC -> board command frame, and the board's reply to it.
+
+This is the authoritative definition on the host side; its counterpart is
+``boost-fw/src/rtl/communication/uart/uart_rx_decoder.v``. The two are pinned
+against each other by the test vectors in :data:`CRC_VECTORS`, which appear
+verbatim in that module's testbench -- if one side changes, the vectors stop
+matching and something fails loudly instead of corrupting a live converter.
+
+Command frame, always nine bytes::
+
+    AA | OP | ADDR | V3 | V2 | V1 | V0 | CRC_LO | CRC_HI
+
+``0xAA`` is the sync byte. It cannot be produced by a stuck line the way
+``0x00`` and ``0xFF`` can, and it differs from the ``0xFF`` that starts every
+telemetry packet, so a captured trace says which direction a byte came from
+without any further context.
+
+Fixed length rather than a length field: the board counts to nine and checks
+the CRC, with nothing to parse and nothing to get wrong. A read wastes four
+value bytes, which at ~92,600 bytes/s is 97 us on a command that happens when
+an operator clicks something.
+
+``CRC16`` is CRC-16/MODBUS (reflected polynomial ``0xA001``, init ``0xFFFF``)
+over the seven preceding bytes, sync included, sent **low byte first** -- the
+conventional Modbus wire order. That ordering is the single most likely place
+for the two implementations to disagree, which is why there are test vectors.
+
+Reply, a KLV packet on key 8 (which was free)::
+
+    FF | 8A | OP | STATUS | ADDR_H | ADDR_L | V3 V2 V1 V0 | CRC_LO CRC_HI
+
+Ten payload bytes: even, and within the 15 the 4-bit KLV length field allows.
+The address takes two bytes rather than one because ``protocol.py`` rejects an
+odd payload -- payloads are whole 16-bit words.
+
+The value is what the register actually holds after the operation, not what was
+asked for. Asking for one value and being told another is information: it means
+the board masked or refused the write.
+
+A frame that fails its CRC gets no reply at all. The board cannot say "the
+write to register X failed" when it has no reason to believe X is the address
+that was sent. The host sees silence, and silence is the honest answer.
+"""
+from enum import IntEnum
+from struct import pack, unpack
+from typing import NamedTuple, Optional
+
+#: Start of a command frame. See the module docstring for why this value.
+SYNC = 0xAA
+
+#: Every command frame is exactly this long.
+FRAME_LEN = 9
+
+#: KLV key the board replies on, and the payload length it always carries.
+RESPONSE_KEY = 8
+RESPONSE_PAYLOAD_LEN = 10
+
+#: Fixed-point scale shared with the firmware: Q12.20.
+FIXED_SCALE = 1 << 20
+
+
+class Op(IntEnum):
+    """What a frame asks the board to do."""
+
+    WRITE = 0x01
+    READ = 0x02
+
+
+class Status(IntEnum):
+    """What the board did about it.
+
+    ``OK`` means the value in the reply is the value that was asked for. Any
+    other code means the reply's value is what the register holds instead --
+    which is the useful thing to show an operator.
+    """
+
+    OK = 0x00
+    #: No such register.
+    BAD_ADDR = 0x01
+    #: The register exists but cannot be written.
+    READ_ONLY = 0x02
+    #: The operation byte was neither WRITE nor READ.
+    BAD_OP = 0x03
+    #: The value is outside what the register accepts; nothing was changed.
+    RANGE = 0x04
+
+
+class Register(IntEnum):
+    """The board's register map.
+
+    Adding a tunable later means picking an unused address here and in the
+    firmware's matching table. It costs no opcodes, which is the whole point of
+    the rework: the old protocol had exhausted its 0-15 command space, which is
+    what forced the ``0x1F`` configuration escape hatch to exist beside it.
+
+    0x20-0x2F are reserved for the super-twisting gains and 0x30-0x3F for the
+    PI gains, so that reconnecting those controllers does not touch the wire
+    format again.
+    """
+
+    #: Control configuration word. Only the low 8 bits exist; the board masks
+    #: the rest and reports back what it kept.
+    CONFIG = 0x00
+    #: Streaming mode: 0 stops, 1-7 select a telemetry packet (see Command).
+    STREAM = 0x01
+
+    I_SC_REF = 0x10
+    I_BAT_REF = 0x11
+    V_SC_REF = 0x12
+    V_BUS_REF = 0x13
+
+    #: Read-only identification. The GUI reads these at connect so it can say
+    #: what is running instead of assuming, and so it can grey out controls for
+    #: parts of the design that this bitstream does not actually contain.
+    PROTO_VERSION = 0x70
+    BUILD_ID = 0x71
+    CAPS = 0x72
+
+
+#: Protocol version this host speaks. Bumped when the wire format changes, not
+#: when a register is added -- adding registers without changing the wire is
+#: exactly what this design is for.
+PROTO_VERSION = 1
+
+
+class Capability(IntEnum):
+    """Bits of the CAPS register: what this bitstream actually contains.
+
+    Both are 0 in the firmware as it ships. The super-twisting branch sits
+    inside a generate that does not elaborate while ``USE_STC = 0``, and
+    ``adaptive_law`` is in the repository but never instantiated. Reading this
+    lets the interface stop offering an architecture that would do nothing.
+    """
+
+    STC = 1 << 0
+    ADAPTIVE_LAW = 1 << 1
+
+
+#: Which register holds which signal's reference. One table; the synthetic
+#: board inverts it rather than keeping a second copy.
+REFERENCE_REGISTERS = {
+    'i_sc': Register.I_SC_REF,
+    'i_bat': Register.I_BAT_REF,
+    'v_sc': Register.V_SC_REF,
+    'v_bus': Register.V_BUS_REF,
+}
+
+
+# ----------------------------------------------------------------------
+# CRC
+# ----------------------------------------------------------------------
+def crc16(data: bytes) -> int:
+    """CRC-16/MODBUS over ``data``.
+
+    Bit-serial, to match the firmware's implementation shape rather than to be
+    fast: these run on nine-byte frames a few times per operator action.
+    """
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc
+
+
+#: (bytes covered, expected CRC). These are duplicated verbatim in
+#: ``tb/phase_1/tb_crc16.v``; the pair is what keeps the two implementations
+#: honest while there is no shared protocol document.
+CRC_VECTORS = (
+    # write 0x04 to the control configuration word
+    (bytes([0xAA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04]), 0x1811),
+    # read the bus voltage reference
+    (bytes([0xAA, 0x02, 0x13, 0x00, 0x00, 0x00, 0x00]), 0x2B95),
+    # write 24.0 V (0x01800000 in Q12.20) to the bus voltage reference
+    (bytes([0xAA, 0x01, 0x13, 0x01, 0x80, 0x00, 0x00]), 0x0C95),
+    # the reply to the first vector, covering the KLV header as well
+    (bytes([0xFF, 0x8A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04]), 0x9D9A),
+)
+
+
+# ----------------------------------------------------------------------
+# fixed point
+# ----------------------------------------------------------------------
+def to_fixed(value: float) -> int:
+    """Engineering units -> the signed Q12.20 word the firmware holds.
+
+    Clamped rather than wrapped: a reference that overflows into the opposite
+    sign is the kind of thing that reaches a converter before anybody notices.
+    """
+    raw = int(value * FIXED_SCALE)
+    return max(min(raw, (1 << 31) - 1), -(1 << 31))
+
+
+def from_fixed(raw: int) -> float:
+    """Inverse of :func:`to_fixed`, treating ``raw`` as a signed 32-bit word.
+
+    Signed matters: both current references are bipolar, and reading one as
+    unsigned turns a small negative value into a number in the thousands.
+    """
+    if raw >= 1 << 31:
+        raw -= 1 << 32
+    return raw / FIXED_SCALE
+
+
+# ----------------------------------------------------------------------
+# command frames
+# ----------------------------------------------------------------------
+def frame(op: int, address: int, value: int = 0) -> bytes:
+    """Build one command frame, ready for a single ``write()``.
+
+    One write, always. Split across two USB transactions the adapter inserts
+    1-16 ms between them, and the board abandons an unfinished frame after
+    100 ms. See ``BYTE_TIMEOUT`` in ``uart_rx_decoder.v``.
+    """
+    body = pack('>BBBI', SYNC, int(op) & 0xFF, int(address) & 0xFF,
+                int(value) & 0xFFFFFFFF)
+    return body + pack('<H', crc16(body))
+
+
+def write_frame(address: int, value: int) -> bytes:
+    """One register write."""
+    return frame(Op.WRITE, address, value)
+
+
+def read_frame(address: int) -> bytes:
+    """One register read. The value bytes are sent and ignored."""
+    return frame(Op.READ, address, 0)
+
+
+def parse_frame(data: bytes) -> Optional[tuple]:
+    """Decode a command frame the way the board does. ``None`` if it is bad.
+
+    Only the virtual device needs this -- the host never receives frames -- but
+    it lives here so the synthetic board validates with exactly the same code
+    the real one is specified against, rather than a second implementation that
+    can drift.
+    """
+    if len(data) != FRAME_LEN or data[0] != SYNC:
+        return None
+    if unpack('<H', data[7:9])[0] != crc16(data[0:7]):
+        return None
+    op, address = data[1], data[2]
+    value = unpack('>I', data[3:7])[0]
+    return op, address, value
+
+
+# ----------------------------------------------------------------------
+# responses
+# ----------------------------------------------------------------------
+class Response(NamedTuple):
+    """One reply from the board's register file."""
+
+    op: int
+    status: int
+    address: int
+    value: int
+
+    @property
+    def ok(self) -> bool:
+        return self.status == Status.OK
+
+    @property
+    def as_float(self) -> float:
+        """The value read as Q12.20, for the reference registers."""
+        return from_fixed(self.value)
+
+    def describe(self) -> str:
+        """A short phrase for the status bar, in the operator's terms."""
+        return {
+            Status.OK: "applied",
+            Status.BAD_ADDR: f"no register {self.address:#04x} on this board",
+            Status.READ_ONLY: f"register {self.address:#04x} is read-only",
+            Status.BAD_OP: "the board did not recognise the operation",
+            Status.RANGE: "value out of range for that register",
+        }.get(self.status, f"unknown status {self.status:#04x}")
+
+
+def response_payload(op: int, status: int, address: int, value: int) -> bytes:
+    """The 10-byte KLV payload of a reply, CRC included.
+
+    Used by the virtual device to answer, and by the tests to build the bytes a
+    real board would put on the wire.
+    """
+    head = pack('>BBBBH', 0xFF, (RESPONSE_KEY << 4) | RESPONSE_PAYLOAD_LEN,
+                int(op) & 0xFF, int(status) & 0xFF, int(address) & 0xFFFF)
+    head += pack('>I', int(value) & 0xFFFFFFFF)
+    return head[2:] + pack('<H', crc16(head))
+
+
+def response_packet(op: int, status: int, address: int, value: int) -> bytes:
+    """The whole 12-byte KLV packet, header included."""
+    return bytes([0xFF, (RESPONSE_KEY << 4) | RESPONSE_PAYLOAD_LEN]) + \
+        response_payload(op, status, address, value)
+
+
+def parse_response(payload: bytes) -> Optional[Response]:
+    """Decode a key-8 payload. ``None`` if the length or the CRC is wrong.
+
+    The CRC covers the KLV header too, so it is reconstructed here rather than
+    carried in: those two bytes are fixed for this key and length, and a packet
+    that reached this function has already been framed against them.
+    """
+    if len(payload) != RESPONSE_PAYLOAD_LEN:
+        return None
+    covered = bytes([0xFF, (RESPONSE_KEY << 4) | RESPONSE_PAYLOAD_LEN]) + payload[:8]
+    if unpack('<H', payload[8:10])[0] != crc16(covered):
+        return None
+    op, status, address = payload[0], payload[1], unpack('>H', payload[2:4])[0]
+    value = unpack('>I', payload[4:8])[0]
+    return Response(op, status, address, value)

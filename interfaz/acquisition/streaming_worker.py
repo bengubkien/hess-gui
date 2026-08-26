@@ -1,8 +1,8 @@
 import time
-from struct import pack
 from PyQt6.QtCore import QThread, pyqtSignal
 from interfaz.calibration import calibrate, CalibrationError
 from interfaz.serial_protocol.commands import Command, get_data_names
+from interfaz.serial_protocol.framing import Op, Register
 from interfaz.serial_protocol.protocol import HessSerialPort
 
 PLOT_HZ = 50.0                      # cap on how often the live plot is updated
@@ -30,13 +30,25 @@ class StreamingWorker(QThread):
 
         try:
             self.serial_port.reset_stream()
-            self.serial_port.write(pack('B', self.command))
+            # Confirmed, not just sent. An unacknowledged command leaves the
+            # window showing "Streaming" over a plot that will never move.
+            started = self.serial_port.write_register(Register.STREAM, self.command)
+            if started is None:
+                raise IOError("the board did not acknowledge the streaming command")
+            if not started.ok:
+                raise IOError(f"the board refused the streaming command: "
+                              f"{started.describe()}")
         except Exception as e:
             self.status_msg.emit(f"Failed to send streaming command: {str(e)}", "error")
             self.finished.emit()
             return
 
-        self.ctrl['break'] = False
+        # ctrl['break'] is cleared by whoever starts this thread, before
+        # start(), and never here. Clearing it here was a deadlock: stop() runs
+        # on the GUI thread and can set the flag before this line executes, at
+        # which point this wiped the request and looped forever while the GUI
+        # sat in QThread.wait(). Connecting and immediately disconnecting was
+        # enough to hang the window.
         self.time_elapsed = 0.0
 
         t0 = time.perf_counter()
@@ -94,9 +106,11 @@ class StreamingWorker(QThread):
             self.status_msg.emit(
                 f"{dropped} trama(s) descartada(s) por el lector.", "info")
 
-        # Stop command on device
+        # Stop command on device. The reply is not waited for: this also runs
+        # after an error, and a board that stopped answering must not turn
+        # stopping a capture into another stall.
         try:
-            self.serial_port.write(pack('B', Command.STOP))
+            self.serial_port.send_frame(Op.WRITE, Register.STREAM, Command.STOP)
             self.serial_port.reset_stream()
         except Exception:
             pass

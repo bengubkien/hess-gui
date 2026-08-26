@@ -1,7 +1,5 @@
 import os
 import platform
-import time
-from struct import pack
 
 from PyQt6 import uic
 from PyQt6.QtCore import (QEasingCurve, QParallelAnimationGroup, QSize, Qt,
@@ -16,9 +14,10 @@ from interfaz.serial_protocol.ports import available_ports
 from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
                                                    VIRTUAL_PORT_LABEL)
 from interfaz.serial_protocol.commands import (Command, ControlFlag,
-                                                control_config_write,
                                                 get_data_names,
                                                 get_short_names)
+from interfaz.serial_protocol.framing import (PROTO_VERSION, Capability, Op,
+                                              Register, from_fixed, to_fixed)
 from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
 from interfaz.acquisition.streaming_worker import StreamingWorker
 from interfaz.plotting.plot_manager import PlotManager
@@ -425,11 +424,18 @@ class MainWindow(QMainWindow):
         # something. Pushing this panel's defaults the moment a second copy of
         # the interface connects would open both cascades on a board that is
         # already running.
-        self._control_config_asserted = False
-        self._control_config_timer = QTimer(self)
-        self._control_config_timer.setInterval(1000)
-        self._control_config_timer.timeout.connect(self._refresh_control_config)
-        self._control_config_timer.start()
+        #
+        # This used to be re-sent once a second, forever, to paper over the
+        # fact that a board reset silently returned the configuration to zero
+        # while the panel still showed whatever was last ticked. That was 3600
+        # unchecked six-byte writes an hour down a link with no integrity
+        # checking, and a single bit flip in the leading byte was enough to
+        # stop the telemetry or drive a reference to zero. The configuration is
+        # now read back instead, so the gap it covered is closed by knowing
+        # rather than by repeating.
+        self._board_config = None      # last word the board confirmed
+        self._board_identity = None    # (protocol version, build id, caps)
+        self._worker_error = None      # why the last capture stopped, if it failed
 
     def _pin_control_panel_geometry(self):
         """Stop the architecture switch from moving anything it does not change.
@@ -693,12 +699,22 @@ class MainWindow(QMainWindow):
             styles.set_state(label, state)
 
     def _update_control_chips(self, connected=None):
-        """Mirror the control panel in the status bar.
+        """Show what the *board* reports, next to what the panel asked for.
 
-        Three states rather than two: a chip that is merely unticked and one
-        that nobody has asked the board about yet mean different things, and
-        showing both as "off" would claim knowledge the interface does not
-        have -- the board never reports its configuration back.
+        The checkboxes are the request; these chips are the confirmation. They
+        used to read the checkboxes, which meant a chip was filled because
+        somebody ticked a box, not because anything reached the board -- a
+        write that was lost or refused left the strip confidently wrong.
+
+        Four states, and each says something the others do not:
+
+          idle      no board to ask
+          pending   asked, never confirmed. Only appears when a transaction
+                    fails, so it does not flicker on every click: a healthy
+                    round trip is tens of milliseconds and resolves before
+                    anything is repainted.
+          on / off  the board says this bit is set, or clear
+          mismatch  the board disagrees with the panel
         """
         if connected is None:
             connected = self._connected()
@@ -707,18 +723,30 @@ class MainWindow(QMainWindow):
         name = _ARCHITECTURES[index][0]
         if self.chip_architecture.text() != name:
             self.chip_architecture.setText(name)
-        # Always filled once there is a board: an architecture is never "off",
-        # it is one or the other, and the chip says which.
-        styles.set_state(self.chip_architecture, "on" if connected else "idle")
         for position, chips in enumerate(self._arch_chips):
             for chip in chips:
                 chip.setVisible(position == index)
 
+        board = self._board_config
+        if not connected:
+            architecture_state = "idle"
+        elif board is None:
+            architecture_state = "pending"
+        else:
+            wanted = bool(int(_ARCHITECTURES[index][1]) & int(ControlFlag.CONTROLLER_STC))
+            actual = bool(board & int(ControlFlag.CONTROLLER_STC))
+            architecture_state = "mismatch" if wanted != actual else "on"
+        styles.set_state(self.chip_architecture, architecture_state)
+
         for flag, chip in self._control_chips.items():
             if not connected:
                 state = "idle"
+            elif board is None:
+                state = "pending"
             else:
-                state = "on" if self._control_checks[flag].isChecked() else "off"
+                actual = bool(board & int(flag))
+                wanted = self._control_checks[flag].isChecked()
+                state = "mismatch" if actual != wanted else ("on" if actual else "off")
             styles.set_state(chip, state)
 
     # ------------------------------------------------------------------
@@ -792,39 +820,75 @@ class MainWindow(QMainWindow):
                 flags |= int(flag)
         return flags
 
-    def _send_control_config(self) -> bool:
+    def _register(self, op, address, value=0):
+        """One register transaction, routed around whoever owns the port.
+
+        While a capture runs, the acquisition thread is the only reader; this
+        drains what that thread has already queued instead of reading in
+        parallel. With nothing running it reads the port itself.
+        """
         if not self._connected():
-            return False
+            return None
         try:
-            self.serial_object.write(control_config_write(self._control_flags()))
+            return self.serial_object.transact(op, address, value,
+                                               pump=not self._is_acquiring())
         except Exception as e:
             styles.set_status_text(
-                self.label_status, f"Control configuration failed: {e}", "error")
+                self.label_status, f"Serial error: {e}", "error")
+            return None
+
+    def _read_control_config(self) -> bool:
+        """Ask the board for its configuration word. True if it answered."""
+        response = self._register(Op.READ, Register.CONFIG)
+        if response is None or not response.ok:
+            self._board_config = None
             return False
+        self._board_config = response.value & 0xFF
+        return True
+
+    def _send_control_config(self) -> bool:
+        """Write the panel's word and report what the board says it applied."""
+        wanted = self._control_flags()
+        response = self._register(Op.WRITE, Register.CONFIG, int(wanted))
+
+        if response is None:
+            # No reply at all. A frame that fails its CRC gets none, because
+            # the board has no reason to trust the address it would name, so
+            # silence means the link rather than the board's opinion.
+            self._board_config = None
+            styles.set_status_text(
+                self.label_status,
+                "No reply from board: control configuration not confirmed",
+                "error")
+            return False
+
+        self._board_config = response.value & 0xFF
+        if not response.ok:
+            styles.set_status_text(
+                self.label_status,
+                f"Board refused the control configuration: {response.describe()}",
+                "error")
+            return False
+        if self._board_config != int(wanted):
+            styles.set_status_text(
+                self.label_status,
+                f"Board applied {self._board_config:#04x}, not "
+                f"{int(wanted):#04x}", "error")
+            return False
+
+        styles.set_status_text(
+            self.label_status, "Control configuration applied", "success")
         return True
 
     def _on_control_config_changed(self):
-        self._update_control_chips()
         if not self._connected():
+            self._update_control_chips()
             styles.set_status_text(self.label_status, "Serial not connected", "error")
             return
-        if self._send_control_config():
-            self._control_config_asserted = True
-            styles.set_status_text(
-                self.label_status, "Control configuration sent", "success")
-
-    def _refresh_control_config(self):
-        """Re-send periodically so a board reset cannot leave this panel lying.
-
-        There is no readback: the board never reports its configuration, and
-        with the switches gone nothing else shows it either. Power-cycling or
-        reprogramming the board silently returns it to all zeros while these
-        boxes still show whatever was last chosen. Re-sending the same word
-        once a second is idempotent and closes that gap without needing a new
-        packet type.
-        """
-        if self._control_config_asserted and self._connected():
-            self._send_control_config()
+        # The chips are painted from the reply, not from the click, so this
+        # runs first and the strip only moves once the board has spoken.
+        self._send_control_config()
+        self._update_control_chips()
 
     def _set_control_config_enabled(self, enabled: bool):
         for box in self._control_checks.values():
@@ -832,7 +896,10 @@ class MainWindow(QMainWindow):
         for label in self._control_captions:
             styles.set_label_style(label, enabled)
         styles.set_label_style(self.label_control, enabled, is_title=True)
-        self.arch_switch.setEnabled(enabled)
+        # The architecture switch is not enabled by connecting: it also needs
+        # the board to report that it contains the other architecture at all.
+        # _apply_capabilities has the last word.
+        self.arch_switch.setEnabled(False)
         self._update_control_chips(enabled)
 
     def _assemble_columns(self):
@@ -1058,12 +1125,33 @@ class MainWindow(QMainWindow):
 
         styles.set_status_text(self.label_status, f"Connected to: {self.port}", "success")
         self.enable_ref_signal.emit()
-        # Make the board hand over the references it is already holding, so
-        # the value box never shows a number nobody has confirmed.
+
+        # Establish what is on the other end before believing anything else it
+        # says. If it does not answer this, nothing further will work and the
+        # failures downstream would be harder to read than this one.
+        if not self.sync_board_identity():
+            self._set_control_config_enabled(False)
+            self._update_control_chips()
+            styles.set_button_style(self.btn_disconnect, True)
+            styles.set_button_style(self.btn_connect, False)
+            return
+
+        # Make the board hand over what it is already holding, so neither the
+        # value box nor the status chips ever show a number nobody confirmed.
         self.sync_board_references()
-        # Enabled, but nothing is sent yet: the board keeps whatever it has
-        # until the operator changes something here. See _refresh_control_config.
+        self._read_control_config()
+        # Enabled, but nothing is written yet: the board keeps whatever it has
+        # until the operator changes something here. The chips show what it
+        # actually has in the meantime.
         self._set_control_config_enabled(True)
+        self._apply_capabilities()
+        self._update_control_chips()
+
+        if self._board_identity is not None and self._board_identity[1] is not None:
+            styles.set_status_text(
+                self.label_status,
+                f"Connected to: {self.port} (build "
+                f"{self._board_identity[1]:#010x})", "success")
 
         styles.set_button_style(self.btn_disconnect, True)
         styles.set_button_style(self.btn_refresh_ports, False)
@@ -1085,10 +1173,11 @@ class MainWindow(QMainWindow):
         self.disable_ref_signal.emit()
         self.disable_load_ref_signal.emit()
         self._board_refs.clear()
+        # Nothing is known about any board any more, which is a different thing
+        # from knowing a bit is clear -- the chips have a state for each.
+        self._board_config = None
+        self._board_identity = None
         self._set_control_config_enabled(False)
-        # Reconnecting starts over: the next session must not resume pushing a
-        # configuration the operator has not asked for again.
-        self._control_config_asserted = False
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
 
         styles.set_button_style(self.btn_connect, True)
@@ -1229,39 +1318,56 @@ class MainWindow(QMainWindow):
             styles.set_status_text(self.label_status, "Serial not connected", "error")
             return
 
-        if self.radio_ref_isc.isChecked():
-            print("Loading Isc ref")
-            cmd = Command.REF_ISC
-        elif self.radio_ref_ibat.isChecked():
-            print("Loading Ibat ref")
-            cmd = Command.REF_IBAT
-        elif self.radio_ref_vbus.isChecked():
-            print("Loading Vbus ref")
-            cmd = Command.REF_VBUS
-        elif self.radio_ref_vsc.isChecked():
-            print("Loading Vsc ref")
-            cmd = Command.REF_VSC
-        else:
+        register = self._selected_reference_register()
+        if register is None:
             styles.set_status_text(self.label_status, "Select reference channel", "error")
             return
 
-        valor_escalonado = self.spinbox_ref_value.value() * (2**20)
-        valor_clampeado = max(min(valor_escalonado, (2 ** (32 - 1)) - 1),
-                              -(2 ** (32 - 1)))
+        wanted = to_fixed(self.spinbox_ref_value.value())
 
-        # El comando y los cuatro bytes del valor se envian en UNA escritura.
-        # Enviarlos de a uno los reparte en transacciones USB distintas, con
-        # la latencia del adaptador entre medio (1 a 16 ms), y el
-        # decodificador de la placa abandona la secuencia por timeout.
-        self.serial_object.write(pack('B', cmd) + pack('>i', int(valor_clampeado)))
-        styles.set_status_text(self.label_status, "Reference loaded", "success")
+        # Toda la trama sale en UNA escritura. Repartirla en transacciones USB
+        # distintas mete la latencia del adaptador entre medio (1 a 16 ms) y el
+        # decodificador de la placa abandona la trama a los 100 ms.
+        response = self._register(Op.WRITE, register, wanted & 0xFFFFFFFF)
+
+        if response is None:
+            self._board_refs.pop(register, None)
+            styles.set_status_text(
+                self.label_status,
+                "No reply from board: reference not confirmed", "error")
+            return
+        if not response.ok:
+            styles.set_status_text(
+                self.label_status,
+                f"Board refused the reference: {response.describe()}", "error")
+            return
+
+        # What the board says it holds, which is not always what was asked --
+        # and the difference is the whole reason for asking.
+        self._board_refs[register] = response.as_float
+        if response.value != (wanted & 0xFFFFFFFF):
+            styles.set_status_text(
+                self.label_status,
+                f"Board applied {response.as_float:.3f}, not "
+                f"{from_fixed(wanted & 0xFFFFFFFF):.3f}", "error")
+        else:
+            styles.set_status_text(
+                self.label_status, "Reference applied", "success")
+        self._show_board_reference()
 
     def _reference_keys(self):
-        """Reference radio -> readback command for that channel."""
-        return {self.radio_ref_isc: Command.REFRESH_ISC,
-                self.radio_ref_ibat: Command.REFRESH_IBAT,
-                self.radio_ref_vbus: Command.REFRESH_VBUS,
-                self.radio_ref_vsc: Command.REFRESH_VSC}
+        """Reference radio -> the register holding that channel's reference."""
+        return {self.radio_ref_isc: Register.I_SC_REF,
+                self.radio_ref_ibat: Register.I_BAT_REF,
+                self.radio_ref_vbus: Register.V_BUS_REF,
+                self.radio_ref_vsc: Register.V_SC_REF}
+
+    def _selected_reference_register(self):
+        """The register behind whichever reference radio is checked."""
+        for radio, register in self._reference_keys().items():
+            if radio.isChecked():
+                return register
+        return None
 
     def sync_board_references(self):
         """Read the four references the board is holding, right after connect.
@@ -1271,34 +1377,85 @@ class MainWindow(QMainWindow):
         number the board had never confirmed. Asking once at connect covers
         every channel before any of them can be shown.
 
-        The four commands go out together and the replies are collected under
-        a single deadline; asking one at a time would multiply the wait for a
-        board that is not answering at all.
+        One transaction per register, each with its own deadline. They used to
+        go out together and be collected under a single one, which was faster
+        when nothing answered -- but a reply now carries the address it belongs
+        to, so there is nothing to be gained by having several in flight and a
+        good deal of ambiguity to be avoided.
         """
         self._board_refs.clear()
         if not self._connected():
             return
 
-        pending = set(self._reference_keys().values())
-        for key in pending:
-            self.serial_object.write(pack('B', key))
+        missing = []
+        for register in self._reference_keys().values():
+            response = self._register(Op.READ, register)
+            if response is None or not response.ok:
+                missing.append(register)
+                continue
+            # Signed, via from_fixed: both current references are bipolar, and
+            # reading one unsigned turns a small negative value into a number
+            # in the thousands.
+            self._board_refs[register] = response.as_float
 
-        deadline = time.monotonic() + 2.0
-        while pending and time.monotonic() < deadline:
-            for key, payload in self.serial_object.read_packets(accept_keys=pending):
-                if len(payload) == 4:
-                    # Signed: both current references are bipolar, and reading
-                    # them unsigned turns a small negative one into a huge
-                    # positive number.
-                    self._board_refs[key] = int.from_bytes(
-                        payload, byteorder='big', signed=True) / (2 ** 20)
-                    pending.discard(key)
-
-        if pending:
+        if missing:
             styles.set_status_text(
                 self.label_status,
                 "The board did not report its loaded reference", "error")
         self._show_board_reference()
+
+    def sync_board_identity(self) -> bool:
+        """Ask the board what it is, before trusting anything else it says.
+
+        Without this the interface cannot tell a board running an old bitstream
+        from one that speaks this protocol: both answer a write the same way,
+        which is to say not at all. A mismatch here is worth stopping on,
+        because every later transaction would fail in a less legible way.
+        """
+        self._board_identity = None
+        if not self._connected():
+            return False
+
+        version = self._register(Op.READ, Register.PROTO_VERSION)
+        if version is None:
+            styles.set_status_text(
+                self.label_status,
+                "The board did not identify itself: it may be running an "
+                "older bitstream", "error")
+            return False
+        if version.value != PROTO_VERSION:
+            styles.set_status_text(
+                self.label_status,
+                f"Board speaks protocol {version.value}, this interface "
+                f"speaks {PROTO_VERSION}", "error")
+            return False
+
+        build = self._register(Op.READ, Register.BUILD_ID)
+        caps = self._register(Op.READ, Register.CAPS)
+        self._board_identity = (
+            version.value,
+            build.value if build is not None and build.ok else None,
+            caps.value if caps is not None and caps.ok else 0,
+        )
+        return True
+
+    def _apply_capabilities(self):
+        """Grey out an architecture the bitstream does not actually contain.
+
+        The super-twisting branch sits inside a generate that does not
+        elaborate while USE_STC is 0, so on the board as it ships, selecting it
+        changes a bit that nothing reads. Offering it anyway is the interface
+        claiming a capability the hardware does not have.
+        """
+        caps = 0 if self._board_identity is None else self._board_identity[2]
+        has_stc = bool(caps & int(Capability.STC))
+        self.arch_switch.setEnabled(self._connected() and has_stc)
+        if not has_stc:
+            self.arch_switch.setToolTip(
+                "This bitstream contains only the PI architecture "
+                "(control_subsystem USE_STC = 0).")
+        else:
+            self.arch_switch.setToolTip(_architecture_tooltip())
 
     def _show_board_reference(self):
         """Put the board's own value for the selected channel in the box."""
@@ -1340,6 +1497,7 @@ class MainWindow(QMainWindow):
         # The board always sends every channel. Checkboxes select CSV columns;
         # the default plot uses the same subset while later plot windows may use
         # any channel present in the ALL stream.
+        self._worker_error = None
         self._active_signals = get_data_names(Command.ALL)
         self.plots.begin(output_signals, open_default=True)
 
@@ -1360,7 +1518,7 @@ class MainWindow(QMainWindow):
         if filename:
             styles.set_status_text(self.label_status, f"Saved CSV: {filename}", "success")
         else:
-            styles.set_status_text(self.label_status, "Export stopped", "info")
+            self._finish_status("Export stopped")
 
     def start_streaming(self, fresh=True):
         """Stream every channel.
@@ -1373,6 +1531,7 @@ class MainWindow(QMainWindow):
         if not self._connected() or self._is_acquiring():
             return
 
+        self._worker_error = None
         self._active_signals = get_data_names(Command.ALL)
         # Streaming does not clear the windows on resume, and does not conjure
         # one either: it runs continuously, so a window generated later simply
@@ -1389,6 +1548,9 @@ class MainWindow(QMainWindow):
         self.streaming_worker.status_msg.connect(self.handle_worker_status)
         self.streaming_worker.finished.connect(self.streaming_finished)
 
+        # Cleared here, on this thread, before the worker can run. See the
+        # note in StreamingWorker.run.
+        self.ctrl['break'] = False
         self.streaming_worker.start()
         self._update_transport()
         styles.set_status_text(self.label_status, "Streaming", "success")
@@ -1397,17 +1559,32 @@ class MainWindow(QMainWindow):
         self.enable_lectura_signal.emit()
         self.stream_started = False
         self._update_transport()
-        styles.set_status_text(
-            self.label_status,
-            "Paused" if self._paused else "Streaming stopped", "info")
+        self._finish_status("Paused" if self._paused else "Streaming stopped")
 
     def handle_worker_status(self, msg, msg_type):
+        # An error is remembered as well as shown. A worker that fails emits
+        # its reason and then finishes, and the finish handler used to write
+        # "Streaming stopped" straight over it -- which is the one case where
+        # the message was the only way to learn the board had refused.
+        if msg_type == "error":
+            self._worker_error = msg
         styles.set_status_text(self.label_status, msg, msg_type)
+
+    def _finish_status(self, text, level="info"):
+        """Say how a capture ended, unless its worker already said why."""
+        if self._worker_error:
+            styles.set_status_text(self.label_status, self._worker_error, "error")
+        else:
+            styles.set_status_text(self.label_status, text, level)
 
     def stop_acquisition(self):
         if self.serial_object is not None and self.serial_object.is_open:
+            # Sent, not confirmed. The worker sends its own stop and waits for
+            # nothing either: this runs while a thread still owns the port, and
+            # on the way out of a window that is closing.
             try:
-                self.serial_object.write(pack('B', Command.STOP))
+                self.serial_object.send_frame(Op.WRITE, Register.STREAM,
+                                              Command.STOP)
             except Exception:
                 pass
 
@@ -1419,7 +1596,14 @@ class MainWindow(QMainWindow):
             self.csv_worker.wait()
 
         if hasattr(self, 'streaming_worker') and self.streaming_worker.isRunning():
-            self.streaming_worker.wait()
+            # Bounded. An unbounded wait on the GUI thread turns any worker
+            # that fails to notice the flag into a frozen window with no way
+            # out; five seconds is many times the worst case, which is one
+            # read timeout plus the stop frame.
+            if not self.streaming_worker.wait(5000):
+                styles.set_status_text(
+                    self.label_status,
+                    "The acquisition thread did not stop", "error")
 
         self.stream_started = False
         self._active_signals = []

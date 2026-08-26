@@ -9,11 +9,18 @@ separar dos preguntas que hasta ahora estaban mezcladas:
      que ya existia. Si los dos salen igual de sucios, el lector no tiene nada
      que ver.
 
-  2. CANAL: cada comando transmite bytes distintos. El flujo de V_bus contiene
-     el byte 0x04, que el decodificador de la placa interpreta como "transmitir
-     V_sc"; el de V_sc no contiene ningun byte de comando. Si transmitir V_bus
-     se corrompe mucho mas que transmitir V_sc, la placa esta escuchando su
+  2. CANAL: cada comando transmite bytes distintos. Si transmitir un canal se
+     corrompe mucho mas que otro, el contenido de los datos influye en el
+     enlace, y la explicacion mas probable es que la placa este escuchando su
      propia linea de transmision.
+
+     Antes esa hipotesis tenia una consecuencia directa: el flujo de V_bus
+     contiene el byte 0x04, que el decodificador viejo interpretaba como
+     "transmitir V_sc", asi que la placa se cambiaba el modo a si misma. Con el
+     protocolo de tramas eso ya no puede pasar -- un byte suelto no es un
+     comando, hace falta un sincronismo, nueve bytes y un CRC -- pero el
+     acoplamiento en si, si existe, sigue corrompiendo muestras. Esta matriz
+     mide eso, no el efecto que tenia.
 
 La deteccion se hace sobre cuentas crudas del ADC, no sobre unidades fisicas:
 en el banco las senales son casi constantes (jitter de un par de cuentas),
@@ -26,12 +33,12 @@ import platform
 import sys
 import time
 from statistics import median
-from struct import pack
 
 from serial import SerialException
 from serial.tools import list_ports
 
 from interfaz.serial_protocol.commands import get_short_names
+from interfaz.serial_protocol.framing import Op, Register
 from interfaz.serial_protocol.protocol import HessSerialPort
 
 BAUD = 921600
@@ -60,7 +67,7 @@ def _cabecera_antigua(sp):
 def leer_con_vaciado(sp, cmd, n, nombres):
     """Lector antiguo: reset_input_buffer() en cada iteracion."""
     sp.reset_input_buffer()
-    sp.write(pack("B", cmd))
+    sp.send_frame(Op.WRITE, Register.STREAM, cmd)
     muestras = []
     limite = time.monotonic() + 20.0
     while len(muestras) < n and time.monotonic() < limite:
@@ -81,7 +88,7 @@ def leer_con_vaciado(sp, cmd, n, nombres):
 def leer_con_buffer(sp, cmd, n, nombres):
     """Lector nuevo: buffer propio, conserva el paquete parcial."""
     sp.reset_stream()
-    sp.write(pack("B", cmd))
+    sp.send_frame(Op.WRITE, Register.STREAM, cmd)
     muestras = []
     limite = time.monotonic() + 20.0
     while len(muestras) < n and time.monotonic() < limite:
@@ -169,7 +176,7 @@ def main():
             desbordes = getattr(sp, "overflows", 0)
         finally:
             try:
-                sp.write(pack("B", 0))
+                sp.send_frame(Op.WRITE, Register.STREAM, 0)
             finally:
                 sp.close()
             time.sleep(0.2)
