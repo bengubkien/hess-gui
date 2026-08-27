@@ -5,7 +5,7 @@ import pytest
 from interfaz.calibration import calibrate
 from interfaz.serial_protocol.commands import Command, ControlFlag
 from interfaz.serial_protocol.framing import (
-    PROTO_VERSION,
+    CONFIG_MASK,
     Op,
     Register,
     Status,
@@ -43,9 +43,8 @@ def pump_responses(port, timeout=0.2):
 
 
 def test_normal_identity_and_initial_registers(virtual_port):
-    assert virtual_port.read_register(Register.PROTO_VERSION).value == PROTO_VERSION
-    assert virtual_port.read_register(Register.BUILD_ID).value == VIRTUAL_BUILD_ID
-    assert virtual_port.read_register(Register.CAPS).value == 0
+    build = virtual_port.read_register(Register.BUILD_ID)
+    assert build.ok and build.value == VIRTUAL_BUILD_ID
     assert virtual_port.read_register(Register.CONFIG).value == 0
 
     for name, register in {
@@ -73,6 +72,38 @@ def test_normal_configuration_and_signed_reference_writes(virtual_port):
     assert from_fixed(virtual_port.read_register(Register.I_BAT_REF).value) == pytest.approx(
         -2.25
     )
+
+
+@pytest.mark.parametrize("address", [0x70, 0x72])
+def test_retired_identity_registers_are_refused(virtual_port, address):
+    """0x70 and 0x72 are gone from the firmware, so they are gone here.
+
+    The protocol version and capability words used to live at these addresses.
+    A synthetic board that still answered them would let the interface keep
+    reading registers the real board would refuse, which is the one way this
+    stand-in can mislead.
+    """
+    response = virtual_port.read_register(address)
+
+    assert not response.ok
+    assert response.status == Status.BAD_ADDR
+
+
+def test_configuration_register_keeps_sixteen_bits_and_masks_the_rest(virtual_port):
+    """Bits 8-15 are stored, and anything above them is refused visibly.
+
+    Nothing reads the high byte yet. What is being checked is that it survives
+    the round trip, so that the first flag to claim one of those bits does not
+    also have to discover that the register never kept it.
+    """
+    high = virtual_port.write_register(Register.CONFIG, 0x0100)
+    assert high.ok and high.value == 0x0100
+    assert virtual_port.read_register(Register.CONFIG).value == 0x0100
+
+    overflow = virtual_port.write_register(Register.CONFIG, 0xDEADBEEF)
+    assert overflow.ok
+    assert overflow.value == 0xDEADBEEF & CONFIG_MASK == 0xBEEF
+    assert virtual_port.control_config == 0xBEEF
 
 
 @pytest.mark.parametrize("command", list(CHANNELS))
@@ -142,7 +173,7 @@ def test_corrupted_command_has_no_ack_and_changes_no_state(virtual_port):
     ("op", "register", "value", "status"),
     [
         (Op.READ, 0x69, 0, Status.BAD_ADDR),
-        (Op.WRITE, Register.PROTO_VERSION, 9, Status.READ_ONLY),
+        (Op.WRITE, Register.BUILD_ID, 9, Status.READ_ONLY),
         (Op.WRITE, Register.STREAM, 8, Status.RANGE),
     ],
 )

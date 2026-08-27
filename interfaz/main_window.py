@@ -16,8 +16,9 @@ from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT
 from interfaz.serial_protocol.commands import (Command, ControlFlag,
                                                 get_data_names,
                                                 get_short_names)
-from interfaz.serial_protocol.framing import (PROTO_VERSION, Capability, Op,
-                                              Register, from_fixed, to_fixed)
+from interfaz.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
+                                              Op, Register, from_fixed,
+                                              to_fixed)
 from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
 from interfaz.acquisition.streaming_worker import StreamingWorker
 from interfaz.plotting.plot_manager import PlotManager
@@ -357,6 +358,10 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(self.label_control)
 
         self._control_checks = {}
+        # The tooltip each box was built with, kept so that a control greyed
+        # out for a missing capability can explain itself and then get its own
+        # description back when a board that has it connects.
+        self._control_tooltips = {}
         self._control_captions = []
 
         # The architecture selector, centred under the title. It sits above the
@@ -434,7 +439,7 @@ class MainWindow(QMainWindow):
         # now read back instead, so the gap it covered is closed by knowing
         # rather than by repeating.
         self._board_config = None      # last word the board confirmed
-        self._board_identity = None    # (protocol version, build id, caps)
+        self._board_build = None       # build id, once the board has answered
         self._worker_error = None      # why the last capture stopped, if it failed
 
     def _pin_control_panel_geometry(self):
@@ -536,6 +541,7 @@ class MainWindow(QMainWindow):
             group_layout.addWidget(box)
             setattr(self, attr, box)
             self._control_checks[flag] = box
+            self._control_tooltips[flag] = tip
             box.toggled.connect(self._on_control_config_changed)
         group_layout.addStretch(1)
 
@@ -843,7 +849,7 @@ class MainWindow(QMainWindow):
         if response is None or not response.ok:
             self._board_config = None
             return False
-        self._board_config = response.value & 0xFF
+        self._board_config = response.value & CONFIG_MASK
         return True
 
     def _send_control_config(self) -> bool:
@@ -862,7 +868,7 @@ class MainWindow(QMainWindow):
                 "error")
             return False
 
-        self._board_config = response.value & 0xFF
+        self._board_config = response.value & CONFIG_MASK
         if not response.ok:
             styles.set_status_text(
                 self.label_status,
@@ -872,8 +878,8 @@ class MainWindow(QMainWindow):
         if self._board_config != int(wanted):
             styles.set_status_text(
                 self.label_status,
-                f"Board applied {self._board_config:#04x}, not "
-                f"{int(wanted):#04x}", "error")
+                f"Board applied {self._board_config:#06x}, not "
+                f"{int(wanted):#06x}", "error")
             return False
 
         styles.set_status_text(
@@ -1147,11 +1153,11 @@ class MainWindow(QMainWindow):
         self._apply_capabilities()
         self._update_control_chips()
 
-        if self._board_identity is not None and self._board_identity[1] is not None:
+        if self._board_build is not None:
             styles.set_status_text(
                 self.label_status,
                 f"Connected to: {self.port} (build "
-                f"{self._board_identity[1]:#010x})", "success")
+                f"{self._board_build:#010x})", "success")
 
         styles.set_button_style(self.btn_disconnect, True)
         styles.set_button_style(self.btn_refresh_ports, False)
@@ -1176,7 +1182,7 @@ class MainWindow(QMainWindow):
         # Nothing is known about any board any more, which is a different thing
         # from knowing a bit is clear -- the chips have a state for each.
         self._board_config = None
-        self._board_identity = None
+        self._board_build = None
         self._set_control_config_enabled(False)
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
 
@@ -1409,53 +1415,62 @@ class MainWindow(QMainWindow):
 
         Without this the interface cannot tell a board running an old bitstream
         from one that speaks this protocol: both answer a write the same way,
-        which is to say not at all. A mismatch here is worth stopping on,
-        because every later transaction would fail in a less legible way.
+        which is to say not at all. Failing here is worth stopping on, because
+        every later transaction would fail in a less legible way.
+
+        One read does the whole job. The build identifier is the only
+        identification register left, and what matters is not its value but
+        that it comes back OK: an answer means the board parsed a framed
+        command, checked its CRC and replied to the address asked for, which no
+        older bitstream can do by accident.
         """
-        self._board_identity = None
+        self._board_build = None
         if not self._connected():
             return False
 
-        version = self._register(Op.READ, Register.PROTO_VERSION)
-        if version is None or not version.ok:
+        build = self._register(Op.READ, Register.BUILD_ID)
+        if build is None or not build.ok:
             styles.set_status_text(
                 self.label_status,
                 "The board did not identify itself: it may be running an "
                 "older bitstream", "error")
             return False
-        if version.value != PROTO_VERSION:
-            styles.set_status_text(
-                self.label_status,
-                f"Board speaks protocol {version.value}, this interface "
-                f"speaks {PROTO_VERSION}", "error")
-            return False
 
-        build = self._register(Op.READ, Register.BUILD_ID)
-        caps = self._register(Op.READ, Register.CAPS)
-        self._board_identity = (
-            version.value,
-            build.value if build is not None and build.ok else None,
-            caps.value if caps is not None and caps.ok else 0,
-        )
+        self._board_build = build.value
         return True
 
     def _apply_capabilities(self):
-        """Grey out an architecture the bitstream does not actually contain.
+        """Grey out the parts of the control the firmware does not contain.
 
-        The super-twisting branch sits inside a generate that does not
-        elaborate while USE_STC is 0, so on the board as it ships, selecting it
-        changes a bit that nothing reads. Offering it anyway is the interface
-        claiming a capability the hardware does not have.
+        The adaptive-gain boxes live on the super-twisting page, so until that
+        page could be opened at all their being dead cost nothing. Now that it
+        opens, an operator can tick a law that no instantiated module reads --
+        and the board acknowledges the write exactly as if it had worked, since
+        the bit simply reaches logic that was never elaborated.
+
+        That is why the answer is a constant here rather than a question put to
+        the board: there is nothing to ask. :data:`ADAPTIVE_LAW_BUILT` follows
+        the firmware by hand, and the architecture selector is offered whenever
+        a board is connected, on the same assumption.
+
+        Runs after :meth:`_set_control_config_enabled`, which enables the whole
+        panel; this has the last word on the controls it owns.
         """
-        caps = 0 if self._board_identity is None else self._board_identity[2]
-        has_stc = bool(caps & int(Capability.STC))
-        self.arch_switch.setEnabled(self._connected() and has_stc)
-        if not has_stc:
-            self.arch_switch.setToolTip(
-                "This bitstream contains only the PI architecture "
-                "(control_subsystem USE_STC = 0).")
-        else:
-            self.arch_switch.setToolTip(_architecture_tooltip())
+        connected = self._connected()
+
+        self.arch_switch.setEnabled(connected)
+        self.arch_switch.setToolTip(_architecture_tooltip())
+
+        for flag in (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT):
+            box = self._control_checks[flag]
+            styles.set_checkable_style(box, connected and ADAPTIVE_LAW_BUILT)
+            if not ADAPTIVE_LAW_BUILT:
+                box.setToolTip(
+                    "This firmware does not instantiate adaptive_law: the "
+                    "gains stay at the fixed values the controller was tuned "
+                    "with.")
+            else:
+                box.setToolTip(self._control_tooltips[flag])
 
     def _show_board_reference(self):
         """Put the board's own value for the selected channel in the box."""

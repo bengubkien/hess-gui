@@ -66,16 +66,24 @@ class ControlFlag(IntFlag):
     two PWM enables, which energise the power stages and so must not depend on
     software.
 
-    The board masks this register to eight bits and reports back what it kept,
-    so a value that does not fit comes home visibly changed rather than
-    silently truncated.
+    The board masks this register to sixteen bits (framing.CONFIG_MASK) and
+    reports back what it kept, so a value that does not fit comes home visibly
+    changed rather than silently truncated. Bits 8-15 are free and no flag
+    claims one yet; the width went up before the first of them was needed, so
+    that adding one later is a new name here and nothing at all on the wire.
     """
 
-    #: The PI/STC selector: set picks the super-twisting architecture. The
-    #: firmware ignores it while its USE_STC parameter is 0, which is how the
-    #: board ships today -- the super-twisting branch is inside a generate that
-    #: does not elaborate, so nothing downstream of this bit exists yet. The
-    #: CAPS register (framing.Capability.STC) reports whether it does.
+    #: The PI/STC selector: set picks the super-twisting architecture. Live on
+    #: the board as it now ships (USE_STC = 1). The board does not report which
+    #: architectures it contains, so on an older bitstream this bit still gets
+    #: accepted and acknowledged while selecting a controller that was never
+    #: built. Knowing which bitstream is loaded is the operator's job.
+    #:
+    #: Changing it while the power stages are switching is not bumpless: one
+    #: architecture's integrator is reset and the other is released from zero
+    #: without the PWM stopping. Nothing enforces that today -- the PWM enables
+    #: are physical switches the board does not report -- so it is the
+    #: operator's responsibility.
     CONTROLLER_STC = 1 << 0
 
     #: Converter 1: cascade closed, i.e. the bus voltage PI generates the
@@ -101,9 +109,11 @@ class ControlFlag(IntFlag):
     #: and 5 keep the converter-1-then-converter-2 order the cascade bits use.
     #: STC architecture only.
     #:
-    #: Firmware side these are the two adaptive_law enables. That module is in
-    #: the repository but is not instantiated, is not in boost.qsf and has no
-    #: testbench, so nothing acts on these bits yet either.
+    #: Firmware side these are the two adaptive_law enables. That module is now
+    #: in boost.qsf and compiles, but it is not instantiated and has no
+    #: testbench, so nothing acts on these bits yet. The interface greys both
+    #: boxes out while framing.ADAPTIVE_LAW_BUILT is False, which is a constant
+    #: kept in step with the firmware by hand.
     ADAPTIVE_SC = 1 << 4
     ADAPTIVE_BAT = 1 << 5
 

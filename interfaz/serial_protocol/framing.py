@@ -98,8 +98,8 @@ class Register(IntEnum):
     format again.
     """
 
-    #: Control configuration word. Only the low 8 bits exist; the board masks
-    #: the rest and reports back what it kept.
+    #: Control configuration word. Only the low 16 bits exist; the board masks
+    #: the rest and reports back what it kept. See :data:`CONFIG_MASK`.
     CONFIG = 0x00
     #: Streaming mode: 0 stops, 1-7 select a telemetry packet (see Command).
     STREAM = 0x01
@@ -109,31 +109,38 @@ class Register(IntEnum):
     V_SC_REF = 0x12
     V_BUS_REF = 0x13
 
-    #: Read-only identification. The GUI reads these at connect so it can say
-    #: what is running instead of assuming, and so it can grey out controls for
-    #: parts of the design that this bitstream does not actually contain.
-    PROTO_VERSION = 0x70
+    #: Read-only identification, and the only one there is. The GUI reads it at
+    #: connect: a reply with an OK status is what tells it there is a board on
+    #: the other end that understands these frames at all.
+    #:
+    #: It does not say which firmware features exist. The board used to answer
+    #: a protocol version at 0x70 and a capability word at 0x72; both are gone,
+    #: so the interface assumes what the bitstream contains rather than asking.
+    #: See :data:`ADAPTIVE_LAW_BUILT`.
     BUILD_ID = 0x71
-    CAPS = 0x72
 
 
-#: Protocol version this host speaks. Bumped when the wire format changes, not
-#: when a register is added -- adding registers without changing the wire is
-#: exactly what this design is for.
-PROTO_VERSION = 1
+#: Bits of :attr:`Register.CONFIG` the board actually stores. The rest are
+#: masked away and the reply reports the masked value, so a word that does not
+#: fit comes home visibly changed rather than silently truncated.
+#:
+#: Bits 8-15 are free. The register was widened before the first of them was
+#: needed, deliberately: changing the width later, with 8-bit bitstreams
+#: already in the field, would force this interface to tell the two apart.
+CONFIG_MASK = 0xFFFF
 
 
-class Capability(IntEnum):
-    """Bits of the CAPS register: what this bitstream actually contains.
-
-    Both are 0 in the firmware as it ships. The super-twisting branch sits
-    inside a generate that does not elaborate while ``USE_STC = 0``, and
-    ``adaptive_law`` is in the repository but never instantiated. Reading this
-    lets the interface stop offering an architecture that would do nothing.
-    """
-
-    STC = 1 << 0
-    ADAPTIVE_LAW = 1 << 1
+#: Whether the firmware instantiates ``adaptive_law``. False today: the module
+#: is in the project and compiles, but nothing instantiates it, so the two
+#: adaptive bits of the configuration word would reach a board that does not
+#: read them.
+#:
+#: The interface greys those two boxes out while this is False. That is a
+#: decision taken here and not a question put to the board -- the board accepts
+#: and acknowledges the write either way, so the answer has to be known rather
+#: than discovered. Flip this to True in the same change that instantiates the
+#: module, or the interface will keep hiding a control that works.
+ADAPTIVE_LAW_BUILT = False
 
 
 #: Which register holds which signal's reference. One table; the synthetic

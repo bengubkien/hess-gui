@@ -22,6 +22,9 @@ The tests cover the normal operator workflow first:
 
 - connect and synchronize board identity, references, and control configuration;
 - write acknowledged PI control flags and signed references;
+- select the super-twisting architecture, and keep the adaptive-gain boxes
+  greyed out while the firmware does not instantiate `adaptive_law`;
+- refuse the addresses the board no longer answers (0x70, 0x72);
 - receive every supported telemetry mode and calibrate normal HESS values;
 - start, display, export, and stop acquisition cleanly;
 - handle fragmented serial reads without losing valid packets.

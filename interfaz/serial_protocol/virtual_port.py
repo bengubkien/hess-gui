@@ -8,10 +8,11 @@ the real receive pipeline.
 
 It also models the register file the way the firmware does, statuses included:
 an unknown address is refused rather than ignored, a write to a read-only
-register comes back as such, the configuration word is masked to eight bits and
-reported back masked, and a stream mode above 7 is rejected without changing
-anything. A GUI that handles the synthetic board's replies correctly handles
-the real one's.
+register comes back as such, the configuration word is masked to sixteen bits
+and reported back masked, and a stream mode above 7 is rejected without
+changing anything. A GUI that handles the synthetic board's replies correctly
+handles the real one's. That includes the addresses the board no longer has --
+0x70 and 0x72 -- which are refused here for the same reason they are there.
 
 The waveforms are scaled the way the plant is: currents of a few amps against
 a bus of tens of volts. Drawn on one axis the currents flatten into a line at
@@ -25,7 +26,7 @@ from serial import Serial
 
 from interfaz.calibration import to_counts
 from interfaz.serial_protocol.commands import Command
-from interfaz.serial_protocol.framing import (FRAME_LEN, PROTO_VERSION,
+from interfaz.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
                                               REFERENCE_REGISTERS, Op,
                                               Register, Status, from_fixed,
                                               parse_frame, response_packet,
@@ -49,12 +50,7 @@ VIRTUAL_BUILD_ID = 0x00000000
 SYNC_CMD = 0xAA
 
 _READ_ONLY_VALUES = {
-    Register.PROTO_VERSION: PROTO_VERSION,
     Register.BUILD_ID: VIRTUAL_BUILD_ID,
-    # No capability bits: the synthetic board has no controller at all, so
-    # claiming the super-twisting architecture would be a lie in the one
-    # direction that matters.
-    Register.CAPS: 0,
 }
 
 #: Signal order per data command. Must match calibration.CALIBRATION_MAP,
@@ -223,7 +219,7 @@ class VirtualHessPort(HessSerialPort):
         """Mirror of the firmware's dispatch. Returns (status, value stored)."""
         if op == Op.WRITE:
             if address == Register.CONFIG:
-                self.control_config = value & 0xFF
+                self.control_config = value & CONFIG_MASK
                 return Status.OK, self.control_config
             if address == Register.STREAM:
                 if value > Command.ALL:
