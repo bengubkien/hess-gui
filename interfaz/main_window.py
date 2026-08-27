@@ -1417,7 +1417,7 @@ class MainWindow(QMainWindow):
             return False
 
         version = self._register(Op.READ, Register.PROTO_VERSION)
-        if version is None:
+        if version is None or not version.ok:
             styles.set_status_text(
                 self.label_status,
                 "The board did not identify itself: it may be running an "
