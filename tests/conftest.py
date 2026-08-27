@@ -35,6 +35,13 @@ def main_window(qtbot, monkeypatch):
     qtbot.addWidget(window)
     yield window
 
+    # The architecture swap animates for SLIDE_MS and keeps firing at the
+    # sub-cards afterwards. A test that flipped the switch can therefore end
+    # with the animation still running, and tearing the window down under it
+    # leaves a slot firing at a widget whose C++ half is gone -- which surfaces
+    # as an exception attributed to whichever test happens to start next.
+    window._group_anim.stop()
+
     if window._is_acquiring():
         window.stop_acquisition()
     port = window.serial_object

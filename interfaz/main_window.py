@@ -83,21 +83,34 @@ _PI_GROUPS = (
 #: the converters do not change, only the law driving them.
 #:
 #: The hints change, though, and they say the real difference. There is no
-#: cascade here -- s_sc and s_bat are built from the measurements and the
-#: external references directly and go straight to a duty cycle -- so the
-#: arrow points at d_1 and d_2 instead of at an inner loop's reference.
+#: cascade here -- the surface is built from the measurements and the external
+#: references directly and goes straight to a duty cycle -- so the arrow points
+#: at d_1 and d_2 instead of at an inner loop's reference. It says "s" and not
+#: a particular surface because which one it is depends on the first switch in
+#: the card.
 _STC_GROUPS = (
-    ("Converter 1 · Supercapacitor", "s_sc → d_1", (
+    ("Converter 1 · Supercapacitor", "s → d_1", (
+        ("check_cross_sc", ControlFlag.CROSS_SURFACE_SC,
+         "Cross-coupled surface", "XS-1",
+         "Open: s = i_sc − i_sc_ref, the plain current surface this converter "
+         "is brought up on.\nClosed: s = (v_bus − v_bus_ref) + k₂(i_sc − "
+         "i_sc_ref), the published surface that regulates the bus."),
         ("check_adaptive_sc", ControlFlag.ADAPTIVE_SC,
          "Adaptive gain law", "ASTW-1",
-         "Closed: λ and α follow the adaptation law, rising while |s_sc| is "
+         "Closed: λ and α follow the adaptation law, rising while |s| is "
          "outside the detector tube and falling inside it.\nOpen: the gains "
          "hold the fixed values the controller was tuned with."),
     )),
-    ("Converter 2 · Battery", "s_bat → d_2", (
+    ("Converter 2 · Battery", "s → d_2", (
+        ("check_cross_bat", ControlFlag.CROSS_SURFACE_BAT,
+         "Cross-coupled surface", "XS-2",
+         "Open: s = i_bat − i_bat_ref, the plain current surface this "
+         "converter is brought up on.\nClosed: s = (i_bat − i_bat_ref) + "
+         "k₁(v_sc − v_sc_ref), the published surface that also corrects the "
+         "supercapacitor voltage."),
         ("check_adaptive_bat", ControlFlag.ADAPTIVE_BAT,
          "Adaptive gain law", "ASTW-2",
-         "Closed: λ and α follow the adaptation law, rising while |s_bat| is "
+         "Closed: λ and α follow the adaptation law, rising while |s| is "
          "outside the detector tube and falling inside it.\nOpen: the gains "
          "hold the fixed values the controller was tuned with."),
     )),

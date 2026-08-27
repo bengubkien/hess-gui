@@ -102,6 +102,70 @@ def test_normal_selecting_stc_sends_the_architecture_bit(main_window, qtbot):
     assert main_window._board_config == int(ControlFlag.CASCADE_VBUS)
 
 
+def test_stc_starts_on_the_plain_current_surface(main_window, qtbot):
+    """Selecting STC alone rides the current surface, not the cross one.
+
+    This is the safe power-up state and the whole point of the staging: each
+    converter is brought up following a current reference on its own. The board
+    resets its configuration word to zero, so the two surface bits agree with
+    the firmware by both being clear rather than by anyone setting them.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+
+    assert main_window._board_config == int(ControlFlag.CONTROLLER_STC)
+    assert not main_window._board_config & int(ControlFlag.CROSS_SURFACE_SC)
+    assert not main_window._board_config & int(ControlFlag.CROSS_SURFACE_BAT)
+
+
+def test_cross_surfaces_are_selectable_per_converter(main_window, qtbot):
+    """Each converter's surface is chosen on its own, in the high byte.
+
+    Per converter because they are brought up one at a time; in the high byte
+    because bits 8 and 9 are the first users of the width the configuration
+    word gained, so this also proves that width survives the round trip to the
+    board and back.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
+    assert main_window._board_config == int(
+        ControlFlag.CONTROLLER_STC | ControlFlag.CROSS_SURFACE_SC)
+
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT].click()
+    assert main_window._board_config == int(
+        ControlFlag.CONTROLLER_STC
+        | ControlFlag.CROSS_SURFACE_SC
+        | ControlFlag.CROSS_SURFACE_BAT)
+    assert main_window.serial_object.control_config == main_window._board_config
+
+    # And back off again, one at a time.
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
+    assert main_window._board_config == int(
+        ControlFlag.CONTROLLER_STC | ControlFlag.CROSS_SURFACE_BAT)
+
+
+def test_surface_bits_are_not_sent_under_the_pi_architecture(
+    main_window, qtbot
+):
+    """They name a surface no PI loop has, so the PI page must not carry them.
+
+    Same rule the cascade bits follow in the other direction: a page that is
+    not on screen keeps its ticks, but its bits stay out of the word.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
+    assert main_window._board_config & int(ControlFlag.CROSS_SURFACE_SC)
+
+    main_window.arch_switch.click()
+
+    assert main_window._board_config == 0
+    # The tick survived the trip, so coming back finds the page as it was.
+    assert main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].isChecked()
+
+
 def test_normal_gui_control_change_is_acknowledged_by_virtual_board(
     main_window, qtbot
 ):

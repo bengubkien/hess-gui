@@ -121,6 +121,25 @@ class ControlFlag(IntFlag):
     #: PI is a fixed-gain module and ignores this bit. PI architecture only.
     GAIN_SCHEDULING = 1 << 7
 
+    #: Which sliding surface each super-twisting controller rides, per
+    #: converter. Clear -- the power-up state -- is the plain current surface
+    #: ``s = i - i_ref``: the converter follows a current reference and nothing
+    #: else, which is how each one is brought up on its own. Set picks the
+    #: cross-coupled surface of the published work, which adds a term in the
+    #: other converter's state and is what makes the pair regulate the bus.
+    #:
+    #: Bits 8 and 9, in the converter-1-then-converter-2 order the cascade and
+    #: adaptive bits use. They are the first users of the high byte the
+    #: configuration word was widened for.
+    #:
+    #: STC architecture only. Changing one while the power stages are switching
+    #: is not bumpless: the surface changes value in a step and the
+    #: controller's integrator carries on holding a state that belonged to the
+    #: other one. Nothing enforces that -- the board does not report its PWM
+    #: enables, which are physical switches -- so it is the operator's call.
+    CROSS_SURFACE_SC = 1 << 8
+    CROSS_SURFACE_BAT = 1 << 9
+
 
 def is_valid_command(cmd_val: int) -> bool:
     return cmd_val in VALID_DATA_COMMANDS
