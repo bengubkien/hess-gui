@@ -109,14 +109,24 @@ class Register(IntEnum):
     V_SC_REF = 0x12
     V_BUS_REF = 0x13
 
-    #: Read-only identification, and the only one there is. The GUI reads it at
-    #: connect: a reply with an OK status is what tells it there is a board on
-    #: the other end that understands these frames at all.
+    #: Read-only board state: which power stages are switching. See
+    #: :class:`~interfaz.serial_protocol.commands.BoardStatus` for the bits.
+    #:
+    #: The PWM enables are physical switches on the board, so this is the only
+    #: way the interface can know whether a converter is live -- and it has to
+    #: know, because the controls it must not let an operator change mid-flight
+    #: are exactly the ones that step the duty cycle.
+    STATUS = 0x70
+
+    #: Read-only identification. The GUI reads it at connect: a reply with an
+    #: OK status is what tells it there is a board on the other end that
+    #: understands these frames at all.
     #:
     #: It does not say which firmware features exist. The board used to answer
-    #: a protocol version at 0x70 and a capability word at 0x72; both are gone,
-    #: so the interface assumes what the bitstream contains rather than asking.
-    #: See :data:`ADAPTIVE_LAW_BUILT`.
+    #: a protocol version here at 0x70 -- the address the status register now
+    #: uses -- and a capability word at 0x72; both are gone, so the interface
+    #: assumes what the bitstream contains rather than asking. See
+    #: :data:`ADAPTIVE_LAW_BUILT`.
     BUILD_ID = 0x71
 
 

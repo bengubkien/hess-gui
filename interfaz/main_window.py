@@ -13,9 +13,10 @@ from interfaz.serial_protocol.protocol import HessSerialPort
 from interfaz.serial_protocol.ports import available_ports
 from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
                                                    VIRTUAL_PORT_LABEL)
-from interfaz.serial_protocol.commands import (Command, ControlFlag,
-                                                get_data_names,
-                                                get_short_names)
+from interfaz.serial_protocol.commands import (STATUS_MASK, BoardStatus,
+                                               Command, ControlFlag,
+                                               get_data_names,
+                                               get_short_names)
 from interfaz.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
                                               Op, Register, from_fixed,
                                               to_fixed)
@@ -144,6 +145,52 @@ _ARCHITECTURES = (
      "Super-twisting sliding-mode control: a second-order sliding surface per "
      "converter, driving its duty cycle directly with no cascade."),
 )
+
+
+#: Configuration bits an operator must not change while a power stage is
+#: switching, because the duty cycle steps when they do. See
+#: :meth:`MainWindow._apply_capabilities`.
+#:
+#: The architecture selector belongs to the same set and is handled beside
+#: these; it is not a checkbox, so it is not in the tuple.
+#:
+#: Deliberately short. Feedforward and the two cascade bits step the duty cycle
+#: as well, and adding either here is one line -- but they have always been
+#: changed live on this bench, and locking a control an operator relies on is
+#: its own kind of hazard. These two are the ones the interlock was asked for.
+_LIVE_LOCKED = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
+
+#: How often to ask the board for its switch positions, in milliseconds.
+#:
+#: The thing being watched is a finger on a toggle, so a quarter of a second is
+#: already faster than the event. The cost is nine bytes out and twelve back,
+#: which next to a telemetry stream running at 50 packets a second is nothing.
+STATUS_POLL_MS = 250
+
+#: The interval after the board has stopped answering.
+#:
+#: HessSerialPort.transact blocks its caller until the reply arrives or the
+#: timeout expires, and this one is called from the GUI thread. A board that
+#: went quiet would otherwise have the interface spending a fixed slice of
+#: every tick waiting for a reply that is not coming, which reads as the window
+#: going sluggish for no visible reason. Backing off costs nothing: there is
+#: nothing to learn from a board that is not talking.
+STATUS_POLL_QUIET_MS = 1000
+
+#: How long to wait for the status reply, in seconds. A board that is answering
+#: at all answers this in about a millisecond; the rest is margin. Much shorter
+#: than the default transact timeout, because this call runs on the GUI thread
+#: several times a second and every millisecond of it is a millisecond the
+#: window is not repainting.
+STATUS_POLL_TIMEOUT = 0.05
+
+#: Consecutive failed polls before the switch positions are called unknown --
+#: which locks the controls again, the same as a board that never answered.
+#:
+#: Not one: a single dropped reply is a dropped reply, and greying half the
+#: panel every time one goes missing would teach an operator to ignore the
+#: interlock. Three quarters of a second of silence is a link that is gone.
+STATUS_POLL_FAILURES = 3
 
 
 def _flags_of(groups) -> tuple:
@@ -453,6 +500,11 @@ class MainWindow(QMainWindow):
         # rather than by repeating.
         self._board_config = None      # last word the board confirmed
         self._board_build = None       # build id, once the board has answered
+        # PWM switch positions, or None while no board has ever answered. None
+        # is not the same as zero: zero means both stages are open, None means
+        # nobody knows, and the interlock treats those differently.
+        self._board_status = None
+        self._status_failures = 0      # consecutive polls with no reply
         self._worker_error = None      # why the last capture stopped, if it failed
 
     def _pin_control_panel_geometry(self):
@@ -661,6 +713,14 @@ class MainWindow(QMainWindow):
         self._readout_timer.setInterval(125)
         self._readout_timer.timeout.connect(self._refresh_readouts)
         self._readout_timer.start()
+
+        # The PWM switches are on the board and nothing announces them, so the
+        # only way to keep the interlock honest is to keep asking. Started on
+        # connect and stopped on disconnect rather than left running, so a
+        # window with no port open puts nothing on any wire.
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(STATUS_POLL_MS)
+        self._status_timer.timeout.connect(self._poll_board_status)
         # Explicitly not connected: the port is opened further down __init__,
         # so there is nothing yet for _connected() to look at.
         self._update_control_chips(False)
@@ -839,18 +899,24 @@ class MainWindow(QMainWindow):
                 flags |= int(flag)
         return flags
 
-    def _register(self, op, address, value=0):
+    def _register(self, op, address, value=0, timeout=None):
         """One register transaction, routed around whoever owns the port.
 
         While a capture runs, the acquisition thread is the only reader; this
         drains what that thread has already queued instead of reading in
         parallel. With nothing running it reads the port itself.
+
+        ``timeout`` overrides the port's default. It exists for the status
+        poll, which runs on the GUI thread on a timer rather than behind an
+        operator's click, so how long it can block matters.
         """
         if not self._connected():
             return None
+        extra = {} if timeout is None else {'timeout': timeout}
         try:
             return self.serial_object.transact(op, address, value,
-                                               pump=not self._is_acquiring())
+                                               pump=not self._is_acquiring(),
+                                               **extra)
         except Exception as e:
             styles.set_status_text(
                 self.label_status, f"Serial error: {e}", "error")
@@ -1062,6 +1128,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """Quiet the board, then close the plot windows so the app can exit."""
+        self._status_timer.stop()
         if self._is_acquiring():
             self.stop_acquisition()
         self.plots.close_all()
@@ -1149,6 +1216,7 @@ class MainWindow(QMainWindow):
         # says. If it does not answer this, nothing further will work and the
         # failures downstream would be harder to read than this one.
         if not self.sync_board_identity():
+            self._status_timer.stop()
             self._set_control_config_enabled(False)
             self._update_control_chips()
             styles.set_button_style(self.btn_disconnect, True)
@@ -1159,6 +1227,13 @@ class MainWindow(QMainWindow):
         # value box nor the status chips ever show a number nobody confirmed.
         self.sync_board_references()
         self._read_control_config()
+        # Before anything is enabled, not after: _apply_capabilities decides
+        # what an operator may touch from this, and until it has an answer it
+        # assumes the worst and leaves the dangerous controls dead.
+        self._status_failures = 0
+        self._read_board_status()
+        self._status_timer.setInterval(STATUS_POLL_MS)
+        self._status_timer.start()
         # Enabled, but nothing is written yet: the board keeps whatever it has
         # until the operator changes something here. The chips show what it
         # actually has in the meantime.
@@ -1196,6 +1271,8 @@ class MainWindow(QMainWindow):
         # from knowing a bit is clear -- the chips have a state for each.
         self._board_config = None
         self._board_build = None
+        self._board_status = None
+        self._status_timer.stop()
         self._set_control_config_enabled(False)
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
 
@@ -1452,38 +1529,138 @@ class MainWindow(QMainWindow):
         self._board_build = build.value
         return True
 
+    def _read_board_status(self) -> bool:
+        """Ask the board which power stages are switching. True if it said.
+
+        A failed read leaves the previous answer in place. The alternative --
+        clearing it -- would make the interlock flap every time a reply was
+        dropped, and a control that greys itself out at random is one an
+        operator learns to work around.
+        """
+        response = self._register(Op.READ, Register.STATUS,
+                                  timeout=STATUS_POLL_TIMEOUT)
+        if response is None or not response.ok:
+            return False
+        self._board_status = BoardStatus(response.value & STATUS_MASK)
+        return True
+
+    def _poll_board_status(self):
+        """Timer slot: refresh the switch positions and the controls they gate.
+
+        Only repaints when the answer changed. The poll runs four times a
+        second and the answer changes when somebody moves a switch, so almost
+        every tick would otherwise restyle a panel that did not move.
+        """
+        if not self._connected():
+            return
+        before = self._board_status
+
+        if self._read_board_status():
+            self._status_failures = 0
+            self._status_timer.setInterval(STATUS_POLL_MS)
+        else:
+            self._status_failures += 1
+            if self._status_failures >= STATUS_POLL_FAILURES:
+                # The board has stopped answering, so nobody knows where its
+                # switches are any more. Saying so locks the controls again,
+                # which is the same answer a board that never spoke gets.
+                self._board_status = None
+                self._status_timer.setInterval(STATUS_POLL_QUIET_MS)
+
+        if self._board_status != before:
+            self._apply_capabilities()
+
+    def _stages_live(self) -> bool:
+        """Whether any converter is switching, erring towards yes.
+
+        A board that has never answered counts as live. Unlocking the controls
+        that step the duty cycle because a question went unanswered is the one
+        failure this whole mechanism exists to prevent.
+        """
+        return self._board_status is None or bool(self._board_status)
+
     def _apply_capabilities(self):
-        """Grey out the parts of the control the firmware does not contain.
+        """Grey out what the firmware does not contain, and what is unsafe now.
 
-        The adaptive-gain boxes live on the super-twisting page, so until that
-        page could be opened at all their being dead cost nothing. Now that it
-        opens, an operator can tick a law that no instantiated module reads --
-        and the board acknowledges the write exactly as if it had worked, since
-        the bit simply reaches logic that was never elaborated.
+        Two different reasons, both ending in a disabled control, so they share
+        a method: what the bitstream lacks, and what must not change while the
+        converters are switching.
 
-        That is why the answer is a constant here rather than a question put to
-        the board: there is nothing to ask. :data:`ADAPTIVE_LAW_BUILT` follows
-        the firmware by hand, and the architecture selector is offered whenever
-        a board is connected, on the same assumption.
+        The first is a constant and not a question put to the board. An
+        operator can tick a law that no instantiated module reads, and the
+        board acknowledges the write exactly as if it had worked -- the bit
+        reaches logic that was never elaborated. There is nothing to ask, so
+        :data:`ADAPTIVE_LAW_BUILT` follows the firmware by hand, and the
+        architecture selector is offered on the same assumption.
+
+        The second is the interlock, and it is the opposite: the answer is only
+        ever the board's. The PWM enables are physical switches, so :meth:`
+        _poll_board_status` keeps asking, and the architecture selector and the
+        surface bits in :data:`_LIVE_LOCKED` are dead whenever a stage is live.
+        Those controls step the duty cycle when they change -- an integrator
+        released from zero, a surface that jumps in value -- and doing that to
+        an energised converter is how a bench gets damaged.
+
+        Nothing on the board enforces this. That is deliberate: a board that
+        refused writes according to its own switches would be one more way to
+        strand hardware in a state it cannot be talked out of, and it has to
+        stay operable from a plain terminal.
 
         Runs after :meth:`_set_control_config_enabled`, which enables the whole
         panel; this has the last word on the controls it owns.
         """
         connected = self._connected()
+        live = self._stages_live()
+        # Only meaningful while connected: disconnected, everything is off for
+        # the simpler reason and the interlock has nothing to say.
+        blocked = connected and live
 
-        self.arch_switch.setEnabled(connected)
-        self.arch_switch.setToolTip(_architecture_tooltip())
+        self.arch_switch.setEnabled(connected and not live)
+        self.arch_switch.setToolTip(
+            self._live_lock_tooltip() if blocked else _architecture_tooltip())
+
+        for flag in _LIVE_LOCKED:
+            box = self._control_checks[flag]
+            styles.set_checkable_style(box, connected and not live)
+            box.setToolTip(self._live_lock_tooltip() if blocked
+                           else self._control_tooltips[flag])
 
         for flag in (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT):
             box = self._control_checks[flag]
-            styles.set_checkable_style(box, connected and ADAPTIVE_LAW_BUILT)
+            # Both reasons apply. Not built wins the tooltip: it is the one
+            # that will not go away by opening a switch.
+            styles.set_checkable_style(
+                box, connected and ADAPTIVE_LAW_BUILT and not live)
             if not ADAPTIVE_LAW_BUILT:
                 box.setToolTip(
                     "This firmware does not instantiate adaptive_law: the "
                     "gains stay at the fixed values the controller was tuned "
                     "with.")
+            elif blocked:
+                box.setToolTip(self._live_lock_tooltip())
             else:
                 box.setToolTip(self._control_tooltips[flag])
+
+    def _live_lock_tooltip(self) -> str:
+        """Why a control is dead, naming the switch that has to be opened.
+
+        Naming it matters. "Disabled while the converters are switching" leaves
+        an operator hunting for something in this window to click, when what
+        has to move is a toggle on the board.
+        """
+        if self._board_status is None:
+            return ("The board has not reported its PWM switches, so this is "
+                    "held closed. Anything that changes here steps the duty "
+                    "cycle, and there is no way to tell whether a converter "
+                    "is live.")
+        names = []
+        if self._board_status & BoardStatus.PWM_SC:
+            names.append("converter 1 (supercapacitor)")
+        if self._board_status & BoardStatus.PWM_BAT:
+            names.append("converter 2 (battery)")
+        return ("Changing this steps the duty cycle, and " + " and ".join(names)
+                + (" is" if len(names) == 1 else " are") + " switching. Open "
+                "the PWM enable on the board first.")
 
     def _show_board_reference(self):
         """Put the board's own value for the selected channel in the box."""

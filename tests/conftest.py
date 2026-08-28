@@ -41,6 +41,10 @@ def main_window(qtbot, monkeypatch):
     # leaves a slot firing at a widget whose C++ half is gone -- which surfaces
     # as an exception attributed to whichever test happens to start next.
     window._group_anim.stop()
+    # Same hazard from the other direction: the status poll keeps firing at a
+    # port the teardown below is about to close, and a test that connected ends
+    # with it running.
+    window._status_timer.stop()
 
     if window._is_acquiring():
         window.stop_acquisition()

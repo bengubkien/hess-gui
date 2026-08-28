@@ -1,6 +1,6 @@
 import pytest
 
-from interfaz.serial_protocol.commands import ControlFlag
+from interfaz.serial_protocol.commands import BoardStatus, ControlFlag
 from interfaz.serial_protocol.framing import Op, Register, Response, Status
 from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
                                                    VIRTUAL_BUILD_ID,
@@ -9,6 +9,9 @@ from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
 
 #: The two boxes gated on ADAPTIVE_LAW_BUILT rather than on connecting.
 ADAPTIVE_FLAGS = (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
+
+#: The boxes the interlock takes away while a converter is switching.
+LOCKED_FLAGS = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
 
 
 def enabled_flags(window):
@@ -225,3 +228,166 @@ def test_identity_read_with_error_status_is_not_accepted(main_window):
     assert not main_window.sync_board_identity()
     assert main_window._board_build is None
     assert "did not identify itself" in main_window.label_status.text()
+
+
+# ----------------------------------------------------------------------
+# the live interlock
+# ----------------------------------------------------------------------
+# Changing a surface, or the architecture, steps the duty cycle: a surface
+# jumps in value while the integrator carries on holding a state that belonged
+# to the other one. Doing that to an energised converter is what these tests
+# are about preventing. The board does not refuse the write -- deliberately, so
+# it stays operable from a plain terminal -- so the interface has to.
+def test_switching_converter_locks_the_surface_and_architecture_controls(
+    main_window, qtbot
+):
+    """Closing a PWM enable takes away everything that would bump the duty.
+
+    Driven through the real poll rather than by calling the handler, because
+    what is being checked is that a switch moved on the board reaches the
+    panel at all -- nothing announces it, so if the timer is not running the
+    interlock silently never engages.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    box = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+    assert box.isEnabled() and main_window.arch_switch.isEnabled()
+
+    main_window.serial_object.pwm_enable = BoardStatus.PWM_SC
+    qtbot.waitUntil(lambda: not box.isEnabled(), timeout=2000)
+
+    assert main_window._board_status == BoardStatus.PWM_SC
+    assert not main_window.arch_switch.isEnabled()
+    for flag in LOCKED_FLAGS:
+        assert not main_window._control_checks[flag].isEnabled()
+
+    # Everything else keeps working: the interlock is about the bits that step
+    # the duty cycle, not about locking the panel because a converter is on.
+    assert main_window._control_checks[ControlFlag.FEEDFORWARD].isEnabled()
+
+
+def test_the_lock_names_the_switch_that_has_to_be_opened(main_window, qtbot):
+    """A disabled control has to say what would re-enable it.
+
+    It is on the board, not in this window, so a tooltip that only said
+    "unavailable" would send an operator hunting through the interface for
+    something to click.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    box = main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT]
+
+    main_window.serial_object.pwm_enable = BoardStatus.PWM_BAT
+    qtbot.waitUntil(lambda: not box.isEnabled(), timeout=2000)
+
+    tip = box.toolTip()
+    assert "converter 2 (battery)" in tip
+    assert "converter 1" not in tip
+    assert "PWM enable" in tip
+
+    main_window.serial_object.pwm_enable = (
+        BoardStatus.PWM_SC | BoardStatus.PWM_BAT)
+    qtbot.waitUntil(lambda: "converter 1" in box.toolTip(), timeout=2000)
+
+
+def test_opening_the_switches_gives_the_controls_back(main_window, qtbot):
+    """The lock lifts on its own, and the tooltips go back to explaining."""
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    box = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+
+    main_window.serial_object.pwm_enable = BoardStatus.PWM_BAT
+    qtbot.waitUntil(lambda: not box.isEnabled(), timeout=2000)
+
+    main_window.serial_object.pwm_enable = BoardStatus(0)
+    qtbot.waitUntil(lambda: box.isEnabled(), timeout=2000)
+
+    assert main_window.arch_switch.isEnabled()
+    assert box.toolTip() == main_window._control_tooltips[
+        ControlFlag.CROSS_SURFACE_SC]
+
+
+def test_a_board_that_does_not_report_its_switches_stays_locked(
+    main_window, qtbot, monkeypatch
+):
+    """No answer is treated as switching, not as safe.
+
+    An older bitstream answers the build identifier but not the status word.
+    Unlocking the controls that step the duty cycle because a question went
+    unanswered would defeat the point of asking it.
+    """
+    from interfaz.serial_protocol.virtual_port import VirtualHessPort
+
+    original = VirtualHessPort._apply
+
+    def refuse_status(self, op, address, value):
+        if address == Register.STATUS:
+            return Status.BAD_ADDR, 0
+        return original(self, op, address, value)
+
+    monkeypatch.setattr(VirtualHessPort, "_apply", refuse_status)
+    connect_virtual(main_window, qtbot)
+
+    assert main_window._board_status is None
+    assert not main_window.arch_switch.isEnabled()
+    for flag in LOCKED_FLAGS:
+        assert not main_window._control_checks[flag].isEnabled()
+    assert "has not reported its PWM switches" in main_window._control_checks[
+        ControlFlag.CROSS_SURFACE_SC].toolTip()
+
+
+def test_disconnecting_stops_the_status_poll(main_window, qtbot):
+    """Nothing keeps asking a port that is closed."""
+    connect_virtual(main_window, qtbot)
+    assert main_window._status_timer.isActive()
+
+    main_window.btn_disconnect.click()
+
+    assert not main_window._status_timer.isActive()
+    assert main_window._board_status is None
+
+
+def test_a_board_that_goes_quiet_locks_the_controls_again(
+    main_window, qtbot, monkeypatch
+):
+    """Silence is not consent: losing the answer takes the controls back.
+
+    The dangerous case is a link that dies with both switches open. The last
+    thing the board said was "nothing is switching", and holding that answer
+    forever would leave the panel unlocked against a board nobody can see any
+    more. So after a few unanswered polls the position is called unknown, which
+    is the same thing as switching.
+
+    One dropped reply must not do it. A control that greys itself out whenever
+    a frame goes missing is one an operator learns to ignore.
+    """
+    from interfaz import main_window as main_window_module
+
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    box = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+    assert box.isEnabled()
+
+    port = main_window.serial_object
+    original = port._apply
+    quiet = {"on": True}
+
+    def maybe_refuse(op, address, value):
+        if quiet["on"] and address == Register.STATUS:
+            return Status.BAD_ADDR, 0
+        return original(op, address, value)
+
+    monkeypatch.setattr(port, "_apply", maybe_refuse)
+
+    qtbot.waitUntil(lambda: not box.isEnabled(), timeout=5000)
+    assert main_window._board_status is None
+    assert main_window._status_failures >= main_window_module.STATUS_POLL_FAILURES
+    # And it stops asking so often, because a blocked poll on the GUI thread is
+    # what an operator would feel as the window going sluggish.
+    assert main_window._status_timer.interval() == (
+        main_window_module.STATUS_POLL_QUIET_MS)
+
+    # When it comes back, so do the controls and the normal cadence.
+    quiet["on"] = False
+    qtbot.waitUntil(lambda: box.isEnabled(), timeout=5000)
+    assert main_window._status_timer.interval() == main_window_module.STATUS_POLL_MS

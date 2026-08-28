@@ -81,9 +81,8 @@ class ControlFlag(IntFlag):
     #:
     #: Changing it while the power stages are switching is not bumpless: one
     #: architecture's integrator is reset and the other is released from zero
-    #: without the PWM stopping. Nothing enforces that today -- the PWM enables
-    #: are physical switches the board does not report -- so it is the
-    #: operator's responsibility.
+    #: without the PWM stopping. The interface refuses the change while either
+    #: PWM enable is closed, which it learns from :class:`BoardStatus`.
     CONTROLLER_STC = 1 << 0
 
     #: Converter 1: cascade closed, i.e. the bus voltage PI generates the
@@ -135,10 +134,44 @@ class ControlFlag(IntFlag):
     #: STC architecture only. Changing one while the power stages are switching
     #: is not bumpless: the surface changes value in a step and the
     #: controller's integrator carries on holding a state that belonged to the
-    #: other one. Nothing enforces that -- the board does not report its PWM
-    #: enables, which are physical switches -- so it is the operator's call.
+    #: other one. The interface refuses the change while either PWM enable is
+    #: closed, which it learns from :class:`BoardStatus`.
     CROSS_SURFACE_SC = 1 << 8
     CROSS_SURFACE_BAT = 1 << 9
+
+
+class BoardStatus(IntFlag):
+    """Bits of register 0x70, the board's read-only state word.
+
+    Everything here is something the interface cannot decide and cannot infer:
+    the board reports it or nobody knows it. Today that is the two PWM enables,
+    which are physical switches precisely because energising a power stage must
+    not depend on software.
+
+    The interface uses them for one thing: to refuse a configuration change
+    that would step the duty cycle while a converter is switching. That
+    interlock lives here and not in the firmware, deliberately. A board that
+    refused writes according to its own switch positions would be one more way
+    to end up with hardware that cannot be talked out of a state, and it has to
+    stay operable from a plain terminal.
+
+    Not knowing is treated as switching. The word is polled, and a poll that
+    fails leaves the last answer standing rather than swinging the interlock on
+    a dropped frame; but a board that has never answered at all is assumed
+    live, because the alternative is to unlock the dangerous controls on the
+    strength of a question that got no reply.
+    """
+
+    #: Converter 1, the supercapacitor side. Firmware ``SW[0]``.
+    PWM_SC = 1 << 0
+    #: Converter 2, the battery side. Firmware ``SW[1]``.
+    PWM_BAT = 1 << 1
+
+
+#: Bits of :attr:`Register.STATUS` that exist. The rest read back zero and are
+#: masked off here so that a future board reporting more does not make an
+#: unknown bit look like a closed switch.
+STATUS_MASK = 0x0003
 
 
 def is_valid_command(cmd_val: int) -> bool:

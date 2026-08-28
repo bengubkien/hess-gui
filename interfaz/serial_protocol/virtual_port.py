@@ -25,7 +25,8 @@ import time
 from serial import Serial
 
 from interfaz.calibration import to_counts
-from interfaz.serial_protocol.commands import Command
+from interfaz.serial_protocol.commands import (STATUS_MASK, BoardStatus,
+                                               Command)
 from interfaz.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
                                               REFERENCE_REGISTERS, Op,
                                               Register, Status, from_fixed,
@@ -134,6 +135,11 @@ class VirtualHessPort(HessSerialPort):
         #: accepted and can be inspected from a test; it deliberately does not
         #: alter the synthetic waveforms, which model a plant, not a controller.
         self.control_config = 0
+        #: Register 0x70, the PWM enables. On a real board these are two
+        #: physical switches; here they are a plain attribute, so a test can
+        #: energise the synthetic converters and watch the interface lock the
+        #: controls that must not change while they switch.
+        self.pwm_enable = BoardStatus(0)
 
         self.is_open = True
 
@@ -218,6 +224,11 @@ class VirtualHessPort(HessSerialPort):
     def _apply(self, op, address, value):
         """Mirror of the firmware's dispatch. Returns (status, value stored)."""
         if op == Op.WRITE:
+            if address == Register.STATUS:
+                # Read-only on the real board too: these are physical switches,
+                # and letting the host set them would let the interface unlock
+                # its own interlock.
+                return Status.READ_ONLY, int(self.pwm_enable) & STATUS_MASK
             if address == Register.CONFIG:
                 self.control_config = value & CONFIG_MASK
                 return Status.OK, self.control_config
@@ -234,6 +245,8 @@ class VirtualHessPort(HessSerialPort):
             return Status.BAD_ADDR, 0
 
         if op == Op.READ:
+            if address == Register.STATUS:
+                return Status.OK, int(self.pwm_enable) & STATUS_MASK
             if address == Register.CONFIG:
                 return Status.OK, self.control_config
             if address == Register.STREAM:

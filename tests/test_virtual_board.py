@@ -3,7 +3,8 @@ import time
 import pytest
 
 from interfaz.calibration import calibrate
-from interfaz.serial_protocol.commands import Command, ControlFlag
+from interfaz.serial_protocol.commands import (BoardStatus, Command,
+                                               ControlFlag)
 from interfaz.serial_protocol.framing import (
     CONFIG_MASK,
     Op,
@@ -74,19 +75,50 @@ def test_normal_configuration_and_signed_reference_writes(virtual_port):
     )
 
 
-@pytest.mark.parametrize("address", [0x70, 0x72])
-def test_retired_identity_registers_are_refused(virtual_port, address):
-    """0x70 and 0x72 are gone from the firmware, so they are gone here.
+def test_retired_capability_register_is_refused(virtual_port):
+    """0x72 is gone from the firmware, so it is gone here.
 
-    The protocol version and capability words used to live at these addresses.
-    A synthetic board that still answered them would let the interface keep
-    reading registers the real board would refuse, which is the one way this
-    stand-in can mislead.
+    The capability word used to live there. A synthetic board that still
+    answered it would let the interface keep reading a register the real board
+    would refuse, which is the one way this stand-in can mislead.
+
+    0x70, which held the protocol version, is not tested here: the status
+    register took the address over.
     """
-    response = virtual_port.read_register(address)
+    response = virtual_port.read_register(0x72)
 
     assert not response.ok
     assert response.status == Status.BAD_ADDR
+
+
+def test_status_register_reports_the_pwm_switches(virtual_port):
+    """0x70 mirrors the two enables, one bit each, in converter order."""
+    assert virtual_port.read_register(Register.STATUS).value == 0
+
+    virtual_port.pwm_enable = BoardStatus.PWM_SC
+    assert virtual_port.read_register(Register.STATUS).value == 1
+
+    virtual_port.pwm_enable = BoardStatus.PWM_BAT
+    assert virtual_port.read_register(Register.STATUS).value == 2
+
+    virtual_port.pwm_enable = BoardStatus.PWM_SC | BoardStatus.PWM_BAT
+    status = virtual_port.read_register(Register.STATUS)
+    assert status.ok and status.value == 3
+
+
+def test_status_register_cannot_be_written(virtual_port):
+    """The enables are physical switches; the host does not get to set them.
+
+    If it could, the interface could unlock its own interlock by writing the
+    answer it wanted -- which would make the whole mechanism decorative.
+    """
+    virtual_port.pwm_enable = BoardStatus.PWM_BAT
+
+    response = virtual_port.write_register(Register.STATUS, 0)
+
+    assert response.status == Status.READ_ONLY
+    assert response.value == int(BoardStatus.PWM_BAT)
+    assert virtual_port.pwm_enable == BoardStatus.PWM_BAT
 
 
 def test_configuration_register_keeps_sixteen_bits_and_masks_the_rest(virtual_port):
