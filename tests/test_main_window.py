@@ -3,7 +3,7 @@ import pytest
 from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, BoardStatus,
                                                ControlFlag)
 from interfaz.serial_protocol.framing import (Op, Register, Response, Status,
-                                              from_gain)
+                                              from_gain, to_gain)
 from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
                                                    VIRTUAL_BUILD_ID,
                                                    VIRTUAL_PORT_ID)
@@ -16,8 +16,10 @@ ADAPTIVE_FLAGS = (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
 LOCKED_FLAGS = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT,
                 ControlFlag.DECOUPLING)
 
-#: Gated on the cross-coupled surfaces being selected, not on connecting.
-DEPENDENT_FLAGS = (ControlFlag.DECOUPLING,)
+#: Gated on something else being selected first, not on connecting. The
+#: decoupling needs both cross surfaces; the adaptive law needs the decoupling.
+DEPENDENT_FLAGS = (ControlFlag.DECOUPLING,
+                   ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
 
 
 def select_cross_surfaces(window):
@@ -71,30 +73,95 @@ def test_normal_connect_synchronizes_identity_references_and_configuration(
     assert main_window.btn_connect.isEnabled()
 
 
-def test_adaptive_boxes_open_when_the_firmware_instantiates_the_law(
-    main_window, qtbot, monkeypatch
+def test_the_adaptive_law_needs_the_whole_chain_beneath_it(
+    main_window, qtbot
 ):
-    """Flipping ADAPTIVE_LAW_BUILT is all it takes to offer the gain law.
+    """Cross surfaces, then decoupling, then the law. In that order.
 
-    The board is not consulted and cannot be: it accepts and acknowledges those
-    two bits whether or not any module reads them. So the check is that the one
-    constant standing in for that knowledge is wired to the two boxes, and that
-    they describe the law again instead of why they were unavailable.
-
-    main_window imports the name, so it is the copy in that module's namespace
-    that has to be patched; patching framing would not be seen.
+    Not house style: the adaptation constants are the published work's, sized
+    for the decoupled plant. Undecoupled, lambda starts about eight thousand
+    times above what this loop can take. So the box stays shut until the thing
+    it depends on is actually selected.
     """
-    from interfaz import main_window as main_window_module
-
-    monkeypatch.setattr(main_window_module, "ADAPTIVE_LAW_BUILT", True)
     connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    box = main_window._control_checks[ControlFlag.ADAPTIVE_SC]
 
-    assert enabled_flags(main_window) == (
-        set(main_window._control_checks) - set(DEPENDENT_FLAGS))
-    for flag in ADAPTIVE_FLAGS:
-        assert main_window._control_checks[flag].toolTip() == (
-            main_window._control_tooltips[flag])
-        assert "detector tube" in main_window._control_checks[flag].toolTip()
+    assert not box.isEnabled()
+    assert "decoupling first" in box.toolTip()
+
+    select_cross_surfaces(main_window)
+    assert not box.isEnabled()          # surfaces alone are not enough
+
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+    assert box.isEnabled()
+    assert box.toolTip() == main_window._control_tooltips[ControlFlag.ADAPTIVE_SC]
+
+    box.click()
+    assert main_window._board_config & int(ControlFlag.ADAPTIVE_SC)
+
+
+def test_dropping_the_decoupling_drops_the_adaptive_law_with_it(
+    main_window, qtbot
+):
+    """The whole chain unwinds in one pass, not one link per click.
+
+    Turning a cross surface off has to take the decoupling *and* the law with
+    it in the same configuration word. Doing it in two steps would put a word
+    on the wire that still carried a law whose gains only make sense decoupled.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    select_cross_surfaces(main_window)
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+    main_window._control_checks[ControlFlag.ADAPTIVE_SC].click()
+    assert main_window._board_config & int(ControlFlag.ADAPTIVE_SC)
+
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
+
+    sent = main_window.serial_object.control_config
+    assert not sent & int(ControlFlag.DECOUPLING)
+    assert not sent & int(ControlFlag.ADAPTIVE_SC)
+    assert not main_window._control_checks[ControlFlag.ADAPTIVE_SC].isChecked()
+
+
+def test_the_law_takes_the_gain_boxes_and_keeps_them_updated(
+    main_window, qtbot
+):
+    """While the law owns a gain the box is a readout, not an input.
+
+    It stays legible rather than going blank: watching lambda climb and settle
+    is the only part of the adaptation visible from outside, and it is the
+    figure from the paper. But it must not be editable, because the law
+    rewrites it every loop tick and anything typed would be gone.
+
+    Only the converter whose law is on. The other one is still the operator's.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    select_cross_surfaces(main_window)
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+    main_window._control_checks[ControlFlag.ADAPTIVE_SC].click()
+
+    owned = main_window.spin_lambda_sc
+    theirs = main_window.spin_lambda_bat
+    assert owned.isReadOnly() and not owned.isEnabled()
+    assert not theirs.isReadOnly() and theirs.isEnabled()
+    assert "adaptive law is driving" in owned.toolTip()
+
+    # The board's gain moves on its own; the box follows it.
+    port = main_window.serial_object
+    port.live_gains[Register.LAMBDA_SC_LIVE] = to_gain(3.5)
+    qtbot.waitUntil(lambda: owned.value() == pytest.approx(3.5, abs=1e-3),
+                    timeout=5000)
+
+    # The setpoint register is untouched -- it is what was asked for, not what
+    # is happening.
+    assert port.gains[Register.LAMBDA_SC] != to_gain(3.5)
+
+    # And handing it back returns it to the operator.
+    main_window._control_checks[ControlFlag.ADAPTIVE_SC].click()
+    assert not owned.isReadOnly() and owned.isEnabled()
 
 
 def test_normal_selecting_stc_sends_the_architecture_bit(main_window, qtbot):

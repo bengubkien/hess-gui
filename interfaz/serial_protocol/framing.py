@@ -130,6 +130,19 @@ class Register(IntEnum):
     LAMBDA_BAT = 0x22
     ALPHA_BAT = 0x23
 
+    #: The gains the controller is *actually using*, same format and order,
+    #: read-only. Two blocks of addresses because they are two different
+    #: things: 0x20 is what was asked for, 0x24 is what is happening.
+    #:
+    #: With the adaptive law off they agree. With it on, the law drives lambda
+    #: and alpha and the setpoints sit there without effect -- so this is the
+    #: only way to see the gain evolve, which is the one thing about the law
+    #: that can be observed from outside at all.
+    LAMBDA_SC_LIVE = 0x24
+    ALPHA_SC_LIVE = 0x25
+    LAMBDA_BAT_LIVE = 0x26
+    ALPHA_BAT_LIVE = 0x27
+
     #: Read-only board state: which power stages are switching. See
     #: :class:`~interfaz.serial_protocol.commands.BoardStatus` for the bits.
     #:
@@ -169,9 +182,14 @@ CONFIG_MASK = 0xFFFF
 #: The interface greys those two boxes out while this is False. That is a
 #: decision taken here and not a question put to the board -- the board accepts
 #: and acknowledges the write either way, so the answer has to be known rather
-#: than discovered. Flip this to True in the same change that instantiates the
-#: module, or the interface will keep hiding a control that works.
-ADAPTIVE_LAW_BUILT = False
+#: than discovered.
+#:
+#: True since the law was rewritten and instantiated. The module HDL Coder
+#: produced was in the project but did not work: it compared the signed sliding
+#: variable against the detector tube instead of its magnitude, so the gain
+#: fell when the surface ran away on the negative side, and its integrator step
+#: truncated to zero so the gain could never rise at all.
+ADAPTIVE_LAW_BUILT = True
 
 
 #: Which register holds which signal's reference. One table; the synthetic

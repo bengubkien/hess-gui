@@ -59,6 +59,12 @@ _READ_ONLY_VALUES = {
 GAIN_REGISTERS = (Register.LAMBDA_SC, Register.ALPHA_SC,
                   Register.LAMBDA_BAT, Register.ALPHA_BAT)
 
+#: Their read-only counterparts, in the same order: what the controller is
+#: actually using. Paired by position, so index i of one belongs with index i
+#: of the other.
+LIVE_REGISTERS = (Register.LAMBDA_SC_LIVE, Register.ALPHA_SC_LIVE,
+                  Register.LAMBDA_BAT_LIVE, Register.ALPHA_BAT_LIVE)
+
 #: Signal order per data command. Must match calibration.CALIBRATION_MAP,
 #: which is indexed by the signal position within the packet.
 CHANNELS = {
@@ -148,6 +154,12 @@ class VirtualHessPort(HessSerialPort):
         #: Registers 0x20-0x23. Power-up is the undecoupled set, matching the
         #: firmware's reset values.
         self.gains = dict(zip(GAIN_REGISTERS, RECOMMENDED_GAINS[False]))
+        #: Registers 0x24-0x27. This stand-in models the register file, not the
+        #: control law, so nothing here adapts on its own: writing a setpoint
+        #: updates the matching live value, which is what a real board does
+        #: with the adaptive law off. A test that wants to watch a gain move
+        #: sets these directly, the same way it moves pwm_enable.
+        self.live_gains = dict(zip(LIVE_REGISTERS, RECOMMENDED_GAINS[False]))
 
         self.is_open = True
 
@@ -237,12 +249,16 @@ class VirtualHessPort(HessSerialPort):
                 # and letting the host set them would let the interface unlock
                 # its own interlock.
                 return Status.READ_ONLY, int(self.pwm_enable) & STATUS_MASK
+            if address in LIVE_REGISTERS:
+                # What the controller is using is not something the host sets.
+                return Status.READ_ONLY, self.live_gains[address]
             if address in GAIN_REGISTERS:
                 if value & 0x80000000:
                     # Negative. Both gains are positive by construction, and a
                     # sign error gives a controller that pushes the wrong way.
                     return Status.RANGE, self.gains[address]
                 self.gains[address] = value
+                self.live_gains[LIVE_REGISTERS[GAIN_REGISTERS.index(address)]] = value
                 return Status.OK, value
             if address == Register.CONFIG:
                 self.control_config = value & CONFIG_MASK
@@ -264,6 +280,8 @@ class VirtualHessPort(HessSerialPort):
                 return Status.OK, int(self.pwm_enable) & STATUS_MASK
             if address in GAIN_REGISTERS:
                 return Status.OK, self.gains[address]
+            if address in LIVE_REGISTERS:
+                return Status.OK, self.live_gains[address]
             if address == Register.CONFIG:
                 return Status.OK, self.control_config
             if address == Register.STREAM:

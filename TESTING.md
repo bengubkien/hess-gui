@@ -34,6 +34,11 @@ The tests cover the normal operator workflow first:
   round-trip;
 - offer the decoupling only with both cross-coupled surfaces selected, and drop
   it if one is taken away;
+- offer the adaptive gain law only with the decoupling selected, and unwind the
+  whole chain in one pass when a cross surface is taken away;
+- hand a gain box over to the adaptive law when it is enabled -- read-only, but
+  still following the board so the gain can be watched evolve -- and give it
+  back when it is disabled;
 - receive every supported telemetry mode and calibrate normal HESS values;
 - start, display, export, and stop acquisition cleanly;
 - handle fragmented serial reads without losing valid packets.

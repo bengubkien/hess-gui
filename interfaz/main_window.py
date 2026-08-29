@@ -187,6 +187,16 @@ _GAIN_FIELDS = (
     (Register.ALPHA_BAT, 'spin_alpha_bat'),
 )
 
+#: Which adaptive-law bit owns each gain box, and where to read that box's
+#: live value from while the law has it. Empty for a board with the law off:
+#: then the setpoint is what is in effect and the two agree.
+_GAIN_OWNER = {
+    Register.LAMBDA_SC: (ControlFlag.ADAPTIVE_SC, Register.LAMBDA_SC_LIVE),
+    Register.ALPHA_SC: (ControlFlag.ADAPTIVE_SC, Register.ALPHA_SC_LIVE),
+    Register.LAMBDA_BAT: (ControlFlag.ADAPTIVE_BAT, Register.LAMBDA_BAT_LIVE),
+    Register.ALPHA_BAT: (ControlFlag.ADAPTIVE_BAT, Register.ALPHA_BAT_LIVE),
+}
+
 #: What a gain box will accept. The lower bound is zero because the board
 #: refuses negatives; the upper one is a long way above anything sensible and
 #: exists only so the box cannot be made to overflow the register. A gain far
@@ -1096,11 +1106,26 @@ class MainWindow(QMainWindow):
         self._send_control_config()
         self._update_control_chips()
         self._apply_capabilities()
+        self._apply_gain_ownership()
         if dropped:
             styles.set_status_text(
                 self.label_status,
-                "Decoupling switched off: it needs both cross-coupled "
-                "surfaces", "error")
+                "Switched off what no longer had what it needs: the "
+                "decoupling needs both cross-coupled surfaces, and the "
+                "adaptive law needs the decoupling", "error")
+
+    def _adaptive_allowed(self) -> bool:
+        """Whether the adaptive law can be selected at all right now.
+
+        It needs the decoupling, and not for tidiness. Its constants are the
+        published work's, sized for the decoupled plant: undecoupled, lambda
+        would start about eight thousand times above anything this loop can
+        take and saturate the duty cycle on the first tick.
+
+        Which means it also needs both cross surfaces, transitively -- the
+        decoupling does.
+        """
+        return self._control_checks[ControlFlag.DECOUPLING].isChecked()
 
     def _decoupling_allowed(self) -> bool:
         """Whether the decoupling can be selected at all right now.
@@ -1125,13 +1150,27 @@ class MainWindow(QMainWindow):
         Signals are blocked so this does not re-enter through the toggled
         handler; the caller is about to send the word anyway.
         """
+        dropped = False
+        # Order matters: the decoupling first, because the adaptive law hangs
+        # off it. Dropping the decoupling has to take the law with it in the
+        # same pass, or the word sent to the board would still carry a law
+        # whose gains only make sense decoupled.
         box = self._control_checks[ControlFlag.DECOUPLING]
         if box.isChecked() and not self._decoupling_allowed():
             box.blockSignals(True)
             box.setChecked(False)
             box.blockSignals(False)
-            return True
-        return False
+            dropped = True
+
+        for flag in (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT):
+            box = self._control_checks[flag]
+            if box.isChecked() and not self._adaptive_allowed():
+                box.blockSignals(True)
+                box.setChecked(False)
+                box.blockSignals(False)
+                dropped = True
+
+        return dropped
 
     def _set_control_config_enabled(self, enabled: bool):
         for box in self._control_checks.values():
@@ -1830,6 +1869,29 @@ class MainWindow(QMainWindow):
         if self._board_status != before:
             self._apply_capabilities()
 
+        self._refresh_live_gains()
+
+    def _refresh_live_gains(self):
+        """Update the boxes the adaptive law owns, from the board.
+
+        Only those: a box the operator still owns must not have what they are
+        typing overwritten underneath them.
+        """
+        for register, box in self._gain_boxes.items():
+            flag, live_register = _GAIN_OWNER[register]
+            if not self._control_checks[flag].isChecked():
+                continue
+            response = self._register(Op.READ, live_register,
+                                      timeout=STATUS_POLL_TIMEOUT)
+            if response is None or not response.ok:
+                continue
+            value = from_gain(response.value)
+            if box.value() != value:
+                box.blockSignals(True)
+                box.setValue(value)
+                box.blockSignals(False)
+                self._gain_shown[register] = box.value()
+
     def _stages_live(self) -> bool:
         """Whether any converter is switching, erring towards yes.
 
@@ -1898,21 +1960,55 @@ class MainWindow(QMainWindow):
                 box.setToolTip(self._live_lock_tooltip() if blocked
                                else self._control_tooltips[flag])
 
+        needs_decoupling = not self._adaptive_allowed()
         for flag in (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT):
             box = self._control_checks[flag]
-            # Both reasons apply. Not built wins the tooltip: it is the one
-            # that will not go away by opening a switch.
             styles.set_checkable_style(
-                box, connected and ADAPTIVE_LAW_BUILT and not live)
+                box, connected and ADAPTIVE_LAW_BUILT and not live
+                and not needs_decoupling)
             if not ADAPTIVE_LAW_BUILT:
                 box.setToolTip(
                     "This firmware does not instantiate adaptive_law: the "
                     "gains stay at the fixed values the controller was tuned "
                     "with.")
+            elif needs_decoupling and connected:
+                # Named before the interlock, because an operator who has not
+                # selected the decoupling yet is not waiting on a switch.
+                box.setToolTip(
+                    "Select the diffeomorphic decoupling first. The "
+                    "adaptation constants are the published work's, sized for "
+                    "the decoupled plant: undecoupled, the gain would start "
+                    "thousands of times too high.")
             elif blocked:
                 box.setToolTip(self._live_lock_tooltip())
             else:
                 box.setToolTip(self._control_tooltips[flag])
+
+        self._apply_gain_ownership()
+
+    def _apply_gain_ownership(self):
+        """Hand each gain box to the adaptive law, or take it back.
+
+        While the law owns a gain it writes it every loop tick, so the box
+        cannot be an input any more. It stays a readout instead of going blank:
+        watching lambda climb and settle is the one thing about the adaptation
+        that is visible from outside, and it is the figure from the paper.
+        """
+        for register, box in self._gain_boxes.items():
+            flag, _live = _GAIN_OWNER[register]
+            adapting = (self._connected()
+                        and self._control_checks[flag].isChecked())
+            box.setReadOnly(adapting)
+            styles.set_checkable_style(box, self._connected() and not adapting)
+            if adapting:
+                box.setToolTip(
+                    "The adaptive law is driving this gain. The value is the "
+                    "one the controller is using right now, refreshed from "
+                    "the board.")
+            else:
+                box.setToolTip(
+                    "Super-twisting gain. Written when you finish editing; "
+                    "the box then shows what the board stored.")
 
     def _live_lock_tooltip(self) -> str:
         """Why a control is dead, naming the switch that has to be opened.
