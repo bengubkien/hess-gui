@@ -636,7 +636,7 @@ def test_leaving_a_gain_box_alone_does_not_move_the_gain(main_window, qtbot):
     assert before[Register.LAMBDA_SC] == RECOMMENDED_GAINS[True][0]
 
     # Focus in and out of every box, touching nothing.
-    for _register, attr in main_window_gain_fields():
+    for _register, attr, _label in main_window_gain_fields():
         getattr(main_window, attr).editingFinished.emit()
 
     assert main_window.serial_object.gains == before

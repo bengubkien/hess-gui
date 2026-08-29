@@ -13,9 +13,11 @@ the plot series -- so that anything coloured in this window means something.
 Widgets opt into styling through dynamic properties read by the QSS:
     * ``card="true"``      on group frames        -> surface background + border
     * ``subcard="true"``   on groups inside a card -> lighter nested surface
+    * ``well="true"``      on a group inside a sub-card -> outline, no fill
     * ``role="title"``     on section headings    -> larger, bold accent text
     * ``role="caption"``   on field/group labels  -> small muted uppercase text
     * ``role="chip"``      on status-bar pills    -> rounded state indicator
+    * ``role="hint"``      on the tooltip panel's label -> quiet body text
     * ``primary="true"``   on call-to-action buttons -> filled accent button
     * ``level="..."``      on ``label_status``    -> info / success / error color
     * ``state="..."``      on chips and readouts  -> on / off / idle / pending /
@@ -189,6 +191,17 @@ QFrame[subcard="true"] QRadioButton::indicator:unchecked {{
     background-color: {p.surface};
 }}
 
+/* A group inside a sub-card: an outline and nothing else. There is no fourth
+   surface on the ramp to give it, and every fill available collides with one
+   of the two an input can have -- `surface_alt` enabled, `surface` disabled --
+   so a filled well would swallow its own spin boxes in one state or the other.
+   An outline groups them without claiming a depth the palette cannot paint. */
+QFrame[well="true"] {{
+    background-color: transparent;
+    border: 1px solid {p.border};
+    border-radius: 6px;
+}}
+
 /* ---- Labels ------------------------------------------------------------ */
 QLabel {{
     background-color: transparent;
@@ -234,6 +247,22 @@ QLabel[role="captionHint"] {{
 }}
 QLabel[role="captionHint"]:disabled {{
     color: {p.text_muted};
+}}
+
+/* ---- Hint panel -------------------------------------------------------- */
+/* Where every tooltip in the main window is shown: a fixed panel above the
+   status bar rather than a box that follows the cursor. Painted one step
+   brighter than a card and given a visible edge, because it floats over the
+   cards instead of sitting among them and has to read as being in front. */
+QFrame#hint_panel {{
+    background-color: {p.surface_alt};
+    border: 1px solid {p.border};
+    border-radius: 10px;
+}}
+QLabel[role="hint"] {{
+    color: {p.text};
+    font-size: 9.5pt;
+    background-color: transparent;
 }}
 
 /* ---- Status bar -------------------------------------------------------- */

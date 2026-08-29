@@ -7,15 +7,15 @@
     <x>0</x>
     <y>0</y>
     <width>1200</width>
-    <height>780</height>
+    <height>700</height>
    </rect>
   </property>
-  <property name="minimumSize">
-   <size>
-    <width>920</width>
-    <height>720</height>
-   </size>
-  </property>
+  <!-- No minimumSize. Four columns of cards have one honest smallest width and
+       it is whatever the cards inside them turn out to need; a number typed in
+       here stopped being that the first time a label changed, and was either
+       small enough to let a column be clipped or large enough to stop the
+       window fitting a laptop panel. Left off, Qt derives the minimum from the
+       layout, and MainWindow._size_to_content opens at the natural size. -->
   <property name="windowTitle">
    <string>HESS GUI</string>
   </property>
@@ -711,8 +711,10 @@
         </layout>
        </widget>
       </item>
-      <!-- Reference card. Python moves it under the Control card it belongs
-           with: both write what the board's control loops are told to do. -->
+      <!-- Reference card. Python moves it into a column of its own, beside the
+           Control card it belongs with: both write what the board's control
+           loops are told to do, and stacked it was pushed off the bottom of
+           the window whenever the control card grew. -->
       <item row="0" column="2">
        <widget class="QFrame" name="frame_7">
         <property name="card" stdset="0">

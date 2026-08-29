@@ -2,8 +2,8 @@ import os
 import platform
 
 from PyQt6 import uic
-from PyQt6.QtCore import (QEasingCurve, QParallelAnimationGroup, QSize, Qt,
-                          QVariantAnimation)
+from PyQt6.QtCore import (QEasingCurve, QEvent, QParallelAnimationGroup, QSize,
+                          Qt, QVariantAnimation)
 from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox,
                              QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout,
                              QLabel, QMainWindow, QPushButton, QSizePolicy,
@@ -55,8 +55,8 @@ _SIGNAL_LABELS = {
 #: Each entry is (caption, signal path, rows, extras), and each row is
 #: (attribute, flag, checkbox text, status-bar chip, tooltip). An empty signal
 #: path leaves the caption on its own. ``extras`` names a block of controls
-#: that are not checkboxes and is None for almost every group; see
-#: :meth:`MainWindow._build_control_group`.
+#: that are not checkboxes, and is None for every group but the shared one;
+#: see :meth:`MainWindow._build_control_group`.
 #:
 #: Both cascade bits carry the same label: inside a sub-card that already names
 #: its converter, "Outer voltage loop" says everything the longer name did. The
@@ -65,18 +65,18 @@ _PI_GROUPS = (
     ("Converter 1 · Supercapacitor", "v_bus → i_sc", (
         ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
          "Outer voltage loop", "PI_V-1",
-         "Closed: the bus voltage PI sets the supercapacitor current "
-         "reference.\nOpen: that current follows the reference loaded here."),
+         "On: the bus voltage PI sets i_sc_ref.\n"
+         "Off: i_sc_ref comes from the Reference card."),
         ("check_gain_scheduling", ControlFlag.GAIN_SCHEDULING,
          "Voltage gain scheduling", "GS-1",
-         "Bus voltage loop only: the supercapacitor voltage PI is a "
-         "fixed-gain module and ignores this bit."),
+         "Bus voltage PI only: Kp and Ki follow the inductor current instead "
+         "of staying fixed."),
     ), None),
     ("Converter 2 · Battery", "v_sc → i_bat", (
         ("check_cascade_vsc", ControlFlag.CASCADE_VSC,
          "Outer voltage loop", "PI_V-2",
-         "Closed: the supercapacitor voltage PI sets the battery current "
-         "reference.\nOpen: that current follows the reference loaded here."),
+         "On: the supercapacitor voltage PI sets i_bat_ref.\n"
+         "Off: i_bat_ref comes from the Reference card."),
     ), None),
 )
 
@@ -96,71 +96,82 @@ _STC_GROUPS = (
     ("Converter 1 · Supercapacitor", "s → d_1", (
         ("check_cross_sc", ControlFlag.CROSS_SURFACE_SC,
          "Cross-coupled surface", "XS-1",
-         "Open: s = i_sc − i_sc_ref, the plain current surface this converter "
-         "is brought up on.\nClosed: s = (v_bus − v_bus_ref) + k₂(i_sc − "
-         "i_sc_ref), the published surface that regulates the bus."),
+         "On: s = (v_bus − v_bus_ref) + k_2·(i_sc − i_sc_ref). Regulates the "
+         "bus.\nOff: s = i_sc − i_sc_ref. Plain current."),
         ("check_adaptive_sc", ControlFlag.ADAPTIVE_SC,
          "Adaptive gain law", "ASTW-1",
-         "Closed: λ and α follow the adaptation law, rising while |s| is "
-         "outside the detector tube and falling inside it.\nOpen: the gains "
-         "hold the fixed values the controller was tuned with."),
+         "On: λ climbs while |s| is outside the detector tube and falls "
+         "inside it; α = ζ·λ.\nOff: both hold the values in the boxes below."),
     ), None),
     ("Converter 2 · Battery", "s → d_2", (
         ("check_cross_bat", ControlFlag.CROSS_SURFACE_BAT,
          "Cross-coupled surface", "XS-2",
-         "Open: s = i_bat − i_bat_ref, the plain current surface this "
-         "converter is brought up on.\nClosed: s = (i_bat − i_bat_ref) + "
-         "k₁(v_sc − v_sc_ref), the published surface that also corrects the "
-         "supercapacitor voltage."),
+         "On: s = (i_bat − i_bat_ref) + k_1·(v_sc − v_sc_ref). Also corrects "
+         "v_sc.\nOff: s = i_bat − i_bat_ref. Plain current."),
         ("check_adaptive_bat", ControlFlag.ADAPTIVE_BAT,
          "Adaptive gain law", "ASTW-2",
-         "Closed: λ and α follow the adaptation law, rising while |s| is "
-         "outside the detector tube and falling inside it.\nOpen: the gains "
-         "hold the fixed values the controller was tuned with."),
+         "On: λ climbs while |s| is outside the detector tube and falls "
+         "inside it; α = ζ·λ.\nOff: both hold the values in the boxes below."),
     ), None),
-    # A third sub-card the PI page has no counterpart for. The decoupling acts
-    # on both converters at once -- it inverts one 2x2 input matrix -- so it
-    # cannot sit in either converter's card, and the gains are gathered beside
-    # it because which set is right depends on it.
-    ("Both converters", "w → u", (
-        ("check_decoupling", ControlFlag.DECOUPLING,
-         "Diffeomorphic decoupling", "DEC",
-         "Closed: the controller output is read as the published work's "
-         "control action and turned into a duty cycle by inverting the "
-         "plant's input matrix, so the loop gain stops depending on the "
-         "operating point.\nOpen: the output is the duty cycle directly.\n\n"
-         "Needs both cross-coupled surfaces: the inverse it applies belongs to "
-         "those surfaces, and is the wrong one for the plain current ones."),
-    ), "gains"),
+)
+
+#: The super-twisting bits that act on both converters at once rather than on
+#: one of them.
+#:
+#: The decoupling inverts a single 2x2 input matrix, so it belongs to neither
+#: converter's card, and the gains are gathered beside it because which set is
+#: right depends on it. That used to buy it a third sub-card headed "Both
+#: converters" -- directly above the shared sub-card of the same name, which
+#: said the two were different things when they are not. So these rows go
+#: *into* that shared card instead, joining the column of checkboxes it already
+#: had, and are revealed and folded away with the architecture. The gains they
+#: decide the values of go in a box of their own at the foot of the same card;
+#: see :meth:`MainWindow._build_stc_switches` and
+#: :meth:`MainWindow._build_stc_gains`.
+#:
+#: Same row shape as a group's rows, so the chips and the flag bookkeeping read
+#: them exactly as they read any other row.
+_STC_SHARED_ROWS = (
+    ("check_decoupling", ControlFlag.DECOUPLING,
+     "Diffeomorphic decoupling", "DEC",
+     "On: w → duty cycle through the inverse of the plant's input matrix, so "
+     "loop gain stops following v_bus and the currents.\n"
+     "Off: w is the duty cycle directly.\n"
+     "Needs both cross-coupled surfaces."),
 )
 
 #: Bits that survive the architecture switch, in a sub-card of their own below
 #: it. Feedforward is summed into the duty cycle *after* the PI/STC mux
 #: (duty_cycle_calculator), so it belongs to neither law and would be a lie on
-#: either page. Keeping it out of the swap also keeps the card from reflowing
-#: around the one control that did not change.
+#: either page.
+#:
+#: ``extras`` marks this as the card the super-twisting pieces fold out of, so
+#: everything that acts on both converters is in one place under one heading:
+#: the checkboxes above this row, the boxed gains below it.
 _SHARED_GROUPS = (
-    ("Both converters", "", (
+    ("Both converters", "w → u", (
         ("check_feedforward", ControlFlag.FEEDFORWARD,
          "Feedforward", "FF",
-         "Adds the feedforward term to both duty cycles. Applies to whichever "
-         "architecture is selected: it is summed in after the controller."),
-    ), None),
+         "Adds d_ff = 1 − v_sc / v_bus_ref to both duty cycles.\nSummed after "
+         "the controller, so it applies under PI and STC alike."),
+    ), "stc"),
 )
 
 #: The architectures the switch chooses between, in track order: index 0 is the
 #: left-hand label, index 1 the right-hand one. Each entry is
-#: (label, flag contributed to the configuration word, groups, tooltip).
+#: (label, flag contributed to the configuration word, groups, tooltip, rows
+#: contributed to the shared sub-card).
 #:
 #: Two, and the widget that selects them holds two. A third law is not another
 #: position on that slider -- see interfaz.segmented_switch.
 _ARCHITECTURES = (
     ("PI", ControlFlag(0), _PI_GROUPS,
-     "Cascaded proportional-integral control: an outer voltage loop feeding "
-     "an inner current loop on each converter."),
+     "an outer voltage loop sets each inner current loop's reference.",
+     ()),
     ("STC", ControlFlag.CONTROLLER_STC, _STC_GROUPS,
-     "Super-twisting sliding-mode control: a second-order sliding surface per "
-     "converter, driving its duty cycle directly with no cascade."),
+     "one sliding surface per converter, straight to a duty cycle. No "
+     "cascade.",
+     _STC_SHARED_ROWS),
 )
 
 
@@ -178,13 +189,20 @@ _ARCHITECTURES = (
 _LIVE_LOCKED = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT,
                 ControlFlag.DECOUPLING)
 
-#: The four gain registers, in the order RECOMMENDED_GAINS lists them, and the
-#: attribute each spin box is reachable under.
+#: The four gain registers, in the order RECOMMENDED_GAINS lists them: the
+#: attribute each spin box is reachable under, and the label beside it.
+#:
+#: The label names the gain the way the register does and the way the rest of
+#: this window names a signal -- symbol, then which converter it belongs to.
+#: The boxes used to be a matrix with the symbols along the top and the
+#: converters down the side, which meant a card headed "both converters"
+#: carried a third spelling of a split its two neighbours already state in
+#: full. A label against its own box says the same thing once.
 _GAIN_FIELDS = (
-    (Register.LAMBDA_SC, 'spin_lambda_sc'),
-    (Register.ALPHA_SC, 'spin_alpha_sc'),
-    (Register.LAMBDA_BAT, 'spin_lambda_bat'),
-    (Register.ALPHA_BAT, 'spin_alpha_bat'),
+    (Register.LAMBDA_SC, 'spin_lambda_sc', "λ_sc"),
+    (Register.ALPHA_SC, 'spin_alpha_sc', "α_sc"),
+    (Register.LAMBDA_BAT, 'spin_lambda_bat', "λ_bat"),
+    (Register.ALPHA_BAT, 'spin_alpha_bat', "α_bat"),
 )
 
 #: Which adaptive-law bit owns each gain box, and where to read that box's
@@ -196,6 +214,10 @@ _GAIN_OWNER = {
     Register.LAMBDA_BAT: (ControlFlag.ADAPTIVE_BAT, Register.LAMBDA_BAT_LIVE),
     Register.ALPHA_BAT: (ControlFlag.ADAPTIVE_BAT, Register.ALPHA_BAT_LIVE),
 }
+
+#: Qt's own "no maximum", spelled out. Handing setMaximumHeight this is how a
+#: cap put on for an animation is taken off again.
+_UNBOUNDED = 16777215
 
 #: What a gain box will accept. The lower bound is zero because the board
 #: refuses negatives; the upper one is a long way above anything sensible and
@@ -237,6 +259,15 @@ STATUS_POLL_QUIET_MS = 1000
 #: repainting.
 STATUS_POLL_TIMEOUT = 0.15
 
+#: How wide the tooltip panel is allowed to be, in pixels.
+#:
+#: It takes a third of the window between these two. The lower bound is a
+#: readable measure for the two-paragraph tooltips this panel exists for; the
+#: upper one keeps a line short enough that the eye finds the next one, which
+#: is the whole reason a column of text is not simply as wide as it can be.
+HINT_MIN_WIDTH = 300
+HINT_MAX_WIDTH = 460
+
 #: Consecutive failed polls before the switch positions are called unknown --
 #: which locks the controls again, the same as a board that never answered.
 #:
@@ -258,8 +289,8 @@ def _architecture_tooltip() -> str:
     Both halves rather than only the selected one: the question a tooltip on a
     two-position switch answers is what the other position would do.
     """
-    return "Control architecture.\n\n" + "\n\n".join(
-        f"{name} — {tip}" for name, _flag, _groups, tip in _ARCHITECTURES)
+    return "Control architecture.\n" + "\n".join(
+        f"{name}: {tip}" for name, _flag, _groups, tip, _x in _ARCHITECTURES)
 
 
 def _unit_of(signal_name: str) -> str:
@@ -294,7 +325,9 @@ class MainWindow(QMainWindow):
         self._compose_settings_columns()
         self._compose_control_column()
         self._compose_status_bar()
+        self._compose_hint_panel()
         self._assemble_columns()
+        self._shown_once = False
         self._responsive_layout_mode = None
         self._update_status_density()
 
@@ -312,6 +345,11 @@ class MainWindow(QMainWindow):
         # Needs the stylesheet: both of these are measurements, and the padding
         # they measure comes from the QSS.
         self._pin_control_panel_geometry()
+        self._reserve_control_growth()
+        # Also a measurement, and it has to come after the two above: the size
+        # the window opens at is the size the panel it holds turned out to be,
+        # in the taller of the two architectures.
+        self._size_to_content()
 
         styles.set_status_text(self.label_status, "Ready", "info")
 
@@ -422,14 +460,52 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_responsive_layout_mode"):
             self._update_status_density()
+        # The panel is placed by hand, so a window that changed shape under it
+        # has to be told to place it again.
+        if getattr(self, "hint_panel", None) is not None \
+                and self.hint_panel.isVisible():
+            self._place_hint_panel()
+
+    def _size_to_content(self):
+        """Open at a size that shows the whole window, and no larger.
+
+        Four columns of cards have one honest width -- the width they need --
+        and a number typed into Designer stops being that the first time a
+        label changes. So the size is asked for rather than remembered: the
+        layout's own hint, plus a little room so nothing sits against the
+        frame, clamped to what the screen actually offers.
+
+        The clamp is not a formality. Four columns want some 1200 px between
+        them, which is most of a 1366-wide laptop panel and all of a smaller
+        one; unclamped, this would open a window whose right-hand column is off
+        the edge of the screen.
+        """
+        hint = self.sizeHint()
+        screen = self.screen()
+        room = screen.availableGeometry() if screen is not None else None
+
+        width = hint.width() + 24
+        height = hint.height() + 24
+        if room is not None:
+            width = min(width, room.width() - 40)
+            height = min(height, room.height() - 60)
+        self.resize(max(width, self.minimumWidth()),
+                    max(height, self.minimumHeight()))
+
+        # Centred on the screen it will open on, so a window sized to its
+        # content does not also open half off the side of a small display.
+        if room is not None:
+            self.move(room.center().x() - self.width() // 2,
+                      max(room.top(),
+                          room.center().y() - self.height() // 2))
 
     def _compose_settings_columns(self):
-        """Wrap the connection card in a column of its own.
+        """Wrap the connection card, and the Reference card, in columns.
 
         The .ui file declares the cards and this decides which column each ends
         up in. Keeping that split means a card can be moved between columns
         without reopening Designer, which is how the Reference card came to sit
-        under Control (see _compose_control_column).
+        in a column of its own beside Control.
         """
         self.left_column = QWidget(self.centralwidget)
         self.left_column.setObjectName("left_column")
@@ -442,13 +518,24 @@ class MainWindow(QMainWindow):
 
         self.verticalLayout_2.addStretch(1)
 
-    def _compose_control_column(self):
-        """Control configuration, and the references the open loops follow.
+        # The references the open loops follow, beside the switches that decide
+        # whether a loop reads them at all. Stacked under Control it was pushed
+        # off the bottom of the window every time the super-twisting block
+        # unfolded; side by side, neither card can move the other.
+        self.reference_column = QWidget(self.centralwidget)
+        self.reference_column.setObjectName("reference_column")
+        self.reference_column_layout = QVBoxLayout(self.reference_column)
+        self.reference_column_layout.setContentsMargins(0, 0, 0, 0)
+        self.reference_column_layout.setSpacing(10)
 
-        The two belong together: every switch here decides whether a loop takes
-        its reference from the board's own outer loop or from the value typed
-        into the Reference card below it, so reading one without the other says
-        nothing about what the converters are actually doing.
+        self.reference_column_layout.addWidget(self.frame_7)
+        self.reference_column_layout.addStretch(1)
+
+    def _compose_control_column(self):
+        """The control configuration card: architecture, and one card per bit.
+
+        Everything the two converters are told to do, in the column immediately
+        left of the references those loops follow when they are open.
         """
         self.right_column = QWidget(self.centralwidget)
         self.right_column.setObjectName("right_column")
@@ -477,6 +564,10 @@ class MainWindow(QMainWindow):
         # description back when a board that has it connects.
         self._control_tooltips = {}
         self._control_captions = []
+        # The collapsible pieces of the shared sub-card, in the order they
+        # appear in it: the super-twisting checkboxes above the shared rows,
+        # and the boxed gains below them. Filled by _new_stc_shutter.
+        self._stc_shutters = []
 
         # The architecture selector, centred under the title. It sits above the
         # sub-cards rather than among them because it decides what they are:
@@ -486,7 +577,7 @@ class MainWindow(QMainWindow):
         # The palette is a placeholder: ThemeManager does not exist yet this
         # early in __init__, and its apply() reaches the switch through
         # _on_theme_changed before the window is ever shown.
-        left, right = (name for name, _f, _g, _t in _ARCHITECTURES)
+        left, right = (name for name, _f, _g, _t, _x in _ARCHITECTURES)
         self.arch_switch = SegmentedSwitch(left, right, DARK, card)
         self.arch_switch.setAccessibleName("Control architecture")
         self.arch_switch.setToolTip(_architecture_tooltip())
@@ -500,13 +591,18 @@ class MainWindow(QMainWindow):
 
         # One page per architecture, with the same captions on both so that
         # flipping the switch swaps the contents of two sub-cards instead of
-        # rebuilding the panel. A stacked layout takes the height of its
-        # tallest page, so the card does not resize as the knob slides -- the
-        # PI page carries one row more than the STC page.
+        # rebuilding the panel.
+        #
+        # The pages are not padded to a common height any more. A stacked
+        # layout wants to be as tall as its tallest page, and the difference
+        # used to be shared out among the sub-cards as blank room inside them,
+        # which left the PI page holding two boxes with a hole under each. The
+        # stack is given an explicit height instead -- the current page's own --
+        # and _animate_architecture_swap runs it between the two on a flip.
         self.arch_pages = QStackedWidget(card)
         self._arch_flags = []
         self._arch_groups = []
-        for _name, flag, groups, _tip in _ARCHITECTURES:
+        for _name, flag, groups, _tip, extra_rows in _ARCHITECTURES:
             page = QWidget(self.arch_pages)
             page_layout = QVBoxLayout(page)
             page_layout.setContentsMargins(0, 0, 0, 0)
@@ -518,27 +614,36 @@ class MainWindow(QMainWindow):
                 page_layout.addWidget(group)
                 built.append(group)
             self._arch_groups.append(built)
-            # Keeps the shorter page's sub-cards pinned to the top, so a group
-            # does not drift down the card when the other page is the tall one.
+            # Holds the sub-cards against the top of the page while the stack
+            # is mid-animation and taller than they are.
             page_layout.addStretch(1)
             self.arch_pages.addWidget(page)
-            self._arch_flags.append((flag, _flags_of(groups)))
+            # An architecture owns the bits on its page *and* the ones it
+            # contributes to the shared sub-card, so that a decoupling ticked
+            # under STC does not survive into the word sent under PI.
+            self._arch_flags.append(
+                (flag, _flags_of(groups) + tuple(r[1] for r in extra_rows)))
         card_layout.addWidget(self.arch_pages)
 
-        # Bits that outlive the choice, below the swapping region.
+        # Bits that outlive the choice, below the swapping region. This card
+        # also holds the super-twisting block that folds out of it.
         for caption, path, rows, extras in _SHARED_GROUPS:
             card_layout.addWidget(self._build_control_group(card, caption,
                                                             path, rows,
                                                             extras))
         self._shared_flags = _flags_of(_SHARED_GROUPS)
 
-        # Holds the per-sub-card height animations of one flip, so that a
-        # second flip mid-slide replaces them instead of fighting them.
+        # Holds the height animations of one flip -- the stack's, and the
+        # super-twisting block's -- so that a second flip mid-slide replaces
+        # them instead of fighting them.
         self._group_anim = QParallelAnimationGroup(self)
+        # Connected once, not per flip: the group is reused, and reconnecting
+        # on every crossing would leave one handler behind each time.
+        self._group_anim.finished.connect(
+            lambda: self._set_stc_block_shown(self._stc_selected()))
         self.arch_switch.toggled.connect(self._on_architecture_changed)
 
         self.right_column_layout.addWidget(card)
-        self.right_column_layout.addWidget(self.frame_7)
         self.right_column_layout.addStretch(1)
 
         # The board is only told what to do once the operator actually asks for
@@ -578,49 +683,26 @@ class MainWindow(QMainWindow):
         self._worker_error = None      # why the last capture stopped, if it failed
 
     def _pin_control_panel_geometry(self):
-        """Stop the architecture switch from moving anything it does not change.
+        """Measure the panel's two moving parts, and fold the closed one away.
 
-        Two measurements, both taken once the stylesheet is up because the
-        padding they depend on comes from the QSS.
+        Every measurement here is taken once the stylesheet is up, because the
+        padding it depends on comes from the QSS.
 
-        The pages do not hold the same number of rows -- PI has one more than
-        STC -- and a stacked layout is as tall as its tallest page, so that
-        difference has to land somewhere. Left alone it pools at the bottom of
-        the shorter page as a hole. Handing it all to one sub-card closes the
-        hole but makes two groups that carry the same single row look unequal,
-        which is worse: on the STC page the asymmetry says something about the
-        converters that is not true.
-
-        So every group on a page takes the same share of its page's slack. A
-        page with nothing to make up (the tallest one) is left at its natural
-        heights, and groups that started equal stay equal. Any remainder that
-        does not divide goes to the trailing stretch, where at most a pixel of
-        it is ever visible.
+        Nothing is padded to a common size any more. The sub-cards are as tall
+        as the rows they hold, the stack is as tall as the page on show, and
+        the super-twisting block is as tall as it needs to be or is not there
+        at all. What the flip used to hide by making everything the same size,
+        it now shows: :meth:`_animate_architecture_swap` runs the two heights
+        from what they are to what they become.
         """
-        naturals = [[group.sizeHint().height() for group in groups]
-                    for groups in self._arch_groups]
-        spacing = [self.arch_pages.widget(page).layout().spacing()
-                   for page in range(len(self._arch_groups))]
-        totals = [sum(heights) + gap * (len(heights) - 1)
-                  for heights, gap in zip(naturals, spacing)]
-        tallest = max(totals)
-
-        # Fixed rather than a minimum: a sub-card that may still grow leaves the
-        # layout free to hand it a spare pixel on one page and the trailing
-        # stretch on the other, which is enough to shift a boundary by one when
-        # the knob moves.
-        self._group_targets = []
-        for groups, heights, total in zip(self._arch_groups, naturals, totals):
-            share = (tallest - total) // len(groups)
-            targets = [height + share for height in heights]
-            for group, target in zip(groups, targets):
-                group.setFixedHeight(target)
-            self._group_targets.append(targets)
+        self._pin_arch_page_height()
+        if not self._stc_selected():
+            self._set_stc_block_shown(False)
 
         # The architecture chip is sized for the longest name it can show, so
         # the pills beside it do not shuffle sideways on a flip.
         widest = 0
-        for name, _flag, _groups, _tip in _ARCHITECTURES:
+        for name, _flag, _groups, _tip, _x in _ARCHITECTURES:
             self.chip_architecture.setText(name)
             widest = max(widest, self.chip_architecture.sizeHint().width())
         self.chip_architecture.setFixedWidth(widest)
@@ -628,6 +710,58 @@ class MainWindow(QMainWindow):
         # left it showing the last one measured. Not connected is stated rather
         # than asked: the port is opened further down __init__.
         self._update_control_chips(False)
+
+    def _reserve_control_growth(self):
+        """Keep the room the control panel's tallest state will need.
+
+        The panel is not the same height on both architectures any more -- that
+        is the point of the flip -- and a column that grew by the height of the
+        super-twisting block would otherwise be asking the window to grow with
+        it, or be clipped by a window that would not.
+
+        So the column is given a floor that already includes the growth. The
+        card still sits at its own height at the top of it; what is reserved is
+        empty space underneath, which is invisible until the block unfolds into
+        it. The window then opens tall enough for either architecture and never
+        resizes when the knob moves.
+        """
+        tallest = max(self._page_height(page)
+                      for page in range(self.arch_pages.count()))
+        growth = tallest - self.arch_pages.height()
+        if not self._stc_selected():
+            # Each folded piece, and the gap above it that its sub-card's
+            # layout drops along with it while it is hidden.
+            for shutter, _body in self._stc_shutters:
+                growth += (shutter.sizeHint().height()
+                           + shutter.parentWidget().layout().spacing())
+        self.right_column.setMinimumHeight(
+            self.right_column.sizeHint().height() + growth)
+
+    def _pin_arch_page_height(self):
+        """Hold the stack at the height of the page it is showing.
+
+        A stacked layout wants to be as tall as its tallest page, which is how
+        the shorter one came to carry a hole. Asked rather than remembered:
+        a page's hint is a few pixels short until the window has been shown
+        once and the style has finished with it, and a cached number taken in
+        __init__ clips the last row by exactly that much.
+        """
+        self.arch_pages.setFixedHeight(
+            self._page_height(self.arch_pages.currentIndex()))
+
+    def _page_height(self, index) -> int:
+        """How tall one architecture's page wants to be."""
+        return self.arch_pages.widget(index).sizeHint().height()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Re-measured on the first show: only then is the style finished with
+        # the sub-cards, and the hint taken in __init__ was a row's last two
+        # pixels short of the truth.
+        if not self._shown_once:
+            self._shown_once = True
+            self._pin_arch_page_height()
+            self._reserve_control_growth()
 
     def _build_control_group(self, parent, caption, path, rows,
                              extras=None) -> QFrame:
@@ -653,72 +787,179 @@ class MainWindow(QMainWindow):
         self._control_captions.append(title)
         head.addWidget(title)
         head.addStretch(1)
-        # Only the per-converter groups name a cascade. The group that acts on
-        # both has no single path to point at, so it gets no hint.
         if path:
             hint = QLabel(path, group)
             hint.setProperty("role", "captionHint")
             hint.setEnabled(False)
             self._control_captions.append(hint)
             head.addWidget(hint)
+            if extras == 'stc':
+                # The shared card's hint names the decoupling's map and nothing
+                # else in the card, so it comes and goes with the block that
+                # holds it -- under PI there is no w to turn into a u.
+                self._stc_hint = hint
         group_layout.addLayout(head)
 
-        # A group stretched to match a taller counterpart on another page
-        # carries its rows in the middle of the room it was given rather than
-        # pinned under the caption, so the extra height reads as a card with
-        # space in it instead of a gap someone forgot to close. Both stretches
-        # collapse to nothing on the page that set the height.
-        group_layout.addStretch(1)
+        # The card reads switches first, then numbers. The decoupling joins the
+        # rows that outlive the architecture -- they are all checkboxes and
+        # belong in one column of them -- and the gains it decides the values
+        # of go in a box of their own at the foot of the card.
+        if extras == 'stc':
+            self._build_stc_switches(group, group_layout)
+
+        # No padding above or below the rows. A sub-card is exactly as tall as
+        # what it holds; making the two pages agree is the stack's job, not
+        # something bought here with blank room inside every box.
         for attr, flag, text, _chip, tip in rows:
-            box = QCheckBox(text, group)
-            box.setObjectName(attr)
-            box.setToolTip(tip)
-            box.setEnabled(False)
+            box = self._build_control_check(group, attr, flag, text, tip)
             group_layout.addWidget(box)
-            setattr(self, attr, box)
-            self._control_checks[flag] = box
-            self._control_tooltips[flag] = tip
-            box.toggled.connect(self._on_control_config_changed)
 
-        if extras == 'gains':
-            self._build_gain_controls(group, group_layout)
-
-        group_layout.addStretch(1)
+        if extras == 'stc':
+            self._build_stc_gains(group, group_layout)
 
         return group
+
+    def _build_control_check(self, parent, attr, flag, text, tip) -> QCheckBox:
+        """One configuration bit as a checkbox, registered by its flag."""
+        box = QCheckBox(text, parent)
+        box.setObjectName(attr)
+        box.setToolTip(tip)
+        box.setEnabled(False)
+        setattr(self, attr, box)
+        self._control_checks[flag] = box
+        self._control_tooltips[flag] = tip
+        box.toggled.connect(self._on_control_config_changed)
+        return box
+
+    def _new_stc_shutter(self, parent, top_margin=0):
+        """One collapsible piece of the shared sub-card. Returns its body.
+
+        Two nested frames, and the split is what makes the reveal read as a
+        reveal:
+
+          the shutter  its height is what gets animated, and a child is clipped
+                       to its parent, so this is what turns a height into how
+                       much of the piece is on screen.
+          the body     the contents, pinned to their natural height. Left to
+                       the layout they would be *squeezed* into whatever the
+                       shutter currently is -- at half travel the button became
+                       a two-pixel line -- which looks like the panel being
+                       crushed rather than a drawer opening.
+
+        Registered in ``_stc_shutters``, which is what the architecture flip
+        animates: the pieces sit at opposite ends of the sub-card with a row
+        that outlives the architecture between them, so there is more than one
+        of them and they have to open together.
+        """
+        # QFrames, not bare QWidgets: the stylesheet paints every plain QWidget
+        # with the window colour and leaves only frames transparent, so a
+        # QWidget here would put a darker rectangle inside the sub-card.
+        shutter = QFrame(parent)
+        shutter_layout = QVBoxLayout(shutter)
+        shutter_layout.setContentsMargins(0, 0, 0, 0)
+        shutter_layout.setSpacing(0)
+
+        body = QFrame(shutter)
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, top_margin, 0, 0)
+        body_layout.setSpacing(2)
+
+        # Pinned to the top of the shutter: as it opens, the piece appears from
+        # its own first row down rather than sliding up out of the one below.
+        shutter_layout.addWidget(body, 0, Qt.AlignmentFlag.AlignTop)
+        self._stc_shutters.append((shutter, body))
+        return shutter, body_layout, body
+
+    def _build_stc_switches(self, parent, layout):
+        """The super-twisting bits that are checkboxes, above the shared rows."""
+        shutter, body_layout, body = self._new_stc_shutter(parent)
+        for attr, flag, text, _chip, tip in _STC_SHARED_ROWS:
+            body_layout.addWidget(
+                self._build_control_check(body, attr, flag, text, tip))
+        layout.addWidget(shutter)
+
+    def _build_stc_gains(self, parent, layout):
+        """The gains, boxed, at the foot of the shared sub-card.
+
+        A box rather than a caption alone. The four fields are the only numbers
+        in a card of switches, and the caption naming them would otherwise
+        carry the same weight as the card's own heading -- so the thing that
+        says they are a group is an outline, and the heading stays the heading.
+
+        The margin above it is the air the outline needs: butted against the
+        last checkbox at the layout's own two pixels, the two borders read as
+        one crowded rule.
+        """
+        shutter, body_layout, body = self._new_stc_shutter(parent, top_margin=6)
+
+        well = QFrame(body)
+        well.setProperty("well", True)
+        well.setFrameShape(QFrame.Shape.StyledPanel)
+        well_layout = QVBoxLayout(well)
+        well_layout.setContentsMargins(8, 6, 8, 8)
+        well_layout.setSpacing(4)
+        self._build_gain_controls(well, well_layout)
+
+        body_layout.addWidget(well)
+        layout.addWidget(shutter)
+
+    def _pin_stc_body_heights(self) -> list:
+        """Hold each piece's contents at its own height, and report the heights.
+
+        Asked for again on every reveal rather than measured once: the height
+        a spin box wants is the style's business, and the style has not
+        finished with it when __init__ runs.
+        """
+        heights = []
+        for _shutter, body in self._stc_shutters:
+            height = body.sizeHint().height()
+            body.setFixedHeight(height)
+            heights.append(height)
+        return heights
 
     def _build_gain_controls(self, parent, layout):
         """The four super-twisting gains, and the button that fills them in.
 
-        They live beside the decoupling switch rather than in each converter's
-        own card because which set of numbers is right is decided by that
-        switch, and a tuning split across two cards would hide that.
+        They live in the same card as the decoupling switch rather than in each
+        converter's own, because which set of numbers is right is decided by
+        that switch, and a tuning split across two cards would hide that.
 
         Written on editingFinished rather than behind a button of their own:
         four values would mean four buttons or one that writes all four, and
         the board echoes what it stored, so the box shows the truth either way.
+
+        Laid out as four labelled fields in two rows, which is the same shape
+        the Export settings card two columns over uses. A label sits against
+        the box it names, so nothing has to be read off a header a row away,
+        and the pairing the law actually cares about -- lambda with alpha on
+        one converter -- is a row rather than a diagonal.
         """
+        title = QLabel("GAINS", parent)
+        title.setProperty("role", "caption")
+        title.setEnabled(False)
+        self._control_captions.append(title)
+        layout.addWidget(title)
+
         grid = QGridLayout()
-        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(4)
-
-        for column, symbol in ((1, "\u03bb"), (2, "\u03b1")):
-            head = QLabel(symbol, parent)
-            head.setProperty("role", "captionHint")
-            head.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._control_captions.append(head)
-            grid.addWidget(head, 0, column)
+        # Only the boxes take the spare width; the labels stay their own size,
+        # so the two columns of fields line up with each other.
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
 
         self._gain_boxes = {}
-        for index, (register, attr) in enumerate(_GAIN_FIELDS):
-            row = 1 + index // 2
-            column = 1 + index % 2
-            if column == 1:
-                tag = QLabel("Conv. %d" % row, parent)
-                tag.setProperty("role", "captionHint")
-                self._control_captions.append(tag)
-                grid.addWidget(tag, row, 0)
+        for index, (register, attr, label) in enumerate(_GAIN_FIELDS):
+            # Two per converter, in register order: the first row is the
+            # supercapacitor's pair, the second the battery's.
+            converter = 1 + index // 2
+            row, column = index // 2, 2 * (index % 2)
+
+            tag = QLabel(label, parent)
+            tag.setProperty("role", "captionHint")
+            self._control_captions.append(tag)
+            grid.addWidget(tag, row, column)
 
             box = QDoubleSpinBox(parent)
             box.setObjectName(attr)
@@ -727,20 +968,28 @@ class MainWindow(QMainWindow):
             box.setSingleStep(0.1)
             box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             box.setToolTip(
-                "Super-twisting gain, converter %d. Written when you finish "
-                "editing; the box then shows what the board stored." % row)
+                "%s \u2014 converter %d super-twisting gain.\nWritten when you "
+                "leave the box, then shows what the board stored."
+                % (label, converter))
             box.setEnabled(False)
             # Bound at construction so the slot knows which register it owns
             # without having to work it out from the sender.
             box.editingFinished.connect(
                 lambda reg=register: self._send_gain(reg))
-            grid.addWidget(box, row, column)
+            grid.addWidget(box, row, column + 1)
             setattr(self, attr, box)
             self._gain_boxes[register] = box
 
         layout.addLayout(grid)
 
-        self.btn_gain_preset = QPushButton("Load recommended", parent)
+        # "LOAD", like the Reference card's button: both write the numbers
+        # beside them to the board, and the caption above already says which
+        # numbers those are. What the word leaves out, the tooltip carries.
+        self.btn_gain_preset = QPushButton("LOAD", parent)
+        self.btn_gain_preset.setToolTip(
+            "Load the recommended gains for the current decoupling mode and "
+            "write them to the board.\nDecoupled and undecoupled are two "
+            "different tunings, not one scaled.")
         self.btn_gain_preset.setEnabled(False)
         # Through a lambda, not connected directly: clicked emits a bool,
         # and PyQt would feed it to the first optional parameter -- which
@@ -830,10 +1079,14 @@ class MainWindow(QMainWindow):
         # status bar out again underneath a window that is otherwise still.
         self._control_chips = {}
         self._arch_chips = []
-        for _name, _flag, groups, _tip in _ARCHITECTURES:
-            self._arch_chips.append(
-                [self._build_chip(chip_layout, caption, row)
-                 for caption, _path, rows, _x in groups for row in rows])
+        for _name, _flag, groups, _tip, extra_rows in _ARCHITECTURES:
+            chips = [self._build_chip(chip_layout, caption, row)
+                     for caption, _path, rows, _x in groups for row in rows]
+            # The rows an architecture lends the shared sub-card belong to that
+            # architecture down here too: DEC hides with the STC page.
+            chips += [self._build_chip(chip_layout, "Both converters", row)
+                      for row in extra_rows]
+            self._arch_chips.append(chips)
         for caption, _path, rows, _extras in _SHARED_GROUPS:
             for row in rows:
                 self._build_chip(chip_layout, caption, row)
@@ -888,6 +1141,150 @@ class MainWindow(QMainWindow):
         line.setFixedWidth(1)
         line.setFixedHeight(16)
         return line
+
+    # ------------------------------------------------------------------
+    # hint panel
+    # ------------------------------------------------------------------
+    def _compose_hint_panel(self):
+        """One place where every tooltip in this window is read.
+
+        The tooltips here are not labels. Several are two paragraphs saying
+        what a bit does closed and what it does open, and a floating box that
+        follows the cursor is the wrong shape for that: it covers the control
+        it is describing, it is dismissed by the mouse moving to read it, and
+        it lands wherever the pointer happened to be. So they are all shown in
+        one fixed panel instead, low on the left, where a long one can be read
+        without hiding anything the operator is reaching for.
+
+        It is a child of the central widget with its geometry set by hand
+        rather than an item in a layout: a panel that took part in the layout
+        would resize the whole window every time the mouse rested on a
+        checkbox.
+        """
+        self.hint_panel = QFrame(self.centralwidget)
+        self.hint_panel.setObjectName("hint_panel")
+        # An overlay must not eat the clicks aimed at whatever is under it.
+        self.hint_panel.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        panel_layout = QVBoxLayout(self.hint_panel)
+        panel_layout.setContentsMargins(12, 9, 12, 10)
+        panel_layout.setSpacing(0)
+
+        self.hint_label = QLabel("", self.hint_panel)
+        self.hint_label.setProperty("role", "hint")
+        # Plain text, explicitly: a tooltip that happens to contain an angle
+        # bracket is a sentence, not markup, and Qt guesses otherwise.
+        self.hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setAlignment(Qt.AlignmentFlag.AlignLeft |
+                                     Qt.AlignmentFlag.AlignTop)
+        panel_layout.addWidget(self.hint_label)
+
+        self.hint_panel.hide()
+        # The widget the panel is currently speaking for, so that leaving it is
+        # what puts the panel away and leaving anything else is not.
+        self._hint_source = None
+
+        # Application-wide: the events that ask for a tooltip are delivered to
+        # the widget under the cursor, which is as deep as the line edit inside
+        # a spin box, and there is no one parent they all pass through.
+        QApplication.instance().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        """Turn this window's tooltip requests into the panel, and swallow them.
+
+        Returning True on a ToolTip event is what stops Qt from also popping
+        its own yellow box: the request has been answered. Only for widgets
+        inside this window -- a plot window is a separate top level and keeps
+        the ordinary tooltips, which suit the short labels it has.
+        """
+        kind = event.type()
+        if kind == QEvent.Type.ToolTip and self._owns(obj):
+            text = self._hint_text(obj)
+            if text:
+                self._show_hint(text, obj)
+            else:
+                self._hide_hint()
+            return True
+        if self.hint_panel.isVisible():
+            # Put away when the pointer leaves the control it is speaking for,
+            # when the window loses focus, and on any click. The click matters:
+            # several of these tooltips are rewritten by _apply_capabilities as
+            # the configuration changes, so the one on screen when a box is
+            # ticked is the one that just stopped being true.
+            if ((kind == QEvent.Type.Leave and obj is self._hint_source)
+                    or kind == QEvent.Type.MouseButtonPress
+                    or (kind == QEvent.Type.WindowDeactivate and obj is self)):
+                self._hide_hint()
+        return super().eventFilter(obj, event)
+
+    def _owns(self, obj) -> bool:
+        """Whether a widget belongs to this window."""
+        return isinstance(obj, QWidget) and (obj is self or
+                                             self.isAncestorOf(obj))
+
+    def _hint_text(self, widget) -> str:
+        """The tooltip in force at ``widget``, walking out to its ancestors.
+
+        A ToolTip event arrives at whatever is literally under the pointer, and
+        that is often a part rather than a control: the line edit of a spin
+        box, the label inside a button. Qt's own handling walks up until it
+        finds a tooltip, and so does this.
+        """
+        while widget is not None:
+            text = widget.toolTip()
+            if text:
+                return text
+            if widget is self:
+                break
+            widget = widget.parentWidget()
+        return ""
+
+    def _show_hint(self, text, source):
+        """Put one tooltip in the panel and place it above the status bar."""
+        self._hint_source = source
+        self.hint_label.setText(text)
+        self._place_hint_panel()
+        self.hint_panel.show()
+        # Above the cards it overlaps. Siblings stack in creation order, and
+        # the columns are built after this panel is.
+        self.hint_panel.raise_()
+
+    def _hide_hint(self):
+        self._hint_source = None
+        self.hint_panel.hide()
+
+    def _place_hint_panel(self):
+        """Size the panel to its text and pin it to the bottom-left corner.
+
+        Wrapped text has no single sizeHint -- how tall it is depends on how
+        wide it is allowed to be -- so the width is chosen first, from the
+        window, and the height is then asked for at that width.
+
+        The border comes out of the width before the question is put and goes
+        back on after. A layout measures its own margins but not a border the
+        stylesheet painted around it, so asking it directly returned a panel
+        two pixels short -- which is invisible on most tooltips and cut the
+        last line off the long ones.
+        """
+        margin = 14
+        width = max(HINT_MIN_WIDTH, min(HINT_MAX_WIDTH, self.width() // 3))
+        width = min(width, max(HINT_MIN_WIDTH, self.width() - 2 * margin))
+        self.hint_panel.setFixedWidth(width)
+
+        # frameWidth() rather than a constant matching the QSS: Qt reports the
+        # stylesheet's border here, so the two cannot drift apart.
+        border = self.hint_panel.frameWidth()
+        height = self.hint_panel.layout().heightForWidth(width - 2 * border)
+        height = height + 2 * border if height > 0 else 0
+        if height <= 0:                       # no wrapping needed
+            height = self.hint_panel.sizeHint().height()
+
+        # The status bar is a sibling in the same coordinate space, so its top
+        # is the floor this panel sits on.
+        bottom = self.status_bar.geometry().top() - 8
+        self.hint_panel.setGeometry(margin, max(0, bottom - height),
+                                    width, height)
 
     def _on_sample(self, _timestamp, values):
         """Keep the newest sample; _refresh_readouts is what displays it."""
@@ -982,44 +1379,97 @@ class MainWindow(QMainWindow):
         self._animate_architecture_swap(previous, index)
         self._on_control_config_changed()
 
+    def _stc_selected(self) -> bool:
+        """Whether the architecture on show is the one that owns the block."""
+        return bool(_ARCHITECTURES[self.arch_switch.current_index()][4])
+
+    def _set_stc_block_shown(self, shown: bool):
+        """Put the super-twisting block at one end of its travel, at once.
+
+        The animation's two endpoints, so the opening state and an interrupted
+        flip come to rest in exactly the same place as a completed one.
+        """
+        self._stc_hint.setVisible(shown)
+        if shown:
+            self._pin_stc_body_heights()
+        for shutter, _body in self._stc_shutters:
+            shutter.setVisible(shown)
+            # Released rather than pinned at the measured height: what the
+            # shutter is holding back has a height of its own, and once it is
+            # fully open the shutter has no more business setting it.
+            shutter.setMaximumHeight(_UNBOUNDED if shown else 0)
+
     def _animate_architecture_swap(self, previous, index):
-        """Grow the incoming sub-cards out of the shape the outgoing ones held.
+        """Run the panel's two heights from what they are to what they become.
 
-        A stacked widget swaps pages whole, so without this the new sub-cards
-        appear already at their final size and the only thing that moved is the
-        text inside them. Starting each one at its counterpart's current height
-        and running it to its own turns the swap into the boxes reshaping,
-        which is the same event the knob is describing -- so it runs for exactly
-        as long as the knob takes to cross.
+        Two things move on a flip, and they are the two the flip actually
+        changes. The stacked pages hold a different number of rows, so the
+        stack's height runs between them; and the super-twisting block folds
+        out of the shared sub-card, or back into it, above a feedforward row
+        that does not move at all.
 
-        Starting from whatever the outgoing card measures right now, rather than
-        from a remembered value, is what makes a flip interrupted halfway pick
-        up from where it was left instead of jumping.
+        Both run for exactly as long as the knob takes to cross, because the
+        knob is describing this same event. Starting from whatever each one
+        measures right now, rather than from a remembered value, is what makes
+        a flip interrupted halfway pick up from where it was left.
         """
         self._group_anim.stop()
         self._group_anim.clear()
+        shown = self._stc_selected()
         if previous == index or previous < 0:
+            # Nothing to travel between, but the stop above may have caught a
+            # flip mid-slide -- so put both parts down at their resting size
+            # rather than leaving them wherever the interruption found them.
+            self._pin_arch_page_height()
+            self._set_stc_block_shown(shown)
             return
 
-        for group, other, target in zip(self._arch_groups[index],
-                                        self._arch_groups[previous],
-                                        self._group_targets[index]):
-            start = other.height()
-            if start == target:
-                continue
-            step = QVariantAnimation(self)
-            step.setStartValue(start)
-            step.setEndValue(target)
-            step.setDuration(SLIDE_MS)
-            step.setEasingCurve(QEasingCurve.Type.OutCubic)
-            # setFixedHeight rather than a minimumHeight animation: a card
+        # Measured before anything is made visible, so an expansion that starts
+        # from a folded piece starts from zero rather than from the height it
+        # would have had.
+        starts = [0 if shutter.isHidden() else min(shutter.height(),
+                                                   shutter.maximumHeight())
+                  for shutter, _body in self._stc_shutters]
+        # Shown before they grow and hidden only once they have finished
+        # shrinking, so there is something on screen to animate either way.
+        ends = [0] * len(starts)
+        if shown:
+            self._stc_hint.setVisible(True)
+            for shutter, _body in self._stc_shutters:
+                shutter.setVisible(True)
+            ends = self._pin_stc_body_heights()
+
+        self._group_anim.addAnimation(self._height_animation(
+            self.arch_pages, self.arch_pages.height(),
+            self._page_height(index), fixed=True))
+        for (shutter, _body), start, end in zip(self._stc_shutters, starts,
+                                                ends):
+            self._group_anim.addAnimation(
+                self._height_animation(shutter, start, end))
+        self._group_anim.start()
+
+    def _height_animation(self, widget, start, end, fixed=False):
+        """One widget's height, run from ``start`` to ``end`` over a flip.
+
+        ``fixed`` pins the height at both ends instead of only capping it: the
+        stacked pages have to be held at the current page's height, while the
+        block only has to be prevented from exceeding its own.
+        """
+        step = QVariantAnimation(self)
+        step.setStartValue(int(start))
+        step.setEndValue(int(end))
+        step.setDuration(SLIDE_MS)
+        step.setEasingCurve(QEasingCurve.Type.OutCubic)
+        if fixed:
+            # setFixedHeight rather than a minimumHeight animation: a widget
             # animating upward from below its own sizeHint would snap straight
             # to it, because a minimum under the hint does not bind.
             step.valueChanged.connect(
-                lambda value, card=group: card.setFixedHeight(int(value)))
-            self._group_anim.addAnimation(step)
-
-        self._group_anim.start()
+                lambda value, w=widget: w.setFixedHeight(int(value)))
+        else:
+            step.valueChanged.connect(
+                lambda value, w=widget: w.setMaximumHeight(int(value)))
+        return step
 
     def _control_flags(self) -> int:
         """The configuration word the panel currently describes.
@@ -1229,20 +1679,22 @@ class MainWindow(QMainWindow):
         self._update_control_chips(enabled)
 
     def _assemble_columns(self):
-        """Lay the three columns out side by side, pinned to the top.
+        """Lay the four columns out side by side, pinned to the top.
 
-        The columns never wrap. They fit side by side from about 860 px, which
-        is narrower than the window is allowed to get, so the only thing a
+        Connection, then the capture settings, then the control configuration,
+        then the references those loops follow. The columns never wrap: the
+        window's minimum width is set to hold all four, so the only thing a
         wrapping mode could ever do here is stack a column the window has no
         height for and clip the one beside it.
         """
         alignment = Qt.AlignmentFlag.AlignTop
-        columns = (self.left_column, self.center_column, self.right_column)
+        columns = (self.left_column, self.center_column, self.right_column,
+                   self.reference_column)
         for column, widget in enumerate(columns):
             self.body_layout.addWidget(widget, 0, column, 1, 1, alignment)
 
         # The denser settings column receives a little more of the spare room.
-        for column, stretch in enumerate((2, 3, 2)):
+        for column, stretch in enumerate((2, 3, 2, 2)):
             self.body_layout.setColumnStretch(column, stretch)
         # Spare height goes to the empty row below, so the cards stay at the top.
         self.body_layout.setRowStretch(0, 0)
@@ -1255,6 +1707,10 @@ class MainWindow(QMainWindow):
         roughly 1100 px of window there is not enough left over for a message
         anyone can read, and a status bar that cannot show its status is a
         worse trade than one reading fewer.
+
+        A safety net rather than something the operator will see: four columns
+        of cards put the window's own minimum above this threshold, so it takes
+        a narrower body -- a card removed, a column merged -- to reach it.
         """
         mode = "wide" if self.width() >= 1100 else "compact"
         if mode == self._responsive_layout_mode:
@@ -1782,7 +2238,7 @@ class MainWindow(QMainWindow):
         a tuning nobody chose.
         """
         self._board_gains = {}
-        for register, _attr in _GAIN_FIELDS:
+        for register, _attr, _label in _GAIN_FIELDS:
             response = self._register(Op.READ, register)
             if response is None or not response.ok:
                 return False
@@ -1852,8 +2308,8 @@ class MainWindow(QMainWindow):
         the right to overwrite anybody's work.
         """
         decoupled = self._control_checks[ControlFlag.DECOUPLING].isChecked()
-        for (register, _attr), value in zip(_GAIN_FIELDS,
-                                            RECOMMENDED_GAINS[decoupled]):
+        for (register, _attr, _label), value in zip(
+                _GAIN_FIELDS, RECOMMENDED_GAINS[decoupled]):
             # The word, not the box's reading of it. _send_gain then refreshes
             # the box from what the board echoed.
             self._send_gain(register, raw=value)
@@ -1993,9 +2449,7 @@ class MainWindow(QMainWindow):
             if needs_surfaces and connected:
                 box.setToolTip(
                     "Select the cross-coupled surface on both converters "
-                    "first. The decoupling inverts the input matrix those "
-                    "surfaces define; on the plain current surfaces it would "
-                    "apply the wrong inverse.")
+                    "first: the inverse belongs to those surfaces.")
             else:
                 box.setToolTip(self._live_lock_tooltip() if blocked
                                else self._control_tooltips[flag])
@@ -2008,17 +2462,14 @@ class MainWindow(QMainWindow):
                 and not needs_decoupling)
             if not ADAPTIVE_LAW_BUILT:
                 box.setToolTip(
-                    "This firmware does not instantiate adaptive_law: the "
-                    "gains stay at the fixed values the controller was tuned "
-                    "with.")
+                    "This firmware has no adaptive_law: the gains stay at the "
+                    "values in the boxes.")
             elif needs_decoupling and connected:
                 # Named before the interlock, because an operator who has not
                 # selected the decoupling yet is not waiting on a switch.
                 box.setToolTip(
-                    "Select the diffeomorphic decoupling first. The "
-                    "adaptation constants are the published work's, sized for "
-                    "the decoupled plant: undecoupled, the gain would start "
-                    "thousands of times too high.")
+                    "Select the diffeomorphic decoupling first. Undecoupled, "
+                    "the adaptation starts thousands of times too high.")
             elif blocked:
                 box.setToolTip(self._live_lock_tooltip())
             else:
@@ -2042,13 +2493,12 @@ class MainWindow(QMainWindow):
             styles.set_checkable_style(box, self._connected() and not adapting)
             if adapting:
                 box.setToolTip(
-                    "The adaptive law is driving this gain. The value is the "
-                    "one the controller is using right now, refreshed from "
-                    "the board.")
+                    "The adaptive law is driving this gain. Read-only: the "
+                    "value is what the controller is using right now.")
             else:
                 box.setToolTip(
-                    "Super-twisting gain. Written when you finish editing; "
-                    "the box then shows what the board stored.")
+                    "Super-twisting gain.\nWritten when you leave the box, "
+                    "then shows what the board stored.")
 
     def _live_lock_tooltip(self) -> str:
         """Why a control is dead, naming the switch that has to be opened.
@@ -2059,17 +2509,15 @@ class MainWindow(QMainWindow):
         """
         if self._board_status is None:
             return ("The board has not reported its PWM switches, so this is "
-                    "held closed. Anything that changes here steps the duty "
-                    "cycle, and there is no way to tell whether a converter "
-                    "is live.")
+                    "held closed: changing it steps the duty cycle.")
         names = []
         if self._board_status & BoardStatus.PWM_SC:
             names.append("converter 1 (supercapacitor)")
         if self._board_status & BoardStatus.PWM_BAT:
             names.append("converter 2 (battery)")
         return ("Changing this steps the duty cycle, and " + " and ".join(names)
-                + (" is" if len(names) == 1 else " are") + " switching. Open "
-                "the PWM enable on the board first.")
+                + (" is" if len(names) == 1 else " are") + " switching.\n"
+                "Open the PWM enable on the board first.")
 
     def _show_board_reference(self):
         """Put the board's own value for the selected channel in the box."""
