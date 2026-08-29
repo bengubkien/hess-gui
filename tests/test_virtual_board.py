@@ -18,7 +18,6 @@ from interfaz.serial_protocol.protocol import HessSerialPort
 from interfaz.serial_protocol.virtual_port import (
     CHANNELS,
     DEFAULT_REFS,
-    VIRTUAL_BUILD_ID,
 )
 
 
@@ -44,8 +43,11 @@ def pump_responses(port, timeout=0.2):
 
 
 def test_normal_identity_and_initial_registers(virtual_port):
-    build = virtual_port.read_register(Register.BUILD_ID)
-    assert build.ok and build.value == VIRTUAL_BUILD_ID
+    # The status register is what the interface greets a board with now: any
+    # read coming back OK is what says something on the other end understands
+    # these frames at all.
+    hello = virtual_port.read_register(Register.STATUS)
+    assert hello.ok
     assert virtual_port.read_register(Register.CONFIG).value == 0
 
     for name, register in {
@@ -205,7 +207,8 @@ def test_corrupted_command_has_no_ack_and_changes_no_state(virtual_port):
     ("op", "register", "value", "status"),
     [
         (Op.READ, 0x69, 0, Status.BAD_ADDR),
-        (Op.WRITE, Register.BUILD_ID, 9, Status.READ_ONLY),
+        (Op.WRITE, Register.STATUS, 9, Status.READ_ONLY),
+        (Op.READ, 0x71, 0, Status.BAD_ADDR),   # retired build identifier
         (Op.WRITE, Register.STREAM, 8, Status.RANGE),
     ],
 )

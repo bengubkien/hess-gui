@@ -42,18 +42,10 @@ VIRTUAL_PORT_LABEL = "Virtual device"
 SAMPLE_HZ = 1000.0          # synthetic sample rate
 MAX_BURST = int(SAMPLE_HZ)  # at most 1 s of catch-up per generate()
 
-#: Build identifier the synthetic board reports. Deliberately not the firmware's
-#: own, so a trace or a log says which one answered.
-VIRTUAL_BUILD_ID = 0x00000000
-
 #: The command frame's sync byte. Named apart from protocol.SYNC (0xFF, the
 #: telemetry header) because both appear in this file and confusing them would
 #: be silent.
 SYNC_CMD = 0xAA
-
-_READ_ONLY_VALUES = {
-    Register.BUILD_ID: VIRTUAL_BUILD_ID,
-}
 
 #: The four gain registers, in the order RECOMMENDED_GAINS lists them.
 GAIN_REGISTERS = (Register.LAMBDA_SC, Register.ALPHA_SC,
@@ -271,8 +263,6 @@ class VirtualHessPort(HessSerialPort):
             if address in REFERENCE_OF:
                 self._refs[REFERENCE_OF[address]] = from_fixed(value)
                 return Status.OK, value & 0xFFFFFFFF
-            if address in _READ_ONLY_VALUES:
-                return Status.READ_ONLY, _READ_ONLY_VALUES[address]
             return Status.BAD_ADDR, 0
 
         if op == Op.READ:
@@ -288,8 +278,6 @@ class VirtualHessPort(HessSerialPort):
                 return Status.OK, self._stream_mode()
             if address in REFERENCE_OF:
                 return Status.OK, to_fixed(self._refs[REFERENCE_OF[address]]) & 0xFFFFFFFF
-            if address in _READ_ONLY_VALUES:
-                return Status.OK, _READ_ONLY_VALUES[address]
             return Status.BAD_ADDR, 0
 
         return Status.BAD_OP, 0

@@ -555,7 +555,6 @@ class MainWindow(QMainWindow):
         # now read back instead, so the gap it covered is closed by knowing
         # rather than by repeating.
         self._board_config = None      # last word the board confirmed
-        self._board_build = None       # build id, once the board has answered
         # PWM switch positions, or None while no board has ever answered. None
         # is not the same as zero: zero means both stages are open, None means
         # nobody knows, and the interlock treats those differently.
@@ -1412,10 +1411,11 @@ class MainWindow(QMainWindow):
         styles.set_status_text(self.label_status, f"Connected to: {self.port}", "success")
         self.enable_ref_signal.emit()
 
-        # Establish what is on the other end before believing anything else it
-        # says. If it does not answer this, nothing further will work and the
-        # failures downstream would be harder to read than this one.
-        if not self.sync_board_identity():
+        # Establish that there is something on the other end that understands
+        # these frames, before believing anything else it says. If it does not
+        # answer this, nothing further will work and the failures downstream
+        # would be harder to read than this one.
+        if not self.sync_board_presence():
             self._status_timer.stop()
             self._set_control_config_enabled(False)
             self._update_control_chips()
@@ -1431,11 +1431,10 @@ class MainWindow(QMainWindow):
             styles.set_status_text(
                 self.label_status,
                 "The board did not report its super-twisting gains", "error")
-        # Before anything is enabled, not after: _apply_capabilities decides
-        # what an operator may touch from this, and until it has an answer it
-        # assumes the worst and leaves the dangerous controls dead.
+        # The status word was already read by sync_board_presence, which is
+        # the same register: the greeting and the switch positions are one
+        # transaction, not two.
         self._status_failures = 0
-        self._read_board_status()
         self._status_timer.setInterval(STATUS_POLL_MS)
         self._status_timer.start()
         # Enabled, but nothing is written yet: the board keeps whatever it has
@@ -1444,12 +1443,6 @@ class MainWindow(QMainWindow):
         self._set_control_config_enabled(True)
         self._apply_capabilities()
         self._update_control_chips()
-
-        if self._board_build is not None:
-            styles.set_status_text(
-                self.label_status,
-                f"Connected to: {self.port} (build "
-                f"{self._board_build:#010x})", "success")
 
         styles.set_button_style(self.btn_disconnect, True)
         styles.set_button_style(self.btn_refresh_ports, False)
@@ -1474,7 +1467,6 @@ class MainWindow(QMainWindow):
         # Nothing is known about any board any more, which is a different thing
         # from knowing a bit is clear -- the chips have a state for each.
         self._board_config = None
-        self._board_build = None
         self._board_status = None
         self._board_gains = {}
         self._status_timer.stop()
@@ -1705,33 +1697,38 @@ class MainWindow(QMainWindow):
                 "The board did not report its loaded reference", "error")
         self._show_board_reference()
 
-    def sync_board_identity(self) -> bool:
-        """Ask the board what it is, before trusting anything else it says.
+    def sync_board_presence(self) -> bool:
+        """Check something on the other end speaks this protocol, and read it.
 
         Without this the interface cannot tell a board running an old bitstream
-        from one that speaks this protocol: both answer a write the same way,
-        which is to say not at all. Failing here is worth stopping on, because
-        every later transaction would fail in a less legible way.
+        from one that understands these frames: both answer a write the same
+        way, which is to say not at all. Failing here is worth stopping on,
+        because every later transaction would fail in a less legible way.
 
-        One read does the whole job. The build identifier is the only
-        identification register left, and what matters is not its value but
-        that it comes back OK: an answer means the board parsed a framed
-        command, checked its CRC and replied to the address asked for, which no
-        older bitstream can do by accident.
+        What matters is not the value but that a reply comes back OK: it means
+        the board found the sync byte, checked the CRC and answered the address
+        asked for, which no older bitstream does by accident. There used to be
+        a dedicated identification register for this; it held a build number
+        set by hand that nobody kept current, and a stale number misleads worse
+        than a missing register informs.
+
+        The status word does the job and is needed anyway, so the greeting and
+        the first read of the switch positions are one transaction rather than
+        two -- and the full timeout applies here, unlike the polling read.
         """
-        self._board_build = None
+        self._board_status = None
         if not self._connected():
             return False
 
-        build = self._register(Op.READ, Register.BUILD_ID)
-        if build is None or not build.ok:
+        response = self._register(Op.READ, Register.STATUS)
+        if response is None or not response.ok:
             styles.set_status_text(
                 self.label_status,
-                "The board did not identify itself: it may be running an "
-                "older bitstream", "error")
+                "The board did not answer: it may be running an older "
+                "bitstream, or nothing that speaks this protocol", "error")
             return False
 
-        self._board_build = build.value
+        self._board_status = BoardStatus(response.value & STATUS_MASK)
         return True
 
     def _read_board_gains(self) -> bool:

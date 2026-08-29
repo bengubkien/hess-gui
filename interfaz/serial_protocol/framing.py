@@ -150,18 +150,21 @@ class Register(IntEnum):
     #: way the interface can know whether a converter is live -- and it has to
     #: know, because the controls it must not let an operator change mid-flight
     #: are exactly the ones that step the duty cycle.
-    STATUS = 0x70
-
-    #: Read-only identification. The GUI reads it at connect: a reply with an
-    #: OK status is what tells it there is a board on the other end that
-    #: understands these frames at all.
     #:
-    #: It does not say which firmware features exist. The board used to answer
-    #: a protocol version here at 0x70 -- the address the status register now
-    #: uses -- and a capability word at 0x72; both are gone, so the interface
-    #: assumes what the bitstream contains rather than asking. See
-    #: :data:`ADAPTIVE_LAW_BUILT`.
-    BUILD_ID = 0x71
+    #: It is also what the interface greets the board with. There is no
+    #: identification register: the board used to answer a protocol version
+    #: here, a capability word at 0x72 and a build number at 0x71, and all
+    #: three are gone. The build number went last, because it was set by hand
+    #: and nobody kept it current -- a stale number misleads worse than a
+    #: missing register informs.
+    #:
+    #: What the interface needs at connect is not which version is on the other
+    #: end but whether anything there understands these frames, and any read
+    #: coming back OK settles that: it means the board found the sync byte,
+    #: checked the CRC and answered the address asked for, which no older
+    #: bitstream does by accident. Which features exist is assumed rather than
+    #: asked -- see :data:`ADAPTIVE_LAW_BUILT`.
+    STATUS = 0x70
 
 
 #: Bits of :attr:`Register.CONFIG` the board actually stores. The rest are

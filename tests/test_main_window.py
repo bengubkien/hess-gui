@@ -5,7 +5,6 @@ from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, BoardStatus,
 from interfaz.serial_protocol.framing import (Op, Register, Response, Status,
                                               from_gain, to_gain)
 from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
-                                                   VIRTUAL_BUILD_ID,
                                                    VIRTUAL_PORT_ID)
 
 
@@ -41,7 +40,7 @@ def connect_virtual(window, qtbot):
     # Use the button as an operator does. It also enables the acquisition-mode
     # controls through a second signal connected by MainWindow.
     window.btn_connect.click()
-    qtbot.waitUntil(lambda: window._board_build is not None, timeout=2000)
+    qtbot.waitUntil(lambda: window._board_status is not None, timeout=2000)
 
 
 def test_normal_connect_synchronizes_identity_references_and_configuration(
@@ -49,7 +48,6 @@ def test_normal_connect_synchronizes_identity_references_and_configuration(
 ):
     connect_virtual(main_window, qtbot)
 
-    assert main_window._board_build == VIRTUAL_BUILD_ID
     assert main_window._board_config == 0
     assert sorted(main_window._board_refs.values()) == pytest.approx(
         sorted(DEFAULT_REFS.values())
@@ -69,7 +67,7 @@ def test_normal_connect_synchronizes_identity_references_and_configuration(
     port = main_window.serial_object
     main_window.btn_disconnect.click()
     assert not port.is_open
-    assert main_window._board_build is None
+    assert main_window._board_status is None
     assert main_window.btn_connect.isEnabled()
 
 
@@ -306,12 +304,20 @@ class RefusingIdentityPort:
         return Response(Op.READ, Status.BAD_ADDR, address, 0)
 
 
-def test_identity_read_with_error_status_is_not_accepted(main_window):
+def test_a_board_that_refuses_the_greeting_is_not_accepted(main_window):
+    """A reply with a bad status is not an answer.
+
+    The greeting is a read of the status register, and what makes it a greeting
+    is the status coming back OK -- not that bytes came back at all. Something
+    answering every address with BAD_ADDR is not a board that speaks this
+    protocol, and letting it through would enable a whole control panel over a
+    link that cannot carry a single command.
+    """
     main_window.serial_object = RefusingIdentityPort()
 
-    assert not main_window.sync_board_identity()
-    assert main_window._board_build is None
-    assert "did not identify itself" in main_window.label_status.text()
+    assert not main_window.sync_board_presence()
+    assert main_window._board_status is None
+    assert "did not answer" in main_window.label_status.text()
 
 
 # ----------------------------------------------------------------------
@@ -391,14 +397,16 @@ def test_opening_the_switches_gives_the_controls_back(main_window, qtbot):
         ControlFlag.CROSS_SURFACE_SC]
 
 
-def test_a_board_that_does_not_report_its_switches_stays_locked(
+def test_a_board_that_will_not_answer_the_status_word_is_refused(
     main_window, qtbot, monkeypatch
 ):
-    """No answer is treated as switching, not as safe.
+    """No answer to the greeting means no connection, not a limited one.
 
-    An older bitstream answers the build identifier but not the status word.
-    Unlocking the controls that step the duty cycle because a question went
-    unanswered would defeat the point of asking it.
+    This used to be a board that identified itself but would not report its
+    switches, and the interface connected anyway with the dangerous controls
+    locked. There is no such board now: the greeting *is* the status read, so
+    refusing it refuses everything. That is the stronger outcome -- unlocking a
+    control panel over a link that cannot carry one command was never useful.
     """
     from interfaz.serial_protocol.virtual_port import VirtualHessPort
 
@@ -410,14 +418,17 @@ def test_a_board_that_does_not_report_its_switches_stays_locked(
         return original(self, op, address, value)
 
     monkeypatch.setattr(VirtualHessPort, "_apply", refuse_status)
-    connect_virtual(main_window, qtbot)
+
+    index = main_window.combo_ports.findData(VIRTUAL_PORT_ID)
+    main_window.combo_ports.setCurrentIndex(index)
+    main_window.btn_connect.click()
+    qtbot.waitUntil(lambda: "did not answer" in main_window.label_status.text(),
+                    timeout=2000)
 
     assert main_window._board_status is None
+    assert enabled_flags(main_window) == set()
     assert not main_window.arch_switch.isEnabled()
-    for flag in LOCKED_FLAGS:
-        assert not main_window._control_checks[flag].isEnabled()
-    assert "has not reported its PWM switches" in main_window._control_checks[
-        ControlFlag.CROSS_SURFACE_SC].toolTip()
+    assert not main_window._status_timer.isActive()
 
 
 def test_disconnecting_stops_the_status_poll(main_window, qtbot):
