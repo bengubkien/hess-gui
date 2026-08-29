@@ -563,6 +563,10 @@ class MainWindow(QMainWindow):
         # What the board confirmed each gain register holds, by register. Empty
         # until it answers, like _board_config.
         self._board_gains = {}
+        # Which gain set the boxes are meant to be holding, tracked so that a
+        # change of the decoupling switch can be told apart from any other
+        # click in the panel. False is the board's power-up state.
+        self._gains_follow_decoupling = False
         # What each gain box was last *shown*, after the box rounded it to the
         # decimals it displays. A register holds 1/4096 steps and the box shows
         # three decimals, so the two do not round-trip: 8100 counts displays as
@@ -738,7 +742,12 @@ class MainWindow(QMainWindow):
 
         self.btn_gain_preset = QPushButton("Load recommended", parent)
         self.btn_gain_preset.setEnabled(False)
-        self.btn_gain_preset.clicked.connect(self._load_recommended_gains)
+        # Through a lambda, not connected directly: clicked emits a bool,
+        # and PyQt would feed it to the first optional parameter -- which
+        # is `announce`, so the button would silently stop saying what it
+        # had loaded.
+        self.btn_gain_preset.clicked.connect(
+            lambda: self._load_recommended_gains())
         layout.addWidget(self.btn_gain_preset)
 
     # ------------------------------------------------------------------
@@ -1103,6 +1112,7 @@ class MainWindow(QMainWindow):
         # The chips are painted from the reply, not from the click, so this
         # runs first and the strip only moves once the board has spoken.
         self._send_control_config()
+        switched = self._sync_gains_to_mode()
         self._update_control_chips()
         self._apply_capabilities()
         self._apply_gain_ownership()
@@ -1112,6 +1122,38 @@ class MainWindow(QMainWindow):
                 "Switched off what no longer had what it needs: the "
                 "decoupling needs both cross-coupled surfaces, and the "
                 "adaptive law needs the decoupling", "error")
+        elif switched:
+            styles.set_status_text(
+                self.label_status,
+                "Decoupling {}: loaded the {} gains".format(
+                    "on" if self._gains_follow_decoupling else "off",
+                    "decoupled" if self._gains_follow_decoupling
+                    else "undecoupled"), "success")
+
+    def _sync_gains_to_mode(self) -> bool:
+        """Load the gain set the decoupling switch calls for. True if it did.
+
+        The two sets are not interchangeable and there is no single factor
+        between them, so running one in the other's mode is not a slight
+        mistuning -- it is the wrong controller. Leaving the operator to
+        remember the button meant the most likely mistake was a badly tuned
+        loop that looked correctly configured, because the switch said what
+        they intended and only the numbers said otherwise.
+
+        So the gains follow the switch, in both directions. It overwrites
+        whatever was there, hand-tuned or not; that is deliberate, and it is
+        why the recommended values are also still on a button -- reloading
+        after a tuning session is one click either way.
+
+        Only on an actual change of the switch, not on every click in the
+        panel: otherwise ticking feedforward would quietly undo a tuning.
+        """
+        decoupled = self._control_checks[ControlFlag.DECOUPLING].isChecked()
+        if decoupled == self._gains_follow_decoupling:
+            return False
+        self._gains_follow_decoupling = decoupled
+        self._load_recommended_gains(announce=False)
+        return True
 
     def _adaptive_allowed(self) -> bool:
         """Whether the adaptive law can be selected at all right now.
@@ -1469,6 +1511,7 @@ class MainWindow(QMainWindow):
         self._board_config = None
         self._board_status = None
         self._board_gains = {}
+        self._gains_follow_decoupling = False
         self._status_timer.stop()
         self._set_control_config_enabled(False)
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
@@ -1798,7 +1841,7 @@ class MainWindow(QMainWindow):
         styles.set_status_text(self.label_status, "Gain applied", "success")
         return True
 
-    def _load_recommended_gains(self):
+    def _load_recommended_gains(self, announce=True):
         """Fill the four boxes with the set that suits the current mode.
 
         A button and not a side effect of the decoupling switch. The two sets
@@ -1815,7 +1858,7 @@ class MainWindow(QMainWindow):
             # the box from what the board echoed.
             self._send_gain(register, raw=value)
 
-        if self._connected():
+        if announce and self._connected():
             styles.set_status_text(
                 self.label_status,
                 "Loaded the {} gains".format(

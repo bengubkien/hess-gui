@@ -645,3 +645,78 @@ def test_leaving_a_gain_box_alone_does_not_move_the_gain(main_window, qtbot):
 def main_window_gain_fields():
     from interfaz.main_window import _GAIN_FIELDS
     return _GAIN_FIELDS
+
+
+def test_the_gains_follow_the_decoupling_switch_both_ways(main_window, qtbot):
+    """Ticking the decoupling loads its gains, and unticking loads the others.
+
+    Overwriting whatever was there is the point, not a side effect. The two
+    sets are not interchangeable and there is no single factor between them, so
+    running one in the other's mode is not a slight mistuning -- it is the
+    wrong controller, on a panel whose switches all say the right thing.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    select_cross_surfaces(main_window)
+    port = main_window.serial_object
+
+    # Something deliberately wrong, to prove it gets replaced.
+    main_window.spin_lambda_sc.setValue(7.5)
+    main_window.spin_lambda_sc.editingFinished.emit()
+    assert port.gains[Register.LAMBDA_SC] == to_gain(7.5)
+
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+
+    wanted = RECOMMENDED_GAINS[True]
+    assert port.gains[Register.LAMBDA_SC] == wanted[0]
+    assert port.gains[Register.ALPHA_SC] == wanted[1]
+    assert port.gains[Register.LAMBDA_BAT] == wanted[2]
+    assert port.gains[Register.ALPHA_BAT] == wanted[3]
+    assert "loaded the decoupled gains" in main_window.label_status.text()
+
+    # And back the other way.
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+
+    assert port.gains[Register.LAMBDA_SC] == RECOMMENDED_GAINS[False][0]
+    assert "loaded the undecoupled gains" in main_window.label_status.text()
+
+
+def test_other_switches_do_not_disturb_a_tuning(main_window, qtbot):
+    """Only the decoupling moves the gains, and only when it changes.
+
+    If any click in the panel reloaded them, ticking feedforward would throw
+    away a tuning session -- which is the failure this whole mechanism exists
+    to prevent, arriving from the other direction.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    select_cross_surfaces(main_window)
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+
+    main_window.spin_lambda_bat.setValue(1.75)
+    main_window.spin_lambda_bat.editingFinished.emit()
+    tuned = dict(main_window.serial_object.gains)
+
+    main_window._control_checks[ControlFlag.FEEDFORWARD].click()
+    assert main_window.serial_object.gains == tuned
+
+    # And clicking a cross surface that is already on changes nothing either.
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT].click()   # off
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT].click()   # on
+    # Turning it off dropped the decoupling, which reloaded the undecoupled
+    # set; turning it back on does not re-tick the decoupling, so the gains
+    # stay where that left them rather than bouncing.
+    assert main_window.serial_object.gains[Register.LAMBDA_BAT] == (
+        RECOMMENDED_GAINS[False][2])
+
+
+def test_the_preset_button_still_says_what_it_loaded(main_window, qtbot):
+    """clicked emits a bool, and PyQt feeds it to the first optional argument.
+
+    That argument is `announce`, so connecting the slot directly turned the
+    button silent -- it still worked, it just stopped telling you which set it
+    had loaded. Worth pinning: it is invisible from the behaviour of the gains.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.btn_gain_preset.click()
+    assert "Loaded the undecoupled gains" in main_window.label_status.text()
