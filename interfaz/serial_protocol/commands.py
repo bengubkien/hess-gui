@@ -51,9 +51,6 @@ class Command(IntEnum):
     ALL = 7
 
 
-VALID_DATA_COMMANDS = {1, 2, 3, 4, 5, 6, 7}
-
-
 class ControlFlag(IntFlag):
     """Bits of register 0x00, the control configuration word.
 
@@ -188,10 +185,6 @@ class BoardStatus(IntFlag):
 #: masked off here so that a future board reporting more does not make an
 #: unknown bit look like a closed switch.
 STATUS_MASK = 0x0003
-
-
-def is_valid_command(cmd_val: int) -> bool:
-    return cmd_val in VALID_DATA_COMMANDS
 
 
 #: What each data command carries, in payload order: (display name, short
