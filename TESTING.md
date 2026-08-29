@@ -28,6 +28,12 @@ The tests cover the normal operator workflow first:
 - read the board's PWM switches from register 0x70, and lock the controls that
   step the duty cycle while a converter is switching -- including when the
   board stops answering, which counts as switching rather than as safe;
+- read and write the super-twisting gains (0x20-0x23), refuse a negative one,
+  and leave a gain alone when its box is merely tabbed through -- the register
+  steps in 1/4096 and the box shows three decimals, so the two do not
+  round-trip;
+- offer the decoupling only with both cross-coupled surfaces selected, and drop
+  it if one is taken away;
 - receive every supported telemetry mode and calibrate normal HESS values;
 - start, display, export, and stop acquisition cleanly;
 - handle fragmented serial reads without losing valid packets.

@@ -1,7 +1,9 @@
 import pytest
 
-from interfaz.serial_protocol.commands import BoardStatus, ControlFlag
-from interfaz.serial_protocol.framing import Op, Register, Response, Status
+from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, BoardStatus,
+                                               ControlFlag)
+from interfaz.serial_protocol.framing import (Op, Register, Response, Status,
+                                              from_gain)
 from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
                                                    VIRTUAL_BUILD_ID,
                                                    VIRTUAL_PORT_ID)
@@ -11,7 +13,17 @@ from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
 ADAPTIVE_FLAGS = (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
 
 #: The boxes the interlock takes away while a converter is switching.
-LOCKED_FLAGS = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
+LOCKED_FLAGS = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT,
+                ControlFlag.DECOUPLING)
+
+#: Gated on the cross-coupled surfaces being selected, not on connecting.
+DEPENDENT_FLAGS = (ControlFlag.DECOUPLING,)
+
+
+def select_cross_surfaces(window):
+    """Tick both cross-surface boxes, which is what the decoupling needs."""
+    for flag in (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT):
+        window._control_checks[flag].click()
 
 
 def enabled_flags(window):
@@ -43,8 +55,12 @@ def test_normal_connect_synchronizes_identity_references_and_configuration(
     # Every bit the firmware acts on is clickable. The adaptive pair is not:
     # ADAPTIVE_LAW_BUILT is False, matching a firmware that does not
     # instantiate the module.
+    # Every bit the firmware acts on and that is legal right now. The
+    # adaptive pair is out because ADAPTIVE_LAW_BUILT is False; the decoupling
+    # is out because it needs both cross-coupled surfaces first.
     assert enabled_flags(main_window) == (
-        set(main_window._control_checks) - set(ADAPTIVE_FLAGS))
+        set(main_window._control_checks)
+        - set(ADAPTIVE_FLAGS) - set(DEPENDENT_FLAGS))
     assert main_window.arch_switch.isEnabled()
     assert "Connected to: Virtual device" in main_window.label_status.text()
 
@@ -73,7 +89,8 @@ def test_adaptive_boxes_open_when_the_firmware_instantiates_the_law(
     monkeypatch.setattr(main_window_module, "ADAPTIVE_LAW_BUILT", True)
     connect_virtual(main_window, qtbot)
 
-    assert enabled_flags(main_window) == set(main_window._control_checks)
+    assert enabled_flags(main_window) == (
+        set(main_window._control_checks) - set(DEPENDENT_FLAGS))
     for flag in ADAPTIVE_FLAGS:
         assert main_window._control_checks[flag].toolTip() == (
             main_window._control_tooltips[flag])
@@ -366,7 +383,11 @@ def test_a_board_that_goes_quiet_locks_the_controls_again(
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
     box = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
-    assert box.isEnabled()
+    # Waited for rather than asserted outright: a poll that times out under a
+    # loaded machine is exactly the transient this test is about tolerating,
+    # and starting the clock on a bare assert would make it the flakiest test
+    # in the suite for the wrong reason.
+    qtbot.waitUntil(lambda: box.isEnabled(), timeout=5000)
 
     port = main_window.serial_object
     original = port._apply
@@ -391,3 +412,158 @@ def test_a_board_that_goes_quiet_locks_the_controls_again(
     quiet["on"] = False
     qtbot.waitUntil(lambda: box.isEnabled(), timeout=5000)
     assert main_window._status_timer.interval() == main_window_module.STATUS_POLL_MS
+
+
+# ----------------------------------------------------------------------
+# the decoupling, and the gains it needs
+# ----------------------------------------------------------------------
+def test_decoupling_needs_both_cross_surfaces(main_window, qtbot):
+    """It inverts the input matrix the cross surfaces define.
+
+    On the plain current surfaces that is not a slightly wrong gain, it is the
+    wrong inverse -- the second channel divides by a term built from k2, which
+    only the cross surface has. So the box is not offered until both surfaces
+    are selected.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    box = main_window._control_checks[ControlFlag.DECOUPLING]
+
+    assert not box.isEnabled()
+    assert "cross-coupled surface on both" in box.toolTip()
+
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
+    assert not box.isEnabled()          # one is not both
+
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT].click()
+    assert box.isEnabled()
+
+    box.click()
+    assert main_window._board_config & int(ControlFlag.DECOUPLING)
+
+
+def test_dropping_a_surface_takes_the_decoupling_with_it(main_window, qtbot):
+    """Greying the box is not enough, because a disabled box keeps its tick.
+
+    Without this the board would be left running the decoupling against a
+    current surface -- the exact combination the dependency exists to prevent,
+    reached by going through a legal state and then leaving it.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    select_cross_surfaces(main_window)
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+    assert main_window._board_config & int(ControlFlag.DECOUPLING)
+
+    main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
+
+    assert not main_window._control_checks[ControlFlag.DECOUPLING].isChecked()
+    assert not main_window._board_config & int(ControlFlag.DECOUPLING)
+    assert not main_window.serial_object.control_config & int(
+        ControlFlag.DECOUPLING)
+    assert "needs both cross-coupled" in main_window.label_status.text()
+
+
+def test_gains_come_from_the_board_and_go_back_to_it(main_window, qtbot):
+    """The boxes open showing the board's values, not this window's defaults.
+
+    A gain outlives a session. An interface that opened with its own numbers
+    showing would be stating a tuning nobody chose.
+    """
+    connect_virtual(main_window, qtbot)
+
+    assert main_window.spin_lambda_sc.value() == pytest.approx(0.5)
+    assert main_window.spin_alpha_sc.value() == pytest.approx(10.0)
+
+    main_window.spin_lambda_bat.setValue(1.25)
+    main_window.spin_lambda_bat.editingFinished.emit()
+
+    assert main_window._board_gains[Register.LAMBDA_BAT] == 1.25 * 4096
+    assert main_window.serial_object.gains[Register.LAMBDA_BAT] == 1.25 * 4096
+    # And the others were left alone.
+    assert main_window.serial_object.gains[Register.LAMBDA_SC] == 0.5 * 4096
+
+
+def test_a_negative_gain_is_refused_and_the_box_shows_what_survived(
+    main_window, qtbot
+):
+    """The board rejects it; the box has to stop claiming the rejected value.
+
+    Both gains are positive by construction in the super-twisting law, so a
+    negative one is not a worse controller but one that pushes away from the
+    surface. The spin box will not produce one -- its floor is zero -- so this
+    goes at the register directly, which is what a stale interface or a script
+    would do.
+    """
+    connect_virtual(main_window, qtbot)
+    port = main_window.serial_object
+
+    response = port.write_register(Register.ALPHA_SC, 0xFFFFF800)
+
+    assert response.status == Status.RANGE
+    assert port.gains[Register.ALPHA_SC] == 0.5 * 4096 * 20   # 10.0, unchanged
+
+
+def test_the_preset_button_loads_the_set_that_matches_the_mode(
+    main_window, qtbot
+):
+    """Two sets, and no single factor between them, so somebody has to choose.
+
+    The button is that choice made explicit. It is not wired to the decoupling
+    switch, because toggling that to compare would then silently throw away
+    whatever had been tuned.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+
+    # Undecoupled: the set the board already powers up with.
+    main_window.spin_lambda_sc.setValue(7.5)
+    main_window.spin_lambda_sc.editingFinished.emit()
+    main_window.btn_gain_preset.click()
+
+    assert main_window.spin_lambda_sc.value() == pytest.approx(0.5)
+    assert main_window.serial_object.gains[Register.LAMBDA_SC] == 0x800
+    assert "undecoupled" in main_window.label_status.text()
+
+    # Decoupled: the published set, and the board gets it bit for bit.
+    select_cross_surfaces(main_window)
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+    main_window.btn_gain_preset.click()
+
+    wanted = RECOMMENDED_GAINS[True]
+    assert main_window.serial_object.gains[Register.LAMBDA_SC] == wanted[0]
+    assert main_window.serial_object.gains[Register.ALPHA_SC] == wanted[1]
+    assert main_window.serial_object.gains[Register.LAMBDA_BAT] == wanted[2]
+    assert main_window.serial_object.gains[Register.ALPHA_BAT] == wanted[3]
+    assert main_window.spin_alpha_sc.value() == pytest.approx(
+        from_gain(wanted[1]), abs=1e-3)
+    assert "decoupled" in main_window.label_status.text()
+
+
+def test_leaving_a_gain_box_alone_does_not_move_the_gain(main_window, qtbot):
+    """A register step is 1/4096; the box shows three decimals. They do not
+    round-trip.
+
+    8100 counts displays as 1.978, and reading 1.978 back gives 8102. Without
+    care, tabbing through the panel would walk every gain a couple of counts
+    each time -- silently, and only visibly after enough passes to matter.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.btn_gain_preset.click()          # undecoupled set
+    select_cross_surfaces(main_window)
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+    main_window.btn_gain_preset.click()          # decoupled set: awkward values
+
+    before = dict(main_window.serial_object.gains)
+    assert before[Register.LAMBDA_SC] == RECOMMENDED_GAINS[True][0]
+
+    # Focus in and out of every box, touching nothing.
+    for _register, attr in main_window_gain_fields():
+        getattr(main_window, attr).editingFinished.emit()
+
+    assert main_window.serial_object.gains == before
+
+
+def main_window_gain_fields():
+    from interfaz.main_window import _GAIN_FIELDS
+    return _GAIN_FIELDS

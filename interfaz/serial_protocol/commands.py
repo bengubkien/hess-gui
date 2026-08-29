@@ -139,6 +139,22 @@ class ControlFlag(IntFlag):
     CROSS_SURFACE_SC = 1 << 8
     CROSS_SURFACE_BAT = 1 << 9
 
+    #: Diffeomorphic decoupling: the super-twisting output is read as the
+    #: control action of the published work and turned into a duty cycle by
+    #: inverting the plant's input matrix, instead of being used as a duty
+    #: cycle directly. What it buys is a loop gain that no longer depends on
+    #: the operating point.
+    #:
+    #: Only correct with both cross-coupled surfaces set. The inverse it
+    #: applies is the one belonging to those surfaces -- its second channel
+    #: divides by a term containing k2, which exists only in the cross surface.
+    #: On the plain current surfaces the input gain is a different quantity
+    #: entirely, so this would apply the wrong inverse. The interface will not
+    #: let the two be selected together.
+    #:
+    #: It also needs its own gains. See :data:`RECOMMENDED_GAINS`.
+    DECOUPLING = 1 << 10
+
 
 class BoardStatus(IntFlag):
     """Bits of register 0x70, the board's read-only state word.
@@ -207,3 +223,29 @@ def get_data_names(command: int) -> list[str]:
 def get_short_names(command: int) -> list[str]:
     """Short column labels for the same signals, for tabular output."""
     return [short for _, short in _SIGNALS.get(command, ())]
+
+
+#: Gain sets that are known to work, by whether the decoupling is engaged.
+#:
+#: Each is (lambda converter 1, alpha converter 1, lambda converter 2, alpha
+#: converter 2), in engineering units.
+#:
+#: The two are not interchangeable and there is no single factor between them
+#: -- the ratio came out 0.71 on one channel and 1.35 on the other -- so the
+#: firmware cannot rescale one set into the other and somebody has to choose.
+#: That is what the interface offers them for.
+#:
+#: Both come from simulation, and they are starting points rather than
+#: tunings. The decoupled set is the published work's, divided by the 2^shift
+#: the decoupling normalises with; it holds the bus to 47.94 V against a 48 V
+#: reference. The other comes from a gain sweep against a single operating
+#: point on a simplified plant -- it is the weaker of the two claims, and the
+#: reason this is a button an operator presses rather than something that
+#: happens on its own.
+#: Held as the raw register words rather than as engineering units, so that
+#: what gets written is bit-for-bit the constant the firmware documents. Going
+#: through a float and back rounds some of them off by one count.
+RECOMMENDED_GAINS = {
+    False: (0x00000800, 0x0000A000, 0x00000800, 0x0000A000),
+    True:  (0x0001FA4,  0x00278D0,  0x0000A60,  0x00067C2),
+}

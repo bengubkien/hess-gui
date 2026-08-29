@@ -58,6 +58,12 @@ RESPONSE_PAYLOAD_LEN = 10
 #: Fixed-point scale shared with the firmware: Q12.20.
 FIXED_SCALE = 1 << 20
 
+#: The super-twisting gains use a different one. ``stc.v`` declares alpha and
+#: lambda as sfix32_En12, not En20 like everything else: a gain needs range
+#: rather than resolution -- the published alpha is about 40 and the decoupled
+#: lambda about 2, while a current reference never leaves single digits.
+GAIN_SCALE = 1 << 12
+
 
 class Op(IntEnum):
     """What a frame asks the board to do."""
@@ -108,6 +114,21 @@ class Register(IntEnum):
     I_BAT_REF = 0x11
     V_SC_REF = 0x12
     V_BUS_REF = 0x13
+
+    #: Super-twisting gains, converter 1 then converter 2, in Q20.12 (see
+    #: :data:`GAIN_SCALE`). They were compile-time parameters of
+    #: ``control_subsystem`` until the board gained these registers, which meant
+    #: every value cost a full rebuild.
+    #:
+    #: The board refuses a negative gain with ``RANGE``. Both are positive by
+    #: construction in the super-twisting law, and a sign error does not give a
+    #: worse controller -- it gives one that pushes away from the surface.
+    #: There is no upper limit: a huge gain saturates the duty cycle, which is
+    #: visible immediately and breaks nothing.
+    LAMBDA_SC = 0x20
+    ALPHA_SC = 0x21
+    LAMBDA_BAT = 0x22
+    ALPHA_BAT = 0x23
 
     #: Read-only board state: which power stages are switching. See
     #: :class:`~interfaz.serial_protocol.commands.BoardStatus` for the bits.
@@ -209,6 +230,26 @@ def to_fixed(value: float) -> int:
     """
     raw = int(value * FIXED_SCALE)
     return max(min(raw, (1 << 31) - 1), -(1 << 31))
+
+
+def to_gain(value: float) -> int:
+    """Engineering units -> the Q20.12 word a gain register holds.
+
+    Rounds rather than truncating, unlike :func:`to_fixed`. A reference is a
+    physical quantity where losing the last count means nothing; a gain is
+    typed by an operator, and 2.0 arriving as 1.99976 because the float landed
+    a hair low is the kind of difference that shows up later as a mystery.
+
+    Clamped at zero: the board refuses negatives, and sending one to be told so
+    is a round trip that teaches nobody anything.
+    """
+    raw = round(value * GAIN_SCALE)
+    return max(min(raw, (1 << 31) - 1), 0)
+
+
+def from_gain(raw: int) -> float:
+    """Inverse of :func:`to_gain`. Unsigned: the board refuses negatives."""
+    return raw / GAIN_SCALE
 
 
 def from_fixed(raw: int) -> float:

@@ -4,8 +4,9 @@ import platform
 from PyQt6 import uic
 from PyQt6.QtCore import (QEasingCurve, QParallelAnimationGroup, QSize, Qt,
                           QVariantAnimation)
-from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QFrame,
-                             QHBoxLayout, QLabel, QMainWindow, QSizePolicy,
+from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox,
+                             QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout,
+                             QLabel, QMainWindow, QPushButton, QSizePolicy,
                              QStackedWidget, QVBoxLayout, QWidget)
 from PyQt6.QtCore import pyqtSignal, QTimer
 
@@ -13,13 +14,13 @@ from interfaz.serial_protocol.protocol import HessSerialPort
 from interfaz.serial_protocol.ports import available_ports
 from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
                                                    VIRTUAL_PORT_LABEL)
-from interfaz.serial_protocol.commands import (STATUS_MASK, BoardStatus,
-                                               Command, ControlFlag,
-                                               get_data_names,
+from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, STATUS_MASK,
+                                               BoardStatus, Command,
+                                               ControlFlag, get_data_names,
                                                get_short_names)
 from interfaz.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
                                               Op, Register, from_fixed,
-                                              to_fixed)
+                                              from_gain, to_fixed, to_gain)
 from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
 from interfaz.acquisition.streaming_worker import StreamingWorker
 from interfaz.plotting.plot_manager import PlotManager
@@ -51,9 +52,11 @@ _SIGNAL_LABELS = {
 #: regulates the bus. Converter 2 is the battery side: i_bat inside, the
 #: supercapacitor voltage outside. See boost-fw control_subsystem.v.
 #:
-#: Each entry is (caption, signal path, rows), and each row is
+#: Each entry is (caption, signal path, rows, extras), and each row is
 #: (attribute, flag, checkbox text, status-bar chip, tooltip). An empty signal
-#: path leaves the caption on its own.
+#: path leaves the caption on its own. ``extras`` names a block of controls
+#: that are not checkboxes and is None for almost every group; see
+#: :meth:`MainWindow._build_control_group`.
 #:
 #: Both cascade bits carry the same label: inside a sub-card that already names
 #: its converter, "Outer voltage loop" says everything the longer name did. The
@@ -68,13 +71,13 @@ _PI_GROUPS = (
          "Voltage gain scheduling", "GS-1",
          "Bus voltage loop only: the supercapacitor voltage PI is a "
          "fixed-gain module and ignores this bit."),
-    )),
+    ), None),
     ("Converter 2 · Battery", "v_sc → i_bat", (
         ("check_cascade_vsc", ControlFlag.CASCADE_VSC,
          "Outer voltage loop", "PI_V-2",
          "Closed: the supercapacitor voltage PI sets the battery current "
          "reference.\nOpen: that current follows the reference loaded here."),
-    )),
+    ), None),
 )
 
 #: The same two converters under the super-twisting architecture.
@@ -101,7 +104,7 @@ _STC_GROUPS = (
          "Closed: λ and α follow the adaptation law, rising while |s| is "
          "outside the detector tube and falling inside it.\nOpen: the gains "
          "hold the fixed values the controller was tuned with."),
-    )),
+    ), None),
     ("Converter 2 · Battery", "s → d_2", (
         ("check_cross_bat", ControlFlag.CROSS_SURFACE_BAT,
          "Cross-coupled surface", "XS-2",
@@ -114,7 +117,21 @@ _STC_GROUPS = (
          "Closed: λ and α follow the adaptation law, rising while |s| is "
          "outside the detector tube and falling inside it.\nOpen: the gains "
          "hold the fixed values the controller was tuned with."),
-    )),
+    ), None),
+    # A third sub-card the PI page has no counterpart for. The decoupling acts
+    # on both converters at once -- it inverts one 2x2 input matrix -- so it
+    # cannot sit in either converter's card, and the gains are gathered beside
+    # it because which set is right depends on it.
+    ("Both converters", "w → u", (
+        ("check_decoupling", ControlFlag.DECOUPLING,
+         "Diffeomorphic decoupling", "DEC",
+         "Closed: the controller output is read as the published work's "
+         "control action and turned into a duty cycle by inverting the "
+         "plant's input matrix, so the loop gain stops depending on the "
+         "operating point.\nOpen: the output is the duty cycle directly.\n\n"
+         "Needs both cross-coupled surfaces: the inverse it applies belongs to "
+         "those surfaces, and is the wrong one for the plain current ones."),
+    ), "gains"),
 )
 
 #: Bits that survive the architecture switch, in a sub-card of their own below
@@ -128,7 +145,7 @@ _SHARED_GROUPS = (
          "Feedforward", "FF",
          "Adds the feedforward term to both duty cycles. Applies to whichever "
          "architecture is selected: it is summed in after the controller."),
-    )),
+    ), None),
 )
 
 #: The architectures the switch chooses between, in track order: index 0 is the
@@ -158,14 +175,32 @@ _ARCHITECTURES = (
 #: as well, and adding either here is one line -- but they have always been
 #: changed live on this bench, and locking a control an operator relies on is
 #: its own kind of hazard. These two are the ones the interlock was asked for.
-_LIVE_LOCKED = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
+_LIVE_LOCKED = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT,
+                ControlFlag.DECOUPLING)
+
+#: The four gain registers, in the order RECOMMENDED_GAINS lists them, and the
+#: attribute each spin box is reachable under.
+_GAIN_FIELDS = (
+    (Register.LAMBDA_SC, 'spin_lambda_sc'),
+    (Register.ALPHA_SC, 'spin_alpha_sc'),
+    (Register.LAMBDA_BAT, 'spin_lambda_bat'),
+    (Register.ALPHA_BAT, 'spin_alpha_bat'),
+)
+
+#: What a gain box will accept. The lower bound is zero because the board
+#: refuses negatives; the upper one is a long way above anything sensible and
+#: exists only so the box cannot be made to overflow the register. A gain far
+#: too large saturates the duty cycle, which is visible in a second and breaks
+#: nothing, so there is no case for a tighter limit invented here.
+_GAIN_MAX = 9999.0
 
 #: How often to ask the board for its switch positions, in milliseconds.
 #:
-#: The thing being watched is a finger on a toggle, so a quarter of a second is
-#: already faster than the event. The cost is nine bytes out and twelve back,
-#: which next to a telemetry stream running at 50 packets a second is nothing.
-STATUS_POLL_MS = 250
+#: The thing being watched is a finger on a toggle, so twice a second is
+#: already far faster than the event. The cost is nine bytes out and twelve
+#: back, which next to a telemetry stream running at 50 packets a second is
+#: nothing.
+STATUS_POLL_MS = 500
 
 #: The interval after the board has stopped answering.
 #:
@@ -177,25 +212,34 @@ STATUS_POLL_MS = 250
 #: nothing to learn from a board that is not talking.
 STATUS_POLL_QUIET_MS = 1000
 
-#: How long to wait for the status reply, in seconds. A board that is answering
-#: at all answers this in about a millisecond; the rest is margin. Much shorter
-#: than the default transact timeout, because this call runs on the GUI thread
-#: several times a second and every millisecond of it is a millisecond the
-#: window is not repainting.
-STATUS_POLL_TIMEOUT = 0.05
+#: How long to wait for the status reply, in seconds.
+#:
+#: The reply itself is 21 bytes, about 230 us on the wire. What sets this is
+#: not the wire: the USB serial adapter holds each transaction between 1 and 16
+#: ms (see BYTE_TIMEOUT in uart_rx_decoder.v), so a round trip can legitimately
+#: take some 32 ms with nothing wrong. 50 ms looked generous against the wire
+#: time and was in fact under two adapter buffers of margin -- three slow round
+#: trips in a row would have locked the panel against a board that was
+#: answering perfectly.
+#:
+#: Still much shorter than the default transact timeout, because this runs on
+#: the GUI thread and every millisecond of it is one the window is not
+#: repainting.
+STATUS_POLL_TIMEOUT = 0.15
 
 #: Consecutive failed polls before the switch positions are called unknown --
 #: which locks the controls again, the same as a board that never answered.
 #:
 #: Not one: a single dropped reply is a dropped reply, and greying half the
 #: panel every time one goes missing would teach an operator to ignore the
-#: interlock. Three quarters of a second of silence is a link that is gone.
+#: interlock. Two and a half seconds of silence is a link that is gone.
 STATUS_POLL_FAILURES = 3
 
 
 def _flags_of(groups) -> tuple:
     """Every configuration bit a set of groups owns, flattened."""
-    return tuple(row[1] for _caption, _path, rows in groups for row in rows)
+    return tuple(row[1] for _caption, _path, rows, _extras in groups
+                 for row in rows)
 
 
 def _architecture_tooltip() -> str:
@@ -458,8 +502,9 @@ class MainWindow(QMainWindow):
             page_layout.setContentsMargins(0, 0, 0, 0)
             page_layout.setSpacing(8)
             built = []
-            for caption, path, rows in groups:
-                group = self._build_control_group(page, caption, path, rows)
+            for caption, path, rows, extras in groups:
+                group = self._build_control_group(page, caption, path, rows,
+                                                  extras)
                 page_layout.addWidget(group)
                 built.append(group)
             self._arch_groups.append(built)
@@ -471,9 +516,10 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(self.arch_pages)
 
         # Bits that outlive the choice, below the swapping region.
-        for caption, path, rows in _SHARED_GROUPS:
+        for caption, path, rows, extras in _SHARED_GROUPS:
             card_layout.addWidget(self._build_control_group(card, caption,
-                                                            path, rows))
+                                                            path, rows,
+                                                            extras))
         self._shared_flags = _flags_of(_SHARED_GROUPS)
 
         # Holds the per-sub-card height animations of one flip, so that a
@@ -505,6 +551,17 @@ class MainWindow(QMainWindow):
         # nobody knows, and the interlock treats those differently.
         self._board_status = None
         self._status_failures = 0      # consecutive polls with no reply
+        # What the board confirmed each gain register holds, by register. Empty
+        # until it answers, like _board_config.
+        self._board_gains = {}
+        # What each gain box was last *shown*, after the box rounded it to the
+        # decimals it displays. A register holds 1/4096 steps and the box shows
+        # three decimals, so the two do not round-trip: 8100 counts displays as
+        # 1.978, and reading 1.978 back gives 8102. Comparing against what was
+        # displayed rather than against the register is what stops merely
+        # tabbing through a box from walking the gain a couple of counts every
+        # time.
+        self._gain_shown = {}
         self._worker_error = None      # why the last capture stopped, if it failed
 
     def _pin_control_panel_geometry(self):
@@ -559,7 +616,8 @@ class MainWindow(QMainWindow):
         # than asked: the port is opened further down __init__.
         self._update_control_chips(False)
 
-    def _build_control_group(self, parent, caption, path, rows) -> QFrame:
+    def _build_control_group(self, parent, caption, path, rows,
+                             extras=None) -> QFrame:
         """One converter's worth of control bits, as a sub-card.
 
         The caption names the converter and the hint beside it names the
@@ -608,9 +666,71 @@ class MainWindow(QMainWindow):
             self._control_checks[flag] = box
             self._control_tooltips[flag] = tip
             box.toggled.connect(self._on_control_config_changed)
+
+        if extras == 'gains':
+            self._build_gain_controls(group, group_layout)
+
         group_layout.addStretch(1)
 
         return group
+
+    def _build_gain_controls(self, parent, layout):
+        """The four super-twisting gains, and the button that fills them in.
+
+        They live beside the decoupling switch rather than in each converter's
+        own card because which set of numbers is right is decided by that
+        switch, and a tuning split across two cards would hide that.
+
+        Written on editingFinished rather than behind a button of their own:
+        four values would mean four buttons or one that writes all four, and
+        the board echoes what it stored, so the box shows the truth either way.
+        """
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+
+        for column, symbol in ((1, "\u03bb"), (2, "\u03b1")):
+            head = QLabel(symbol, parent)
+            head.setProperty("role", "captionHint")
+            head.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._control_captions.append(head)
+            grid.addWidget(head, 0, column)
+
+        self._gain_boxes = {}
+        for index, (register, attr) in enumerate(_GAIN_FIELDS):
+            row = 1 + index // 2
+            column = 1 + index % 2
+            if column == 1:
+                tag = QLabel("Conv. %d" % row, parent)
+                tag.setProperty("role", "captionHint")
+                self._control_captions.append(tag)
+                grid.addWidget(tag, row, 0)
+
+            box = QDoubleSpinBox(parent)
+            box.setObjectName(attr)
+            box.setDecimals(3)
+            box.setRange(0.0, _GAIN_MAX)
+            box.setSingleStep(0.1)
+            box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            box.setToolTip(
+                "Super-twisting gain, converter %d. Written when you finish "
+                "editing; the box then shows what the board stored." % row)
+            box.setEnabled(False)
+            # Bound at construction so the slot knows which register it owns
+            # without having to work it out from the sender.
+            box.editingFinished.connect(
+                lambda reg=register: self._send_gain(reg))
+            grid.addWidget(box, row, column)
+            setattr(self, attr, box)
+            self._gain_boxes[register] = box
+
+        layout.addLayout(grid)
+
+        self.btn_gain_preset = QPushButton("Load recommended", parent)
+        self.btn_gain_preset.setEnabled(False)
+        self.btn_gain_preset.clicked.connect(self._load_recommended_gains)
+        layout.addWidget(self.btn_gain_preset)
 
     # ------------------------------------------------------------------
     # status bar
@@ -695,8 +815,8 @@ class MainWindow(QMainWindow):
         for _name, _flag, groups, _tip in _ARCHITECTURES:
             self._arch_chips.append(
                 [self._build_chip(chip_layout, caption, row)
-                 for caption, _path, rows in groups for row in rows])
-        for caption, _path, rows in _SHARED_GROUPS:
+                 for caption, _path, rows, _x in groups for row in rows])
+        for caption, _path, rows, _extras in _SHARED_GROUPS:
             for row in rows:
                 self._build_chip(chip_layout, caption, row)
 
@@ -970,14 +1090,55 @@ class MainWindow(QMainWindow):
             self._update_control_chips()
             styles.set_status_text(self.label_status, "Serial not connected", "error")
             return
+        dropped = self._enforce_decoupling_dependency()
         # The chips are painted from the reply, not from the click, so this
         # runs first and the strip only moves once the board has spoken.
         self._send_control_config()
         self._update_control_chips()
+        self._apply_capabilities()
+        if dropped:
+            styles.set_status_text(
+                self.label_status,
+                "Decoupling switched off: it needs both cross-coupled "
+                "surfaces", "error")
+
+    def _decoupling_allowed(self) -> bool:
+        """Whether the decoupling can be selected at all right now.
+
+        It inverts the input matrix belonging to the cross-coupled surfaces --
+        its second channel divides by a term built from k2, which exists only
+        in that surface. On the plain current surfaces the input gain is a
+        different quantity, so the decoupling would be applying the wrong
+        inverse rather than a slightly mistuned one.
+        """
+        return all(self._control_checks[flag].isChecked()
+                   for flag in (ControlFlag.CROSS_SURFACE_SC,
+                                ControlFlag.CROSS_SURFACE_BAT))
+
+    def _enforce_decoupling_dependency(self) -> bool:
+        """Clear the decoupling if its surfaces went away. True if it did.
+
+        Greying the box is not enough on its own: a disabled box keeps its tick,
+        and turning a cross surface off with the decoupling already on would
+        otherwise send the board a combination that is simply wrong.
+
+        Signals are blocked so this does not re-enter through the toggled
+        handler; the caller is about to send the word anyway.
+        """
+        box = self._control_checks[ControlFlag.DECOUPLING]
+        if box.isChecked() and not self._decoupling_allowed():
+            box.blockSignals(True)
+            box.setChecked(False)
+            box.blockSignals(False)
+            return True
+        return False
 
     def _set_control_config_enabled(self, enabled: bool):
         for box in self._control_checks.values():
             styles.set_checkable_style(box, enabled)
+        for box in self._gain_boxes.values():
+            styles.set_checkable_style(box, enabled)
+        styles.set_button_style(self.btn_gain_preset, enabled)
         for label in self._control_captions:
             styles.set_label_style(label, enabled)
         styles.set_label_style(self.label_control, enabled, is_title=True)
@@ -1227,6 +1388,10 @@ class MainWindow(QMainWindow):
         # value box nor the status chips ever show a number nobody confirmed.
         self.sync_board_references()
         self._read_control_config()
+        if not self._read_board_gains():
+            styles.set_status_text(
+                self.label_status,
+                "The board did not report its super-twisting gains", "error")
         # Before anything is enabled, not after: _apply_capabilities decides
         # what an operator may touch from this, and until it has an answer it
         # assumes the worst and leaves the dangerous controls dead.
@@ -1272,6 +1437,7 @@ class MainWindow(QMainWindow):
         self._board_config = None
         self._board_build = None
         self._board_status = None
+        self._board_gains = {}
         self._status_timer.stop()
         self._set_control_config_enabled(False)
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
@@ -1529,6 +1695,96 @@ class MainWindow(QMainWindow):
         self._board_build = build.value
         return True
 
+    def _read_board_gains(self) -> bool:
+        """Read all four gains and put them in the boxes. True if it answered.
+
+        The board's values, not this window's: the gains outlive a session, so
+        an interface that opened with its own defaults showing would be stating
+        a tuning nobody chose.
+        """
+        self._board_gains = {}
+        for register, _attr in _GAIN_FIELDS:
+            response = self._register(Op.READ, register)
+            if response is None or not response.ok:
+                return False
+            self._board_gains[register] = response.value
+            self._show_gain(register)
+        return True
+
+    def _show_gain(self, register):
+        """Put the board's word for one gain in its box, without writing back.
+
+        Records what the box ended up showing, which is not what it was given:
+        the box rounds to the decimals it displays. See ``_gain_shown``.
+        """
+        box = self._gain_boxes[register]
+        box.blockSignals(True)
+        box.setValue(from_gain(self._board_gains[register]))
+        box.blockSignals(False)
+        self._gain_shown[register] = box.value()
+
+    def _send_gain(self, register, raw=None) -> bool:
+        """Write one gain to its register and show what the board kept.
+
+        ``raw`` writes an exact register word instead of whatever the box shows.
+        The recommended sets are held as the firmware's own constants, and
+        putting one through a three-decimal box on the way out would land a
+        couple of counts off the value it is supposed to be.
+        """
+        if not self._connected():
+            return False
+
+        box = self._gain_boxes[register]
+        if raw is None:
+            if box.value() == self._gain_shown.get(register):
+                # editingFinished also fires on focus loss, so most of these
+                # are a box being left alone rather than a value being changed.
+                # Compared against what was shown, not against the register:
+                # the two do not round-trip.
+                return True
+            wanted = to_gain(box.value())
+        else:
+            wanted = raw
+
+        response = self._register(Op.WRITE, register, wanted)
+        if response is None:
+            styles.set_status_text(
+                self.label_status, "No reply from board: gain not applied",
+                "error")
+            return False
+
+        self._board_gains[register] = response.value
+        self._show_gain(register)
+        if not response.ok:
+            styles.set_status_text(
+                self.label_status, f"Gain {response.describe()}", "error")
+            return False
+        styles.set_status_text(self.label_status, "Gain applied", "success")
+        return True
+
+    def _load_recommended_gains(self):
+        """Fill the four boxes with the set that suits the current mode.
+
+        A button and not a side effect of the decoupling switch. The two sets
+        are not interchangeable, so something has to offer them -- but doing it
+        automatically would throw away a tuning every time somebody toggled the
+        switch to compare, and the undecoupled numbers are a starting point
+        from one operating point in simulation, not a result that has earned
+        the right to overwrite anybody's work.
+        """
+        decoupled = self._control_checks[ControlFlag.DECOUPLING].isChecked()
+        for (register, _attr), value in zip(_GAIN_FIELDS,
+                                            RECOMMENDED_GAINS[decoupled]):
+            # The word, not the box's reading of it. _send_gain then refreshes
+            # the box from what the board echoed.
+            self._send_gain(register, raw=value)
+
+        if self._connected():
+            styles.set_status_text(
+                self.label_status,
+                "Loaded the {} gains".format(
+                    "decoupled" if decoupled else "undecoupled"), "success")
+
     def _read_board_status(self) -> bool:
         """Ask the board which power stages are switching. True if it said.
 
@@ -1560,12 +1816,16 @@ class MainWindow(QMainWindow):
             self._status_timer.setInterval(STATUS_POLL_MS)
         else:
             self._status_failures += 1
+            # Back off on the first miss, not on the third. How long to wait
+            # before calling the switches unknown and how often to keep asking
+            # are separate questions: the first is about safety, the second is
+            # about how much of the GUI thread a silent board gets to hold.
+            self._status_timer.setInterval(STATUS_POLL_QUIET_MS)
             if self._status_failures >= STATUS_POLL_FAILURES:
                 # The board has stopped answering, so nobody knows where its
                 # switches are any more. Saying so locks the controls again,
                 # which is the same answer a board that never spoke gets.
                 self._board_status = None
-                self._status_timer.setInterval(STATUS_POLL_QUIET_MS)
 
         if self._board_status != before:
             self._apply_capabilities()
@@ -1621,9 +1881,22 @@ class MainWindow(QMainWindow):
 
         for flag in _LIVE_LOCKED:
             box = self._control_checks[flag]
-            styles.set_checkable_style(box, connected and not live)
-            box.setToolTip(self._live_lock_tooltip() if blocked
-                           else self._control_tooltips[flag])
+            # The decoupling has a second condition of its own, and it is the
+            # one worth naming: an operator who has not selected the surfaces
+            # yet is not waiting on a switch they need to open.
+            needs_surfaces = (flag == ControlFlag.DECOUPLING
+                              and not self._decoupling_allowed())
+            styles.set_checkable_style(
+                box, connected and not live and not needs_surfaces)
+            if needs_surfaces and connected:
+                box.setToolTip(
+                    "Select the cross-coupled surface on both converters "
+                    "first. The decoupling inverts the input matrix those "
+                    "surfaces define; on the plain current surfaces it would "
+                    "apply the wrong inverse.")
+            else:
+                box.setToolTip(self._live_lock_tooltip() if blocked
+                               else self._control_tooltips[flag])
 
         for flag in (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT):
             box = self._control_checks[flag]

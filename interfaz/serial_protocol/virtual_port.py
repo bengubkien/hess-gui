@@ -25,7 +25,8 @@ import time
 from serial import Serial
 
 from interfaz.calibration import to_counts
-from interfaz.serial_protocol.commands import (STATUS_MASK, BoardStatus,
+from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS,
+                                               STATUS_MASK, BoardStatus,
                                                Command)
 from interfaz.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
                                               REFERENCE_REGISTERS, Op,
@@ -53,6 +54,10 @@ SYNC_CMD = 0xAA
 _READ_ONLY_VALUES = {
     Register.BUILD_ID: VIRTUAL_BUILD_ID,
 }
+
+#: The four gain registers, in the order RECOMMENDED_GAINS lists them.
+GAIN_REGISTERS = (Register.LAMBDA_SC, Register.ALPHA_SC,
+                  Register.LAMBDA_BAT, Register.ALPHA_BAT)
 
 #: Signal order per data command. Must match calibration.CALIBRATION_MAP,
 #: which is indexed by the signal position within the packet.
@@ -140,6 +145,9 @@ class VirtualHessPort(HessSerialPort):
         #: energise the synthetic converters and watch the interface lock the
         #: controls that must not change while they switch.
         self.pwm_enable = BoardStatus(0)
+        #: Registers 0x20-0x23. Power-up is the undecoupled set, matching the
+        #: firmware's reset values.
+        self.gains = dict(zip(GAIN_REGISTERS, RECOMMENDED_GAINS[False]))
 
         self.is_open = True
 
@@ -229,6 +237,13 @@ class VirtualHessPort(HessSerialPort):
                 # and letting the host set them would let the interface unlock
                 # its own interlock.
                 return Status.READ_ONLY, int(self.pwm_enable) & STATUS_MASK
+            if address in GAIN_REGISTERS:
+                if value & 0x80000000:
+                    # Negative. Both gains are positive by construction, and a
+                    # sign error gives a controller that pushes the wrong way.
+                    return Status.RANGE, self.gains[address]
+                self.gains[address] = value
+                return Status.OK, value
             if address == Register.CONFIG:
                 self.control_config = value & CONFIG_MASK
                 return Status.OK, self.control_config
@@ -247,6 +262,8 @@ class VirtualHessPort(HessSerialPort):
         if op == Op.READ:
             if address == Register.STATUS:
                 return Status.OK, int(self.pwm_enable) & STATUS_MASK
+            if address in GAIN_REGISTERS:
+                return Status.OK, self.gains[address]
             if address == Register.CONFIG:
                 return Status.OK, self.control_config
             if address == Register.STREAM:
