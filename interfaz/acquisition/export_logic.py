@@ -3,6 +3,13 @@
 This module deliberately has no Qt or serial dependencies.  Trigger behavior
 and column selection can therefore be verified on development machines that do
 not have the GUI runtime installed.
+
+``interpolated_timestamps`` used to live here: it spread a batch of samples
+over the wall-clock interval in which the host happened to read them. That was
+never a measurement of anything -- the USB serial adapter delivers bytes in
+batches and holds each one between 1 and 16 ms -- and it is gone. The FPGA now
+fixes the sampling instant and publishes its divider, so the time column is
+``n * Ts`` with ``n`` counted from the packet stream.
 """
 
 VALID_TRIGGER_EDGES = frozenset({"rising", "falling"})
@@ -25,11 +32,3 @@ def threshold_crossed(previous, current, level, edge):
     if edge == "falling":
         return previous > level >= current
     raise ValueError(f"unknown trigger edge: {edge!r}")
-
-
-def interpolated_timestamps(previous_time, current_time, count):
-    """Spread a host-read batch over its observed wall-clock interval."""
-    if count <= 0:
-        return []
-    span = (current_time - previous_time) / count
-    return [previous_time + n * span for n in range(1, count + 1)]

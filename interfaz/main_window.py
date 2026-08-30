@@ -15,18 +15,17 @@ from interfaz.serial_protocol.ports import available_ports
 from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
                                                    VIRTUAL_PORT_LABEL)
 from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, STATUS_MASK,
-                                               BoardStatus, Command,
-                                               ControlFlag, get_data_names,
-                                               get_short_names)
+                                               BoardStatus, ControlFlag)
+from interfaz.serial_protocol import telemetry
 from interfaz.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
                                               Op, Register, from_fixed,
                                               from_gain, to_fixed, to_gain)
 from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
 from interfaz.acquisition.streaming_worker import StreamingWorker
 from interfaz.plotting.plot_manager import PlotManager
-from interfaz.calibration import calibrate
 from interfaz import styles
 from interfaz.icons import transport_icon, ICON_PX
+from interfaz.pill_selector import PillSelector
 from interfaz.segmented_switch import SegmentedSwitch, SLIDE_MS
 from interfaz.theme import DARK, ThemeManager
 from interfaz.theme_switch import ThemeSwitch
@@ -35,13 +34,15 @@ from interfaz.theme_switch import ThemeSwitch
 #: Short label for each signal, used wherever the full name does not fit: the
 #: trigger channel combo and the live readouts in the status bar.
 #:
-#: Taken from the protocol's own table rather than written out again here, and
-#: lower-cased to match the notation the control panel and the firmware use
-#: (`v_bus`, `i_sc`). One spelling of a signal across the whole window.
-_SIGNAL_LABELS = {
-    name: short.lower() for name, short
-    in zip(get_data_names(Command.ALL), get_short_names(Command.ALL))
-}
+#: The canonical name *is* the short label now: the signal table already spells
+#: every signal the way the control panel and the firmware do (`v_bus`, `s_1`),
+#: so there is one spelling across the whole window and no second table to keep
+#: in step.
+_SIGNAL_LABELS = {s.name: s.name for s in telemetry.CANONICAL}
+
+#: Which signals a readout strip shows. The five physical measurements only:
+#: the strip is a glance at the converter, and it has room for five.
+_READOUT_SIGNALS = telemetry.DISPLAY_ORDER[telemetry.HESS]
 
 #: The control configuration bits, grouped by the converter they act on.
 #:
@@ -294,13 +295,15 @@ def _architecture_tooltip() -> str:
 
 
 def _unit_of(signal_name: str) -> str:
-    """Engineering unit of a signal, from its name.
+    """Engineering unit of a signal, or "" for a dimensionless one.
 
-    The five channels are three voltages and two currents, and the names say
-    which is which; a second table mapping name to unit would only be one more
-    thing to keep in step with the packet.
+    Straight out of the signal table. It used to be guessed from the display
+    name -- anything with "current" in it was amps -- which worked while every
+    signal was a voltage or a current and stopped working the moment sliding
+    surfaces, gains and duty cycles arrived.
     """
-    return "A" if "current" in signal_name.lower() else "V"
+    signal = telemetry.BY_NAME.get(signal_name)
+    return signal.unit if signal else ""
 
 
 class MainWindow(QMainWindow):
@@ -346,6 +349,7 @@ class MainWindow(QMainWindow):
         # they measure comes from the QSS.
         self._pin_control_panel_geometry()
         self._reserve_control_growth()
+        self._measure_signal_panels()
         # Also a measurement, and it has to come after the two above: the size
         # the window opens at is the size the panel it holds turned out to be,
         # in the taller of the two architectures.
@@ -363,14 +367,12 @@ class MainWindow(QMainWindow):
         self.spin_export_duration.setSuffix(" s")
         self.spin_export_duration.setValue(2.0)
 
-        for name in get_data_names(Command.ALL):
-            self.combo_trigger_channel.addItem(
-                _SIGNAL_LABELS.get(name, name), name)
         self.combo_trigger_edge.addItem("Skip", None)
         self.combo_trigger_edge.addItem("Rising", "rising")
         self.combo_trigger_edge.addItem("Falling", "falling")
-        self.combo_trigger_channel.setCurrentIndex(
-            get_data_names(Command.ALL).index("Bus voltage"))
+        # The channel list follows the ticked HESS boxes; see
+        # _refresh_trigger_channels.
+        self._refresh_trigger_channels()
         self.spin_trigger_level.setDecimals(2)
         self.spin_trigger_level.setSingleStep(0.05)
         self.spin_trigger_level.setButtonSymbols(
@@ -428,11 +430,14 @@ class MainWindow(QMainWindow):
             radio.clicked.connect(self._update_ref_range)
             radio.clicked.connect(self._show_board_reference)
 
-        # In both modes the board streams ALL. The checkboxes choose the
-        # signals the user wants to view, and in Export mode the CSV columns.
-        for checkbox in (self.check_isc, self.check_ibat, self.check_vbus,
-                         self.check_vsc, self.check_vbat):
-            checkbox.stateChanged.connect(self.update_signal_selection)
+        # Two independent selections now: what to plot live, and what to
+        # record. They used to be one list, which meant you could not watch the
+        # bus while recording a surface.
+        for box in self.stream_checks.values():
+            box.stateChanged.connect(self._on_stream_selection_changed)
+        for box in self.export_checks.values():
+            box.stateChanged.connect(self._on_export_selection_changed)
+        self._update_export_rate()
 
         # Spinbox Configuration
         self.spinbox_ref_value.setDecimals(3)
@@ -516,6 +521,23 @@ class MainWindow(QMainWindow):
         self.left_column_layout.addWidget(self.frame_2)
         self.left_column_layout.addStretch(1)
 
+        # The two signal pickers. Both cards get the same control -- a pill
+        # over a column of checkboxes -- because they answer the same question
+        # about different things: which signals do I want here.
+        self.stream_pill, self.stream_checks = self._build_signal_panel(
+            self.frame_4, self.verticalLayout_4, "stream",
+            insert_at=self.verticalLayout_4.indexOf(self.label_signals_caption) + 1)
+        self.export_pill, self.export_checks = self._build_signal_panel(
+            self.frame_5, self.verticalLayout_5, "export")
+        # The Streaming card opens on the five physical measurements, which is
+        # what the board used to send unconditionally. Pressing Play without
+        # touching anything still shows the converter.
+        #
+        # Export opens empty on purpose: it writes a file, and which columns go
+        # in it is a decision, not a default.
+        for name in telemetry.DISPLAY_ORDER[telemetry.HESS]:
+            self.stream_checks[name].setChecked(True)
+
         self.verticalLayout_2.addStretch(1)
 
         # The references the open loops follow, beside the switches that decide
@@ -530,6 +552,158 @@ class MainWindow(QMainWindow):
 
         self.reference_column_layout.addWidget(self.frame_7)
         self.reference_column_layout.addStretch(1)
+
+    def _build_signal_panel(self, card, layout, kind, insert_at=None):
+        """A pill over one checkbox per signal, only one group visible at a time.
+
+        Laid out as a sub-card, the same shape the Control panel uses for a
+        converter: a slightly lighter panel with its own border, the selector
+        centred at the top of it, the rows underneath. Both cards then read as
+        the same kind of object -- a thing you configure -- instead of one
+        being a bare list of checkboxes.
+
+        Every checkbox is built once and kept for the life of the window. The
+        pill only sets ``setVisible``, so switching groups cannot lose a tick --
+        which matters because an export selection is routinely assembled across
+        all three groups: the bus voltage under HESS, a surface under STC, a
+        duty cycle under DC-DC.
+
+        The boxes for every group live in one column with all but the current
+        group hidden, rather than in a QStackedWidget: a stack is as tall as
+        its tallest page, which is exactly the block of dead space under the
+        two-row DC-DC group that this is meant to avoid.
+        """
+        checks = {}
+
+        group_card = QFrame(card)
+        group_card.setProperty("subcard", True)
+        group_card.setFrameShape(QFrame.Shape.StyledPanel)
+        card_layout = QVBoxLayout(group_card)
+        card_layout.setContentsMargins(10, 8, 10, 8)
+        card_layout.setSpacing(6)
+
+        pill = PillSelector(telemetry.GROUPS, DARK, group_card)
+        pill.setToolTip(
+            "Which group of signals the boxes below show.\n"
+            "Switching groups never changes what is ticked.")
+        pill.selected.connect(
+            lambda _index, k=kind: self._apply_signal_group(k, animate=True))
+
+        pill_row = QHBoxLayout()
+        pill_row.setContentsMargins(0, 0, 0, 0)
+        pill_row.addStretch(1)
+        pill_row.addWidget(pill)
+        pill_row.addStretch(1)
+        card_layout.addLayout(pill_row)
+
+        # The rows live inside a shutter, the same two-frame trick the control
+        # panel uses: the outer frame's height is what gets animated and clips
+        # its child, while the inner one keeps its natural height so the rows
+        # are revealed rather than squashed.
+        shutter = QFrame(group_card)
+        shutter_layout = QVBoxLayout(shutter)
+        shutter_layout.setContentsMargins(0, 0, 0, 0)
+        shutter_layout.setSpacing(0)
+
+        holder = QFrame(shutter)
+        holder.setObjectName(f"{kind}_signal_boxes")
+        holder_layout = QVBoxLayout(holder)
+        holder_layout.setContentsMargins(0, 0, 0, 0)
+        holder_layout.setSpacing(4)
+        shutter_layout.addWidget(holder, 0, Qt.AlignmentFlag.AlignTop)
+
+        for group in telemetry.GROUPS:
+            for name in telemetry.DISPLAY_ORDER[group]:
+                signal = telemetry.BY_NAME[name]
+                box = QCheckBox(signal.label, holder)
+                box.setObjectName(f"{kind}_check_{name}")
+                box.setCursor(Qt.CursorShape.PointingHandCursor)
+                box.setProperty("signalGroup", group)
+                box.setToolTip(self._signal_tooltip(signal))
+                holder_layout.addWidget(box)
+                checks[name] = box
+
+        card_layout.addWidget(shutter)
+
+        if insert_at is None:
+            layout.addWidget(group_card)
+        else:
+            layout.insertWidget(insert_at, group_card)
+
+        setattr(self, f"{kind}_signal_holder", holder)
+        setattr(self, f"{kind}_signal_shutter", shutter)
+        setattr(self, f"{kind}_signal_heights", {})
+        setattr(self, f"{kind}_signal_anim", None)
+        return pill, checks
+
+    def _measure_signal_panels(self):
+        """Record each group's height, once the stylesheet is on.
+
+        Has to run after ``theme.apply()``: the QSS sets the font and the row
+        padding, so a height measured before it is a few pixels short of what
+        the rows really need -- and a shutter pinned to a short height does not
+        scroll, it squeezes, clipping the descender off every label.
+
+        The width is pinned to the widest group so only the height moves. A
+        card that changed width as well would shove the whole column sideways
+        on every pill press.
+        """
+        for kind in ("stream", "export"):
+            checks = getattr(self, f"{kind}_checks")
+            holder = getattr(self, f"{kind}_signal_holder")
+            heights = getattr(self, f"{kind}_signal_heights")
+
+            widest = 0
+            for group in telemetry.GROUPS:
+                for name, box in checks.items():
+                    box.setVisible(telemetry.BY_NAME[name].group == group)
+                hint = holder.sizeHint()
+                heights[group] = hint.height()
+                widest = max(widest, hint.width())
+            holder.setMinimumWidth(widest)
+            self._apply_signal_group(kind)
+
+    @staticmethod
+    def _signal_tooltip(signal) -> str:
+        """What a signal is, where it comes from, and how it is scaled."""
+        unit = f" [{signal.unit}]" if signal.unit else " (dimensionless)"
+        return (f"{signal.name}{unit}\n"
+                f"{signal.bits}-bit "
+                f"{'signed' if signal.signed else 'unsigned'}, {signal.scale}\n"
+                f"{signal.source}")
+
+    def _apply_signal_group(self, kind, animate=False):
+        """Show one group's boxes and hide the rest. Ticks are untouched.
+
+        The card is exactly as tall as the group on show, so DC-DC does not
+        leave four empty rows below its two boxes. That height change is
+        animated over the same 160 ms the architecture flip uses, and for the
+        same reason: a card that resizes instantly reads as the layout
+        breaking, while one that travels reads as a drawer.
+        """
+        pill = getattr(self, f"{kind}_pill")
+        checks = getattr(self, f"{kind}_checks")
+        shutter = getattr(self, f"{kind}_signal_shutter")
+        heights = getattr(self, f"{kind}_signal_heights")
+
+        group = pill.current_label()
+        start = shutter.height() if animate else heights[group]
+        for name, box in checks.items():
+            box.setVisible(telemetry.BY_NAME[name].group == group)
+        target = heights[group]
+
+        running = getattr(self, f"{kind}_signal_anim")
+        if running is not None:
+            running.stop()
+
+        if not animate or start == target:
+            shutter.setFixedHeight(target)
+            setattr(self, f"{kind}_signal_anim", None)
+            return
+
+        step = self._height_animation(shutter, start, target, fixed=True)
+        setattr(self, f"{kind}_signal_anim", step)
+        step.start()
 
     def _compose_control_column(self):
         """The control configuration card: architecture, and one card per bit.
@@ -1025,7 +1199,7 @@ class MainWindow(QMainWindow):
         # Keyed by the same names the acquisition workers put in their sample
         # dicts, so a readout cannot drift from the packet it displays.
         self._readouts = {}
-        for name in get_data_names(Command.ALL):
+        for name in _READOUT_SIGNALS:
             unit = _unit_of(name)
             cell = QHBoxLayout()
             cell.setContentsMargins(0, 0, 0, 0)
@@ -1723,25 +1897,34 @@ class MainWindow(QMainWindow):
         """React to a theme switch: recolor the toggles and every open plot."""
         self.theme_switch.apply_theme(palette)
         self.arch_switch.apply_theme(palette)
+        self.stream_pill.apply_theme(palette)
+        self.export_pill.apply_theme(palette)
         self._apply_transport_icons(palette)
         self.plots.apply_theme(palette)
 
     # ------------------------------------------------------------------
     # plot windows
     # ------------------------------------------------------------------
-    def _checked_signals(self) -> list:
-        """Names of the ticked reading checkboxes, in packet order.
+    def _checked(self, boxes) -> list:
+        """Ticked signals from one checkbox set, in display order.
 
-        Indexed into the ALL packet's name list rather than hardcoded, so the
-        names always match the ones the acquisition workers put in their sample
-        dicts. Positions rather than per-signal commands: v_bat has no command
-        of its own -- the 4-bit KLV key space is full -- so its only identity is
-        where it sits inside ALL.
+        Display order, not wire order: this feeds plot legends and CSV columns,
+        where a human is reading. The wire order is an implementation detail of
+        the packing and lives in the signal table.
+
+        Ticks in a group that is not currently shown still count. The pill only
+        decides which boxes are visible; hiding a box is not unticking it.
         """
-        names = get_data_names(Command.ALL)
-        boxes = (self.check_isc, self.check_ibat, self.check_vbus,
-                 self.check_vsc, self.check_vbat)
-        return [names[i] for i, box in enumerate(boxes) if box.isChecked()]
+        return telemetry.display_order(
+            [name for name, box in boxes.items() if box.isChecked()])
+
+    def _checked_signals(self) -> list:
+        """Ticked signals in the Streaming card: what the live plots show."""
+        return self._checked(self.stream_checks)
+
+    def _export_signals(self) -> list:
+        """Ticked signals in the Export card: the CSV columns."""
+        return self._checked(self.export_checks)
 
     def generate_plot(self):
         """Open a window showing the ticked signals.
@@ -1839,7 +2022,7 @@ class MainWindow(QMainWindow):
         self._paused = False
         self.enable_trigger_signal.emit()
         self.enable_lectura_signal.emit()
-        self.update_signal_selection()
+        self._on_export_selection_changed()
 
     def switch_to_streaming(self):
         """Selecting Streaming turns the stream on.
@@ -1981,11 +2164,8 @@ class MainWindow(QMainWindow):
         styles.set_label_style(self.label_signals, True, is_title=True)
         styles.set_label_style(self.label_signals_caption, True)
         styles.set_button_style(self.btn_plot, True)
-        styles.set_checkable_style(self.check_isc, True)
-        styles.set_checkable_style(self.check_ibat, True)
-        styles.set_checkable_style(self.check_vbus, True)
-        styles.set_checkable_style(self.check_vsc, True)
-        styles.set_checkable_style(self.check_vbat, True)
+        for box in self.stream_checks.values():
+            styles.set_checkable_style(box, True)
         self._update_transport()
 
     def lectura_disable(self):
@@ -1994,28 +2174,32 @@ class MainWindow(QMainWindow):
         styles.set_button_style(self.btn_plot, False)
         styles.set_button_style(self.btn_play, False)
         styles.set_button_style(self.btn_pause, False)
-        styles.set_checkable_style(self.check_isc, False)
-        styles.set_checkable_style(self.check_ibat, False)
-        styles.set_checkable_style(self.check_vbus, False)
-        styles.set_checkable_style(self.check_vsc, False)
-        styles.set_checkable_style(self.check_vbat, False)
+        for box in self.stream_checks.values():
+            styles.set_checkable_style(box, False)
 
     def trigger_enable(self):
         styles.set_label_style(self.label_export_settings, True, is_title=True)
         styles.set_label_style(self.label_duration, True)
         styles.set_label_style(self.label_trigger_edge, True)
+        styles.set_label_style(self.label_rate, True)
+        styles.set_label_style(self.label_rate_value, True)
         styles.set_checkable_style(self.spin_export_duration, True)
         styles.set_checkable_style(self.combo_trigger_edge, True)
+        for box in self.export_checks.values():
+            styles.set_checkable_style(box, True)
         self._update_trigger_controls()
 
     def trigger_disable(self):
         for label in (self.label_export_settings, self.label_duration,
                       self.label_trigger_level, self.label_trigger_channel,
-                      self.label_trigger_edge):
+                      self.label_trigger_edge, self.label_rate,
+                      self.label_rate_value):
             styles.set_label_style(label, False, is_title=label is self.label_export_settings)
         for widget in (self.spin_export_duration, self.spin_trigger_level,
                        self.combo_trigger_channel, self.combo_trigger_edge):
             styles.set_checkable_style(widget, False)
+        for box in self.export_checks.values():
+            styles.set_checkable_style(box, False)
 
     def _update_trigger_controls(self):
         """Enable channel/level only when a threshold edge is selected."""
@@ -2029,30 +2213,64 @@ class MainWindow(QMainWindow):
     def _channel_span(self, channel) -> tuple:
         """The calibrated span of one channel, from the ADC's two endpoints.
 
-        Both ends come from :func:`calibrate`, so a recalibration moves the
-        limits with the readings instead of leaving a stale constant behind.
+        Both ends come from the signal table's own decoder, so a recalibration
+        moves the limits with the readings instead of leaving a stale constant
+        behind.
         """
-        signal_names = get_data_names(Command.ALL)
-        index = signal_names.index(channel)
-        endpoints = (calibrate(Command.ALL, index, 0),
-                     calibrate(Command.ALL, index, 0x0FFF))
+        decode = telemetry.BY_NAME[channel].decode
+        endpoints = (decode(0), decode(telemetry.MAX_ADC_COUNT))
         return min(endpoints), max(endpoints)
+
+    def _refresh_trigger_channels(self):
+        """Offer only the ticked HESS signals as trigger channels.
+
+        The trigger compares a calibrated physical reading against a level in
+        volts or amps, which is meaningful for the five measurements and not
+        for a dimensionless surface, gain or duty cycle. And a channel that is
+        not being exported cannot be watched at all, because the board is not
+        sending it.
+
+        With no HESS signal ticked the combo empties and the edge falls back to
+        Skip, so an STC-only export simply starts on the button.
+        """
+        boxes = getattr(self, "export_checks", None)
+        keep = ([n for n in telemetry.DISPLAY_ORDER[telemetry.HESS]
+                 if boxes[n].isChecked()] if boxes else [])
+        previous = self.combo_trigger_channel.currentData()
+
+        self.combo_trigger_channel.blockSignals(True)
+        self.combo_trigger_channel.clear()
+        for name in keep:
+            self.combo_trigger_channel.addItem(_SIGNAL_LABELS.get(name, name), name)
+        if previous in keep:
+            self.combo_trigger_channel.setCurrentIndex(keep.index(previous))
+        self.combo_trigger_channel.blockSignals(False)
+
+        if not keep and self.combo_trigger_edge.currentData() is not None:
+            self.combo_trigger_edge.setCurrentIndex(0)   # Skip
+        self._update_trigger_level_range()
+        self._update_trigger_controls()
 
     def _update_trigger_level_range(self):
         """Follow the selected channel's calibrated ADC range and unit."""
         channel = self.combo_trigger_channel.currentData()
-        if channel not in get_data_names(Command.ALL):
+        if channel not in telemetry.BY_NAME:
             return
         low, high = self._channel_span(channel)
         self.spin_trigger_level.setRange(low, high)
         self.spin_trigger_level.setSuffix(f" {_unit_of(channel)}")
 
     def _selected_reference(self):
-        """Signal name of the ticked reference radio, or None."""
-        for radio, name in ((self.radio_ref_isc, "Supercapacitor current"),
-                            (self.radio_ref_ibat, "Battery current"),
-                            (self.radio_ref_vbus, "Bus voltage"),
-                            (self.radio_ref_vsc, "Supercapacitor voltage")):
+        """Signal name of the ticked reference radio, or None.
+
+        Canonical names, the same ones the signal table and the firmware use,
+        so the value box can take its range straight from the channel's own
+        decoder.
+        """
+        for radio, name in ((self.radio_ref_isc, "i_sc"),
+                            (self.radio_ref_ibat, "i_bat"),
+                            (self.radio_ref_vbus, "v_bus"),
+                            (self.radio_ref_vsc, "v_sc")):
             if radio.isChecked():
                 return name
         return None
@@ -2526,11 +2744,46 @@ class MainWindow(QMainWindow):
                 self.spinbox_ref_value.setValue(self._board_refs[key])
                 return
 
-    def update_signal_selection(self):
-        """Keep Export feedback useful without restricting signal combinations."""
-        if (not self.radio_export.isChecked() or self._is_acquiring()):
+    def _on_stream_selection_changed(self):
+        """A live selection change restarts the stream on the new signals.
+
+        The board is sending a fixed set of chunks and cannot be reconfigured
+        without stopping, so the honest thing is to stop and start again --
+        which takes a few milliseconds and is invisible next to a plot updating
+        at 50 Hz. Doing anything else would leave the plots labelled with
+        signals the board is no longer sending.
+        """
+        if self.streaming_worker_running() and not self._paused:
+            self.stop_acquisition()
+            # Restart on the next turn of the event loop, not here. The old
+            # worker's finished signal is still queued at this point, and
+            # starting inline would let it land *after* the new stream began
+            # and mark the window stopped over a stream that is running.
+            QTimer.singleShot(0, self._restart_streaming)
+
+    def _restart_streaming(self):
+        """Bring the stream back on the current selection, if there is one.
+
+        Guarded rather than assumed: several boxes ticked in quick succession
+        queue several of these, and the selection may have emptied in between.
+        """
+        if (self._connected() and not self._is_acquiring()
+                and self._checked_signals()):
+            self.start_streaming(fresh=False)
+
+    def _on_export_selection_changed(self):
+        """Update the rate and the trigger list; never touch a running export.
+
+        A running export keeps the selection it started with. The board refuses
+        the change anyway (Status.BUSY), and it has to: rows of two different
+        shapes on the wire would be indistinguishable, and the CSV already has
+        its header written.
+        """
+        self._update_export_rate()
+        self._refresh_trigger_channels()
+        if not self.radio_export.isChecked() or self._is_acquiring():
             return
-        selected = self._checked_signals()
+        selected = self._export_signals()
         if selected:
             styles.set_status_text(
                 self.label_status,
@@ -2539,10 +2792,64 @@ class MainWindow(QMainWindow):
             styles.set_status_text(
                 self.label_status, "Select at least one signal to export", "info")
 
+    def _update_export_rate(self):
+        """Show the sampling rate the ticked signals will actually get.
+
+        Fewer signals means fewer bytes per row, which means the board can
+        sample faster -- so the number moves as boxes are ticked. This is the
+        interface predicting what the firmware will choose; the board reports
+        the divider it really used when the capture starts, and the worker says
+        so if the two disagree.
+        """
+        names = self._export_signals()
+        if not names:
+            self.label_rate_value.setText("--")
+            self.label_rate_value.setToolTip(
+                "Tick at least one signal to export.")
+            return
+        mask = telemetry.mask_of(names)
+        hz = telemetry.sample_hz(mask)
+        chunks = len(telemetry.plan(mask))
+        self.label_rate_value.setText(f"{hz:,.0f} Hz")
+        self.label_rate_value.setToolTip(
+            f"{hz:,.1f} samples/s per signal, set by the FPGA.\n"
+            f"{telemetry.bytes_per_row(mask)} bytes per row in {chunks} "
+            f"packet(s); divider {telemetry.divider(mask)} on the 250 kHz "
+            f"control clock.\n"
+            f"Time column is n x {telemetry.sample_period(mask) * 1e6:.2f} us.")
+
+    def streaming_worker_running(self) -> bool:
+        worker = getattr(self, "streaming_worker", None)
+        return worker is not None and worker.isRunning()
+
+    def _lock_export_selection(self, locked: bool):
+        """Hold the export selection still while a capture is running.
+
+        The board refuses the change anyway -- register 0x02 answers BUSY once
+        telemetry starts -- but a box that ticks and does nothing is worse than
+        one that cannot be ticked. Stopping is the way to reconfigure, and the
+        controls should say so rather than accept a click and ignore it.
+
+        The Streaming card is deliberately left alone: changing what you are
+        watching restarts the stream, which costs a few milliseconds and no
+        data, because nothing is being written.
+        """
+        held = ("Stop the export before changing what it records: the board "
+                "holds one selection for the whole capture.")
+        for name, box in self.export_checks.items():
+            styles.set_checkable_style(box, not locked)
+            box.setToolTip(held if locked
+                           else self._signal_tooltip(telemetry.BY_NAME[name]))
+
+        # The pill stays live: scrolling to another group is only looking.
+        for widget in (self.spin_export_duration, self.combo_trigger_edge,
+                       self.combo_trigger_channel, self.spin_trigger_level):
+            styles.set_checkable_style(widget, not locked)
+
     def start_export_acquisition(self):
         if not self._connected() or self._is_acquiring():
             return
-        output_signals = self._checked_signals()
+        output_signals = self._export_signals()
         if not output_signals:
             styles.set_status_text(
                 self.label_status, "Select at least one signal to export", "error")
@@ -2556,15 +2863,17 @@ class MainWindow(QMainWindow):
             'value': self.spin_trigger_level.value(),
         }
 
-        # The board always sends every channel. Checkboxes select CSV columns;
-        # the default plot uses the same subset while later plot windows may use
-        # any channel present in the ALL stream.
+        # The board sends exactly what was ticked and nothing else, which is
+        # what buys the sampling rate: fewer signals, fewer bytes per row,
+        # faster rows. So the CSV columns and what the board carries are now
+        # the same set, and a plot window can only show signals from it.
+        mask = telemetry.mask_of(output_signals)
         self._worker_error = None
-        self._active_signals = get_data_names(Command.ALL)
+        self._active_signals = list(output_signals)
         self.plots.begin(output_signals, open_default=True)
 
         self.csv_worker = CsvAcquisitionWorker(
-            self.serial_object, Command.ALL, self.spin_export_duration.value(),
+            self.serial_object, mask, self.spin_export_duration.value(),
             output_signals, trigger_config)
         self.csv_worker.data_ready.connect(self.plots.dispatch)
         self.csv_worker.data_ready.connect(self._on_sample)
@@ -2572,10 +2881,13 @@ class MainWindow(QMainWindow):
         self.csv_worker.finished.connect(self.export_acquisition_finished)
 
         self.csv_worker.start()
+        self._lock_export_selection(True)
         self._update_transport()
 
     def export_acquisition_finished(self, filename):
         self.enable_lectura_signal.emit()
+        self._lock_export_selection(False)
+        self._update_trigger_controls()
         self._update_transport()
         if filename:
             styles.set_status_text(self.label_status, f"Saved CSV: {filename}", "success")
@@ -2583,18 +2895,28 @@ class MainWindow(QMainWindow):
             self._finish_status("Export stopped")
 
     def start_streaming(self, fresh=True):
-        """Stream every channel.
+        """Stream the ticked signals.
 
-        Always ALL, never a narrower command. The link carries it comfortably,
-        and it means the checkboxes only choose what to *plot* -- so any
-        combination works, including the pairs the board has no command for
-        (there is no "both currents", see serial_protocol/commands.py).
+        Exactly what is ticked, no more. The board used to send all five
+        channels regardless and the checkboxes only chose what to *plot*, which
+        was affordable when telemetry was five ADC counts. It is not any more:
+        the six controller quantities are 32 bits each, and sending unwanted
+        ones would cost sampling rate on the ones that are wanted.
+
+        The price is that a plot window can only show signals in the running
+        selection; :meth:`generate_plot` says so when it cannot.
         """
         if not self._connected() or self._is_acquiring():
             return
 
+        names = self._checked_signals()
+        if not names:
+            styles.set_status_text(
+                self.label_status, "Tick the signals to stream", "error")
+            return
+
         self._worker_error = None
-        self._active_signals = get_data_names(Command.ALL)
+        self._active_signals = list(names)
         # Streaming does not clear the windows on resume, and does not conjure
         # one either: it runs continuously, so a window generated later simply
         # fills in from the live stream.
@@ -2604,7 +2926,8 @@ class MainWindow(QMainWindow):
             self.plots.resume()
 
         self.stream_started = True
-        self.streaming_worker = StreamingWorker(self.serial_object, Command.ALL, self.ctrl)
+        self.streaming_worker = StreamingWorker(
+            self.serial_object, telemetry.mask_of(names), self.ctrl)
         self.streaming_worker.data_ready.connect(self.plots.dispatch)
         self.streaming_worker.data_ready.connect(self._on_sample)
         self.streaming_worker.status_msg.connect(self.handle_worker_status)
@@ -2645,8 +2968,7 @@ class MainWindow(QMainWindow):
             # nothing either: this runs while a thread still owns the port, and
             # on the way out of a window that is closing.
             try:
-                self.serial_object.send_frame(Op.WRITE, Register.STREAM,
-                                              Command.STOP)
+                self.serial_object.send_frame(Op.WRITE, Register.STREAM, 0)
             except Exception:
                 pass
 

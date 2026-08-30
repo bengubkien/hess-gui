@@ -1,5 +1,7 @@
 import collections
 
+from interfaz.serial_protocol import telemetry
+
 from PyQt6.QtCore import QTimer
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
@@ -13,7 +15,16 @@ def unit_label(signal_names) -> str:
 
     Windows are usually split by unit (that is the point of having several), so
     a window showing only currents or only voltages can name its axis properly.
+
+    The unit comes from the signal table rather than from the name, because the
+    controller signals do not have one: a sliding surface, a gain and a duty
+    cycle are all dimensionless, and a window mixing them gets a bare label.
     """
+    units = {telemetry.BY_NAME[n].unit for n in signal_names
+             if n in telemetry.BY_NAME}
+    if len(units) == 1:
+        unit = units.pop()
+        return {"A": "Current (A)", "V": "Voltage (V)"}.get(unit, "Value")
     if signal_names:
         if all("current" in n.lower() for n in signal_names):
             return "Current (A)"

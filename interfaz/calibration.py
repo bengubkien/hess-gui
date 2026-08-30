@@ -1,4 +1,20 @@
-# Calibration constants and functions for HESS signals
+"""Affine calibration of the board's five ADC channels.
+
+Each channel is a 12-bit count and each conversion is affine, so a channel is
+two numbers. They are recalibrated against reference instruments on the bench;
+the comments say when, and against how many points.
+
+These functions are the only place the coefficients live. The signal table in
+:mod:`interfaz.serial_protocol.telemetry` wraps them, and recovers each
+inverse by probing the forward function at two points rather than keeping a
+second copy -- so recalibrating means editing one number here and nothing else.
+
+There used to be a ``CALIBRATION_MAP`` keyed by KLV key, listing the
+conversions of each fixed telemetry packet in payload order. It went with the
+fixed packets: a chunk of a selected row carries whatever the mask asked for,
+so which conversion applies is a property of the signal, not of the key it
+happened to arrive on.
+"""
 
 # Coefficients
 # ISC, VBUS and VSC recalibrated 2026-07-02 against reference measurements
@@ -38,61 +54,3 @@ def conv_vsc(dato: float) -> float:
 def conv_vbat(dato: float) -> float:
     """Convert raw value to Battery voltage (Vbat) in Volts."""
     return COEFF_VBAT * float(dato) + OFFSET_VBAT
-
-# Centralized calibration mapping: key -> list of conversion functions
-CALIBRATION_MAP = {
-    1: [conv_isc],
-    2: [conv_ibat],
-    3: [conv_vbus],
-    4: [conv_vsc],
-    5: [conv_isc, conv_vbus],
-    6: [conv_ibat, conv_vsc],
-    7: [conv_isc, conv_ibat, conv_vbus, conv_vsc, conv_vbat]
-}
-
-class CalibrationError(ValueError):
-    """A packet could not be calibrated: unknown key or signal index.
-
-    Raised instead of silently returning the uncalibrated ADC count, which
-    looks like a plausible reading and hides framing errors.
-    """
-
-
-def calibrate(key: int, index: int, raw_val: float) -> float:
-    """Convert a raw ADC count to engineering units.
-
-    key   -- KLV key of the packet the sample came from
-    index -- position of the signal within that packet
-    """
-    funcs = CALIBRATION_MAP.get(key)
-    if funcs is None:
-        raise CalibrationError(f"no calibration defined for KLV key {key}")
-    if not 0 <= index < len(funcs):
-        raise CalibrationError(
-            f"signal index {index} out of range for key {key} "
-            f"({len(funcs)} signal(s))")
-    return funcs[index](raw_val)
-
-
-def to_counts(key: int, index: int, value: float) -> int:
-    """Inverse of :func:`calibrate`: engineering units -> raw ADC count.
-
-    Used by the virtual test device to synthesise packets the normal receive
-    path can decode. Every conversion is affine, so probing the forward
-    function at two points recovers it exactly -- there is no second copy of
-    the coefficients to fall out of step the next time they are recalibrated.
-
-    The result is clamped to the ADC's 12-bit range, which is also what the
-    framing layer accepts (see protocol.MAX_ADC_COUNT).
-    """
-    funcs = CALIBRATION_MAP.get(key)
-    if funcs is None:
-        raise CalibrationError(f"no calibration defined for KLV key {key}")
-    if not 0 <= index < len(funcs):
-        raise CalibrationError(
-            f"signal index {index} out of range for key {key} "
-            f"({len(funcs)} signal(s))")
-    f = funcs[index]
-    zero = f(0.0)
-    slope = f(1.0) - zero
-    return max(0, min(round((value - zero) / slope), 0x0FFF))

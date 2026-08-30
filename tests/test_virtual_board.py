@@ -2,9 +2,8 @@ import time
 
 import pytest
 
-from interfaz.calibration import calibrate
-from interfaz.serial_protocol.commands import (BoardStatus, Command,
-                                               ControlFlag)
+from interfaz.serial_protocol import telemetry
+from interfaz.serial_protocol.commands import BoardStatus, ControlFlag
 from interfaz.serial_protocol.framing import (
     CONFIG_MASK,
     Op,
@@ -15,20 +14,25 @@ from interfaz.serial_protocol.framing import (
     to_fixed,
 )
 from interfaz.serial_protocol.protocol import HessSerialPort
-from interfaz.serial_protocol.virtual_port import (
-    CHANNELS,
-    DEFAULT_REFS,
-)
+from interfaz.acquisition.row_assembler import RowAssembler
+from interfaz.serial_protocol.virtual_port import DEFAULT_REFS
 
 
-def wait_for_packets(port, command, timeout=1.0):
+def wait_for_rows(port, mask, timeout=1.0):
+    """Start telemetry on ``mask`` and return the rows that come back."""
+    assert port.write_register(Register.STREAM, 0).ok
+    port.reset_stream()
+    assert port.write_register(Register.TELEM_SEL, mask).ok
+    assert port.write_register(Register.STREAM, 1).ok
+
+    assembler = RowAssembler(mask)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        packets = port.read_packets({command}, block=False)
-        if packets:
-            return packets
+        rows = assembler.feed(port.read_packets(assembler.keys, block=False))
+        if rows:
+            return rows
         time.sleep(0.002)
-    raise AssertionError(f"no telemetry received for command {command}")
+    raise AssertionError(f"no telemetry received for selection {mask:#06x}")
 
 
 def pump_responses(port, timeout=0.2):
@@ -140,44 +144,82 @@ def test_configuration_register_keeps_sixteen_bits_and_masks_the_rest(virtual_po
     assert virtual_port.control_config == 0xBEEF
 
 
-@pytest.mark.parametrize("command", list(CHANNELS))
-def test_every_normal_stream_mode_produces_valid_calibrated_samples(
-    virtual_port, command
-):
+#: What a healthy converter reads. The synthetic board swings around its
+#: references, so anything outside these is a decoding fault rather than an
+#: unusual operating point.
+NORMAL_RANGES = {
+    "i_sc": (-3.0, 3.0),
+    "i_bat": (0.0, 3.0),
+    "v_bus": (22.0, 26.0),
+    "v_sc": (8.0, 16.0),
+    "v_bat": (22.0, 26.0),
+    "s_1": (-1.0, 1.0),
+    "s_2": (-1.0, 1.0),
+    "alpha_1": (5.0, 15.0),
+    "lambda_1": (0.0, 1.0),
+    "alpha_2": (5.0, 15.0),
+    "lambda_2": (0.0, 1.0),
+    "d_1": (0.0, 1.0),
+    "d_2": (0.0, 1.0),
+}
+
+
+@pytest.mark.parametrize("name", [s.name for s in telemetry.CANONICAL])
+def test_every_signal_alone_decodes_into_its_normal_range(virtual_port, name):
+    """One signal at a time: the narrowest selection the board can be given."""
+    mask = telemetry.mask_of([name])
+    row = wait_for_rows(virtual_port, mask)[-1]
+    value = telemetry.decode_row(row)[name]
+
+    low, high = NORMAL_RANGES[name]
+    assert low <= value <= high
+
+
+def test_the_whole_selection_arrives_as_one_row(virtual_port):
+    """Thirteen signals, four packets, reassembled into a single instant."""
+    names = [s.name for s in telemetry.CANONICAL]
+    mask = telemetry.mask_of(names)
+    assert len(telemetry.plan(mask)) == 4
+
+    row = wait_for_rows(virtual_port, mask)[-1]
+    values = telemetry.decode_row(row)
+
+    assert sorted(values) == sorted(names)
+    for name, value in values.items():
+        low, high = NORMAL_RANGES[name]
+        assert low <= value <= high, f"{name} = {value}"
+
+
+def test_a_mixed_selection_spans_the_three_groups(virtual_port):
+    """The example from the brief: bus voltage, a surface, a duty cycle."""
+    names = ["v_bus", "s_1", "d_1"]
+    row = wait_for_rows(virtual_port, telemetry.mask_of(names))[-1]
+    assert sorted(telemetry.decode_row(row)) == sorted(names)
+
+
+def test_the_board_reports_the_divider_the_interface_predicts(virtual_port):
+    """A disagreement here would be a wrong time axis and nothing else."""
+    for names in (["v_bus"], ["s_1"], ["i_sc", "v_bus"],
+                  [s.name for s in telemetry.CANONICAL]):
+        mask = telemetry.mask_of(names)
+        assert virtual_port.write_register(Register.STREAM, 0).ok
+        assert virtual_port.write_register(Register.TELEM_SEL, mask).ok
+        answer = virtual_port.read_register(Register.TELEM_DIV)
+        assert answer.ok and answer.value == telemetry.divider(mask)
+
+
+def test_the_selection_mask_is_masked_to_thirteen_bits(virtual_port):
+    reply = virtual_port.write_register(Register.TELEM_SEL, 0xFFFFFFFF)
+    assert reply.ok and reply.value == 0x1FFF
+
+
+def test_nothing_is_sent_before_a_selection_is_made(virtual_port):
+    """An empty plan produces no packets, exactly as the firmware does."""
     virtual_port.reset_stream()
-    response = virtual_port.write_register(Register.STREAM, command)
-    assert response.ok and response.value == command
-
-    key, payload = wait_for_packets(virtual_port, command)[-1]
-    words = HessSerialPort.words(payload)
-    values = [calibrate(key, index, word) for index, word in enumerate(words)]
-
-    assert key == command
-    assert len(words) == len(CHANNELS[command])
-    assert all(0 <= word <= 0x0FFF for word in words)
-    normal_ranges = {
-        "i_sc": (-3.0, 3.0),
-        "i_bat": (0.0, 3.0),
-        "v_bus": (22.0, 26.0),
-        "v_sc": (8.0, 16.0),
-        "v_bat": (22.0, 26.0),
-    }
-    assert all(
-        normal_ranges[channel][0] <= value <= normal_ranges[channel][1]
-        for channel, value in zip(CHANNELS[command], values)
-    )
-
-
-def test_all_stream_values_are_in_expected_normal_operating_ranges(virtual_port):
-    assert virtual_port.write_register(Register.STREAM, Command.ALL).ok
-    key, payload = wait_for_packets(virtual_port, Command.ALL)[-1]
-    values = [
-        calibrate(key, index, word)
-        for index, word in enumerate(HessSerialPort.words(payload))
-    ]
-
-    expected_ranges = [(-3.0, 3.0), (0.0, 3.0), (22.0, 26.0), (8.0, 16.0), (22.0, 26.0)]
-    assert all(low <= value <= high for value, (low, high) in zip(values, expected_ranges))
+    assert virtual_port.write_register(Register.TELEM_SEL, 0).ok
+    assert virtual_port.write_register(Register.STREAM, 1).ok
+    time.sleep(0.05)
+    assert virtual_port.read_packets(block=False) == []
 
 
 def test_split_command_is_applied_only_when_the_frame_is_complete(virtual_port):

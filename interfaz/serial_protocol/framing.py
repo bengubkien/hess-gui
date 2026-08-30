@@ -25,9 +25,12 @@ over the seven preceding bytes, sync included, sent **low byte first** -- the
 conventional Modbus wire order. That ordering is the single most likely place
 for the two implementations to disagree, which is why there are test vectors.
 
-Reply, a KLV packet on key 8 (which was free)::
+Reply, a KLV packet on key 4::
 
-    FF | 8A | OP | STATUS | ADDR_H | ADDR_L | V3 V2 V1 V0 | CRC_LO CRC_HI
+    FF | 4A | OP | STATUS | ADDR_H | ADDR_L | V3 V2 V1 V0 | CRC_LO CRC_HI
+
+Key 4 sits immediately above the telemetry chunk keys, which run 0-3: a row's
+packets are numbered by their key, and the reply is the next number along.
 
 Ten payload bytes: even, and within the 15 the 4-bit KLV length field allows.
 The address takes two bytes rather than one because ``protocol.py`` rejects an
@@ -52,7 +55,11 @@ SYNC = 0xAA
 FRAME_LEN = 9
 
 #: KLV key the board replies on, and the payload length it always carries.
-RESPONSE_KEY = 8
+#:
+#: The CRC covers the KLV header, so this value is baked into
+#: :data:`CRC_VECTORS` and into ``tb_crc16.v``. Moving it means recomputing
+#: both, which is the point of having the vectors at all.
+RESPONSE_KEY = 4
 RESPONSE_PAYLOAD_LEN = 10
 
 #: Fixed-point scale shared with the firmware: Q12.20.
@@ -89,6 +96,11 @@ class Status(IntEnum):
     BAD_OP = 0x03
     #: The value is outside what the register accepts; nothing was changed.
     RANGE = 0x04
+    #: The register cannot be changed right now. Only the telemetry selection
+    #: uses it: it is frozen while telemetry is running, because changing the
+    #: plan mid-capture would give the host rows of two different shapes with
+    #: nothing on the wire to tell them apart. Stop first.
+    BUSY = 0x05
 
 
 class Register(IntEnum):
@@ -107,8 +119,33 @@ class Register(IntEnum):
     #: Control configuration word. Only the low 16 bits exist; the board masks
     #: the rest and reports back what it kept. See :data:`CONFIG_MASK`.
     CONFIG = 0x00
-    #: Streaming mode: 0 stops, 1-7 select a telemetry packet (see Command).
+    #: Telemetry: 0 stops, 1 runs. It used to select one of eight fixed
+    #: packets; those are gone, and what to send now comes from :attr:`TELEM_SEL`.
     STREAM = 0x01
+
+    #: Which signals to send, as the thirteen-bit mask defined by
+    #: ``telemetry.CANONICAL``. Written once before a capture starts. The board
+    #: masks it to thirteen bits and reports back what it kept, and refuses the
+    #: write with :attr:`Status.BUSY` while telemetry is running.
+    TELEM_SEL = 0x02
+
+    #: Read-only: the control-clock divider the board derived from the
+    #: selection, which sets the sampling period. The host reconstructs its
+    #: time axis from this and nothing else -- see
+    #: :func:`interfaz.serial_protocol.telemetry.period_from_divider`.
+    #:
+    #: The board decides it rather than accepting one, because the constraint
+    #: is the board's: a period the UART cannot sustain makes it drop rows.
+    TELEM_DIV = 0x03
+
+    #: Read-only: rows the board discarded because the previous row was still
+    #: going out. Zero for a healthy capture, and cleared every time telemetry
+    #: starts.
+    #:
+    #: It exists to be able to prove the time axis rather than assume it. With
+    #: no sample counter on the wire, a dropped row shifts every later
+    #: timestamp and leaves no other trace.
+    TELEM_DROPS = 0x04
 
     I_SC_REF = 0x10
     I_BAT_REF = 0x11
@@ -236,7 +273,7 @@ CRC_VECTORS = (
     # write 24.0 V (0x01800000 in Q12.20) to the bus voltage reference
     (bytes([0xAA, 0x01, 0x13, 0x01, 0x80, 0x00, 0x00]), 0x0C95),
     # the reply to the first vector, covering the KLV header as well
-    (bytes([0xFF, 0x8A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04]), 0x9D9A),
+    (bytes([0xFF, 0x4A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04]), 0x98CA),
 )
 
 
@@ -354,6 +391,7 @@ class Response(NamedTuple):
             Status.READ_ONLY: f"register {self.address:#04x} is read-only",
             Status.BAD_OP: "the board did not recognise the operation",
             Status.RANGE: "value out of range for that register",
+            Status.BUSY: "stop the capture before changing this",
         }.get(self.status, f"unknown status {self.status:#04x}")
 
 

@@ -2,6 +2,7 @@ import pytest
 
 from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, BoardStatus,
                                                ControlFlag)
+from interfaz.serial_protocol import telemetry
 from interfaz.serial_protocol.framing import (Op, Register, Response, Status,
                                               from_gain, to_gain)
 from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
@@ -278,23 +279,98 @@ def test_normal_gui_reference_write_updates_only_after_ack(main_window, qtbot):
 def test_normal_gui_streaming_updates_all_live_readouts_and_stops(
     main_window, qtbot
 ):
+    """The Streaming card opens on the five measurements and streams them."""
     connect_virtual(main_window, qtbot)
     main_window.radio_streaming.click()
     qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
 
     assert main_window.stream_started
-    assert list(main_window._latest_sample) == [
-        "Supercapacitor current",
-        "Battery current",
-        "Bus voltage",
-        "Supercapacitor voltage",
-        "Battery voltage",
-    ]
+    assert sorted(main_window._latest_sample) == sorted(
+        telemetry.DISPLAY_ORDER[telemetry.HESS])
 
     main_window.stop_acquisition()
     qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
     assert not main_window.stream_started
-    assert main_window.serial_object._command is None
+    assert not main_window.serial_object._running
+
+
+def test_streaming_carries_a_selection_mixed_across_the_three_pills(
+    main_window, qtbot
+):
+    """A surface and a duty cycle can be watched live beside the bus voltage."""
+    connect_virtual(main_window, qtbot)
+    for name, wanted in (("i_sc", False), ("i_bat", False), ("v_sc", False),
+                         ("v_bat", False), ("v_bus", True), ("s_1", True),
+                         ("d_1", True)):
+        main_window.stream_checks[name].setChecked(wanted)
+
+    main_window.radio_streaming.click()
+    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+
+    assert sorted(main_window._latest_sample) == ["d_1", "s_1", "v_bus"]
+
+    main_window.stop_acquisition()
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
+
+
+def test_switching_pills_never_clears_a_selection(main_window):
+    """The pill scrolls the list; it is not a mode that resets anything."""
+    for name in ("v_bus", "s_2", "d_2"):
+        main_window.export_checks[name].setChecked(True)
+    picked = main_window._export_signals()
+
+    for index in range(len(telemetry.GROUPS)):
+        main_window.export_pill.set_index(index)
+        main_window._apply_signal_group("export")
+        assert main_window._export_signals() == picked
+
+    # And only the current group is on screen.
+    main_window.export_pill.set_index(2)
+    main_window._apply_signal_group("export")
+    # isHidden rather than isVisible: the fixture never shows the window, and
+    # a child of a hidden parent is not "visible" however it was set.
+    shown = [n for n, b in main_window.export_checks.items() if not b.isHidden()]
+    assert shown == list(telemetry.DISPLAY_ORDER[telemetry.DCDC])
+
+
+def test_the_two_cards_keep_separate_selections(main_window):
+    """What you watch and what you record are different decisions."""
+    main_window.export_checks["s_1"].setChecked(True)
+    assert "s_1" in main_window._export_signals()
+    assert "s_1" not in main_window._checked_signals()
+
+
+def test_the_export_rate_rises_as_signals_are_unticked(main_window):
+    """Export speed follows the selection size, with no mode to choose."""
+    for name in main_window.export_checks:
+        main_window.export_checks[name].setChecked(True)
+    all_hz = telemetry.sample_hz(telemetry.mask_of(main_window._export_signals()))
+    assert f"{all_hz:,.0f} Hz" == main_window.label_rate_value.text()
+
+    for name in list(main_window.export_checks)[:-1]:
+        main_window.export_checks[name].setChecked(False)
+    few_hz = telemetry.sample_hz(telemetry.mask_of(main_window._export_signals()))
+    assert few_hz > all_hz
+    assert f"{few_hz:,.0f} Hz" == main_window.label_rate_value.text()
+
+    for name in main_window.export_checks:
+        main_window.export_checks[name].setChecked(False)
+    assert main_window.label_rate_value.text() == "--"
+
+
+def test_the_trigger_only_offers_ticked_physical_channels(main_window):
+    """A dimensionless surface has no level to cross, and an unselected
+    channel is not being sent at all."""
+    for name in main_window.export_checks:
+        main_window.export_checks[name].setChecked(False)
+    main_window.export_checks["s_1"].setChecked(True)
+    main_window.export_checks["d_1"].setChecked(True)
+    assert main_window.combo_trigger_channel.count() == 0
+
+    main_window.export_checks["v_bus"].setChecked(True)
+    channels = [main_window.combo_trigger_channel.itemData(i)
+                for i in range(main_window.combo_trigger_channel.count())]
+    assert channels == ["v_bus"]
 
 
 class RefusingIdentityPort:
@@ -720,3 +796,46 @@ def test_the_preset_button_still_says_what_it_loaded(main_window, qtbot):
     connect_virtual(main_window, qtbot)
     main_window.btn_gain_preset.click()
     assert "Loaded the undecoupled gains" in main_window.label_status.text()
+
+
+def test_a_running_export_locks_its_own_selection(main_window, qtbot, monkeypatch,
+                                                  tmp_path):
+    """The board refuses a mid-capture change, so the boxes must not invite one.
+
+    A checkbox that ticks and then does nothing is worse than one that cannot
+    be ticked: the operator has no way to tell the export ignored them.
+    """
+    # start_export_acquisition writes beside the working directory, which is
+    # the repository when the suite runs from it.
+    monkeypatch.chdir(tmp_path)
+
+    connect_virtual(main_window, qtbot)
+    main_window.radio_export.click()
+    main_window.export_checks["v_bus"].setChecked(True)
+    main_window.spin_export_duration.setValue(0.05)
+
+    main_window.start_export_acquisition()
+    assert not main_window.export_checks["v_bus"].isEnabled()
+    assert not main_window.export_checks["s_1"].isEnabled()
+    assert not main_window.spin_export_duration.isEnabled()
+    # Looking at another group is still allowed; it changes nothing.
+    assert main_window.export_pill.isEnabled()
+
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=5000)
+    assert main_window.export_checks["v_bus"].isEnabled()
+    assert main_window.export_checks["s_1"].isEnabled()
+
+
+def test_the_streaming_selection_can_be_changed_while_it_runs(main_window, qtbot):
+    """Nothing is being written, so a restart costs milliseconds and no data."""
+    connect_virtual(main_window, qtbot)
+    main_window.radio_streaming.click()
+    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+
+    main_window.stream_checks["s_1"].setChecked(True)
+    qtbot.waitUntil(
+        lambda: "s_1" in (main_window._latest_sample or {}), timeout=3000)
+    assert main_window.stream_started
+
+    main_window.stop_acquisition()
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)

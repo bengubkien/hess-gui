@@ -1,47 +1,46 @@
+"""Live streaming: the same wire path as Export, without writing a file."""
 import time
+
 from PyQt6.QtCore import QThread, pyqtSignal
-from interfaz.calibration import calibrate, CalibrationError
-from interfaz.serial_protocol.commands import Command, get_data_names
-from interfaz.serial_protocol.framing import Op, Register
-from interfaz.serial_protocol.protocol import HessSerialPort
+
+from interfaz.acquisition import session
+from interfaz.acquisition.row_assembler import RowAssembler
+from interfaz.serial_protocol import telemetry
 
 PLOT_HZ = 50.0                      # cap on how often the live plot is updated
 
 
 class StreamingWorker(QThread):
-    data_ready = pyqtSignal(float, dict) # timestamp, values_dict
+    data_ready = pyqtSignal(float, dict)  # timestamp, values_dict
     finished = pyqtSignal()
-    status_msg = pyqtSignal(str, str)    # message, type ("success", "error", "info")
+    status_msg = pyqtSignal(str, str)     # message, type
 
-    def __init__(self, serial_port, command, ctrl):
+    def __init__(self, serial_port, mask, ctrl):
         """
-        ctrl: dict shared with MainWindow containing keys:
-            - 'break': bool
+        mask -- selection mask; see interfaz.serial_protocol.telemetry
+        ctrl -- dict shared with MainWindow containing keys:
+                    - 'break': bool
         """
         super().__init__()
         self.serial_port = serial_port
-        self.command = command
+        self.mask = mask
         self.ctrl = ctrl
         self.time_elapsed = 0.0
+        #: The sampling period the board reported, once it has answered.
+        self.period = 0.0
 
     def run(self):
-        signal_names = get_data_names(self.command)
-        n_expected = len(signal_names)
+        assembler = RowAssembler(self.mask)
 
         try:
-            self.serial_port.reset_stream()
-            # Confirmed, not just sent. An unacknowledged command leaves the
-            # window showing "Streaming" over a plot that will never move.
-            started = self.serial_port.write_register(Register.STREAM, self.command)
-            if started is None:
-                raise IOError("the board did not acknowledge the streaming command")
-            if not started.ok:
-                raise IOError(f"the board refused the streaming command: "
-                              f"{started.describe()}")
-        except Exception as e:
-            self.status_msg.emit(f"Failed to send streaming command: {str(e)}", "error")
+            divider, warning = session.start(self.serial_port, self.mask)
+        except Exception as exc:
+            self.status_msg.emit(f"Failed to start streaming: {exc}", "error")
             self.finished.emit()
             return
+        if warning:
+            self.status_msg.emit(warning, "info")
+        self.period = telemetry.period_from_divider(divider)
 
         # ctrl['break'] is cleared by whoever starts this thread, before
         # start(), and never here. Clearing it here was a deadlock: stop() runs
@@ -51,44 +50,28 @@ class StreamingWorker(QThread):
         # enough to hang the window.
         self.time_elapsed = 0.0
 
-        t0 = time.perf_counter()
-        last_plot = 0.0
-        bad_samples = 0
+        last_plot = time.perf_counter()
         warned_backlog = False
 
         while not self.ctrl['break']:
             try:
                 packets = self.serial_port.read_packets(
-                    accept_keys={self.command})
-                now = time.perf_counter() - t0
-
-                if not packets:
+                    accept_keys=assembler.keys)
+                rows = assembler.feed(packets)
+                if not rows:
                     continue
 
-                # Only the newest sample is displayed, so scan the batch
-                # cheaply and calibrate once - at 23k packets/s, converting
-                # every one just to discard it would starve the GUI.
-                newest = None
-                for key, payload in packets:
-                    if len(payload) == 2 * n_expected:
-                        newest = (key, payload)
-                    else:
-                        bad_samples += 1
-
-                latest = None
-                if newest is not None:
-                    key, payload = newest
-                    try:
-                        latest = {signal_names[i]: calibrate(key, i, c)
-                                  for i, c in enumerate(HessSerialPort.words(payload))}
-                    except CalibrationError:
-                        bad_samples += 1
-
-                # the newest sample is the live value; the rest of the batch is
-                # skipped rather than flooding the plot with thousands of points
-                if latest is not None and now - last_plot >= 1.0 / PLOT_HZ:
-                    self.time_elapsed = now
-                    self.data_ready.emit(now, latest)
+                # Only the newest row is displayed, so the rest of the batch is
+                # skipped rather than flooding the plot with thousands of
+                # points. At up to 12 kHz, decoding every row just to discard
+                # it would starve the GUI.
+                now = time.perf_counter()
+                if now - last_plot >= 1.0 / PLOT_HZ:
+                    # The time axis is the board's, not the host's: row n was
+                    # sampled at n * period, whenever it happened to arrive.
+                    stamp = (assembler.rows - 1) * self.period
+                    self.time_elapsed = stamp
+                    self.data_ready.emit(stamp, telemetry.decode_row(rows[-1]))
                     last_plot = now
 
                 if not warned_backlog and self.serial_port.backlog > 32768:
@@ -101,17 +84,21 @@ class StreamingWorker(QThread):
                 self.status_msg.emit(f"Streaming error: {str(e)}", "error")
                 break
 
-        dropped = self.serial_port.frames_dropped + bad_samples
-        if dropped:
-            self.status_msg.emit(
-                f"{dropped} trama(s) descartada(s) por el lector.", "info")
-
-        # Stop command on device. The reply is not waited for: this also runs
-        # after an error, and a board that stopped answering must not turn
-        # stopping a capture into another stall.
-        try:
-            self.serial_port.send_frame(Op.WRITE, Register.STREAM, Command.STOP)
-            self.serial_port.reset_stream()
-        except Exception:
-            pass
+        dropped_rows = session.stop(self.serial_port)
+        self._report_health(assembler, dropped_rows)
         self.finished.emit()
+
+    # ------------------------------------------------------------------
+    def _report_health(self, assembler, dropped_rows):
+        notes = []
+        if self.serial_port.frames_dropped:
+            notes.append(f"{self.serial_port.frames_dropped} trama(s) "
+                         f"descartada(s) por el lector")
+        if assembler.partial_rows:
+            notes.append(f"{assembler.partial_rows} fila(s) incompleta(s)")
+        if assembler.bad_rows:
+            notes.append(f"{assembler.bad_rows} fila(s) fuera de rango")
+        if dropped_rows:
+            notes.append(f"{dropped_rows} fila(s) perdida(s) en la placa")
+        if notes:
+            self.status_msg.emit(", ".join(notes) + ".", "info")

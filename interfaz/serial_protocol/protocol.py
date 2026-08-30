@@ -4,8 +4,18 @@ The board streams KLV packets back to back:
 
     FF | (key << 4) | len | payload            (len = payload bytes only)
 
-Data packets (keys 1-7) carry one 16-bit ADC count per signal.  Key 8 is the
-board's reply to a command frame, and carries its own CRC (see framing.py).
+Data packets (keys 0-3) carry one chunk of a telemetry row -- raw values, in
+the widths the active selection implies; the key is the chunk's position in the
+row.  Key 4 is the board's reply to a command frame, and carries its own CRC
+(see framing.py).
+
+This layer does not know what a chunk contains and does not try to: which words
+are 12-bit ADC counts and which are 32-bit controller quantities depends on the
+selection, which the acquisition workers hold.  So the range check that used to
+live here moved to :class:`~interfaz.acquisition.row_assembler.RowAssembler`,
+which has the mask.  What is left here is framing -- sync, length, continuity --
+and continuity is the stronger guard anyway, because it catches bytes lost
+*inside* a packet whatever the packet holds.
 
 Framing is only reliable if the byte stream is read *continuously*.  Flushing
 the driver buffer part way through a capture cuts packets in half, and the
@@ -31,8 +41,8 @@ from interfaz.serial_protocol.framing import (RESPONSE_KEY, Op, frame,
                                               parse_response)
 
 SYNC = 0xFF
-MAX_ADC_COUNT = 0x0FFF          # 12-bit ADC: a larger word means misalignment
-DATA_KEYS = frozenset({1, 2, 3, 4, 5, 6, 7})
+#: Keys a telemetry chunk can arrive on: chunk *k* of a row travels on key k.
+DATA_KEYS = frozenset({0, 1, 2, 3})
 _MAX_BUFFER = 1 << 16           # safety valve; framing never needs this much
 
 #: How long the stream must be quiet before a packet sitting at the end of the
@@ -262,12 +272,15 @@ class HessSerialPort(Serial):
 
     @staticmethod
     def _reject_reason(key, payload, accept_keys):
-        """Devuelve el motivo de rechazo, o None si el paquete es aceptable."""
+        """Devuelve el motivo de rechazo, o None si el paquete es aceptable.
+
+        Ya no se mira el contenido. Un pedazo de fila lleva valores de anchos
+        distintos segun la seleccion vigente, que este nivel no conoce; el
+        control de rango de las cuentas del ADC lo hace RowAssembler, que si la
+        conoce.
+        """
         if accept_keys is not None and key not in accept_keys:
             return f"clave inesperada {key}"
-        if key in DATA_KEYS:
-            if any(w > MAX_ADC_COUNT for w in HessSerialPort.words(payload)):
-                return "palabra fuera del rango de 12 bits"
         return None
 
     @staticmethod

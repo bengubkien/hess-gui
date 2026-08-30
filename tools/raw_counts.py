@@ -20,13 +20,14 @@ import time
 from serial import SerialException
 from serial.tools import list_ports
 
-from interfaz.serial_protocol.commands import get_short_names
+from interfaz.acquisition.row_assembler import RowAssembler
+from interfaz.serial_protocol import telemetry
 from interfaz.serial_protocol.framing import Op, Register
-from interfaz.serial_protocol.protocol import HessSerialPort
 
-# Comando por defecto: 7 = todas las senales. Con --cmd N se puede pedir otro,
-# para comprobar si el problema depende del canal que se transmite.
-CMD_POR_DEFECTO = 7
+# Seleccion por defecto: las cinco medidas fisicas, que es lo que este script
+# existe para mirar en crudo. Con --signals a,b,c se puede pedir cualquier
+# combinacion de las trece; los nombres son los de telemetry.CANONICAL.
+SENALES_POR_DEFECTO = list(telemetry.DISPLAY_ORDER[telemetry.HESS])
 
 
 def list_available():
@@ -46,15 +47,19 @@ def resolve_port(arg):
 
 def main():
     args = sys.argv[1:]
-    cmd = CMD_POR_DEFECTO
-    if "--cmd" in args:
-        k = args.index("--cmd")
-        cmd = int(args[k + 1])
+    nombres = list(SENALES_POR_DEFECTO)
+    if "--signals" in args:
+        k = args.index("--signals")
+        nombres = [n.strip() for n in args[k + 1].split(",") if n.strip()]
         del args[k:k + 2]
-    nombres = get_short_names(cmd)
-    if not nombres:
-        print(f"comando {cmd} no es de datos (validos 1-7)", file=sys.stderr)
+    desconocidas = [n for n in nombres if n not in telemetry.BY_NAME]
+    if desconocidas:
+        print(f"senales desconocidas: {', '.join(desconocidas)}", file=sys.stderr)
+        print(f"validas: {', '.join(s.name for s in telemetry.CANONICAL)}",
+              file=sys.stderr)
         return 1
+    mask = telemetry.mask_of(nombres)
+    nombres = telemetry.names_of(mask)      # orden del cable
     # allow a bare sample count as the only argument
     if args and args[0].isdigit():
         args = [None] + args
@@ -96,7 +101,15 @@ def main():
     # durante la captura (sobre todo por SSH) frena el lazo, el buffer se
     # atrasa y se pierden bytes, que es indistinguible de un fallo de la placa.
     sp.reset_stream()
-    sp.send_frame(Op.WRITE, Register.STREAM, cmd)
+    sp.send_frame(Op.WRITE, Register.STREAM, 0)
+    time.sleep(0.05)
+    sp.reset_stream()
+    sp.send_frame(Op.WRITE, Register.STREAM, 0)  # por si quedo algo en vuelo
+    sp.write_register(Register.TELEM_SEL, mask)
+    div = sp.read_register(Register.TELEM_DIV)
+    sp.send_frame(Op.WRITE, Register.STREAM, 1)
+
+    ensamblador = RowAssembler(mask)
     muestras = []
     deadline = time.monotonic() + 10.0
     try:
@@ -105,11 +118,9 @@ def main():
                 print("Timed out waiting for data. Check the cable and the port.",
                       file=sys.stderr)
                 break
-            for key, payload in sp.read_packets(accept_keys={cmd}):
-                counts = HessSerialPort.words(payload)
-                if len(counts) != len(nombres):
-                    continue
-                muestras.append(counts)
+            for fila in ensamblador.feed(
+                    sp.read_packets(accept_keys=ensamblador.keys)):
+                muestras.append([fila[nm] for nm in nombres])
                 deadline = time.monotonic() + 10.0
                 if len(muestras) >= n:
                     break
@@ -119,11 +130,17 @@ def main():
         finally:
             sp.close()
 
-    print(f"# {port} @ 921600 - cuentas crudas del ADC, sin calibrar")
+    periodo = (telemetry.period_from_divider(div.value)
+               if div is not None and div.ok else telemetry.sample_period(mask))
+    print(f"# {port} @ 921600 - valores crudos, sin convertir")
+    print(f"# muestreo por hardware: {1.0 / periodo:.1f} Hz "
+          f"({periodo * 1e6:.2f} us por fila)")
     for counts in muestras:
-        print("  ".join(f"{nm}={c:4d}" for nm, c in zip(nombres, counts)))
+        print("  ".join(f"{nm}={c:d}" for nm, c in zip(nombres, counts)))
     print(f"# {len(muestras)} muestras | tramas rechazadas: {sp.frames_dropped}"
-          f" | desbordes de buffer: {sp.overflows}")
+          f" | desbordes de buffer: {sp.overflows}"
+          f" | filas incompletas: {ensamblador.partial_rows}"
+          f" | filas fuera de rango: {ensamblador.bad_rows}")
     for motivo, cuenta in sorted(sp.rejects.items(), key=lambda kv: -kv[1]):
         print(f"#   {cuenta:6d}  {motivo}")
     return 0

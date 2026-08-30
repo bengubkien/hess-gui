@@ -1,54 +1,17 @@
-"""Telemetry keys and signal tables, shared with the FPGA firmware.
+"""Control-configuration bits and board status, shared with the FPGA firmware.
 
-This module is about the board -> PC direction only. Data packets (KLV keys
-1-7) stream raw 12-bit ADC counts and the host applies the calibration (see
-calibration.py). That direction is unchanged and validated; nothing here moved
-in the protocol rework.
+This module is about how the board is *configured*: the control configuration
+word (register 0x00), the read-only state word (0x70), and the gain sets that
+are known to work. Commands, references and framing live in framing.py.
 
-The other direction -- commands, references, configuration -- lives in
-framing.py. It used to live here too, as bare opcodes 0x00-0x0F plus a 0x1F
-escape hatch, dispatched on the raw value of whatever byte arrived. Selecting a
-stream is now a write to register 0x01, and loading a reference is a write to
-0x10-0x13, both inside a framed and checksummed nine-byte frame.
-
-The FPGA samples five channels in a fixed order, set by acquisition_subsystem:
-
-    channel 1 -> i_sc      channel 2 -> v_bus     channel 3 -> i_bat
-    channel 4 -> v_sc      channel 5 -> v_bat
-
-So the paired commands carry one cascade each: ISC_VBUS is the
-supercapacitor current with the bus voltage it regulates, and IBAT_VSC is
-the battery current with the supercapacitor voltage it regulates. ALL sends
-i_sc, i_bat, v_bus, v_sc, v_bat -- five signals, a 12-byte packet.
-
-v_bat is reachable only through ALL: it has no key of its own, because the
-4-bit KLV key field has no free code left below 8. v_bat is appended last, so
-the first eight payload bytes of an ALL packet are unchanged from when it
-carried four signals. The 4-bit length field also caps any packet at 15 payload
-bytes, i.e. seven 16-bit signals; five are used.
-
-Keep get_data_names() and calibration.CALIBRATION_MAP in the same order as
-the payload: both are indexed by the signal's position within the packet.
+It used to also define telemetry: a ``Command`` enum of eight streaming modes
+and a ``_SIGNALS`` table saying which signals each fixed KLV packet carried.
+Both are gone. The board no longer has fixed packets -- the interface writes a
+selection mask to register 0x02 and the board packs what was asked for -- so
+what a packet contains is a property of the selection, and lives in
+telemetry.py with the rest of the signal table.
 """
-from enum import IntEnum, IntFlag
-
-
-class Command(IntEnum):
-    """Telemetry stream modes -- the values register 0x01 accepts.
-
-    Writing STOP stops the stream. The board rejects anything above ALL with
-    Status.RANGE rather than applying it, because a mode the packer has no case
-    for would simply stop the telemetry with no indication why.
-    """
-
-    STOP = 0
-    ISC = 1
-    IBAT = 2
-    VBUS = 3
-    VSC = 4
-    ISC_VBUS = 5
-    IBAT_VSC = 6
-    ALL = 7
+from enum import IntFlag
 
 
 class ControlFlag(IntFlag):
@@ -185,37 +148,6 @@ class BoardStatus(IntFlag):
 #: masked off here so that a future board reporting more does not make an
 #: unknown bit look like a closed switch.
 STATUS_MASK = 0x0003
-
-
-#: What each data command carries, in payload order: (display name, short
-#: label). One table, so the GUI and the command-line tools in tools/ cannot
-#: drift apart -- they used to keep private copies, and a packet gaining a
-#: signal silently broke the ones that were not updated.
-_SIGNALS = {
-    Command.ISC:      [("Supercapacitor current",  "I_sc")],
-    Command.IBAT:     [("Battery current",         "I_bat")],
-    Command.VBUS:     [("Bus voltage",             "V_bus")],
-    Command.VSC:      [("Supercapacitor voltage",  "V_sc")],
-    Command.ISC_VBUS: [("Supercapacitor current",  "I_sc"),
-                       ("Bus voltage",             "V_bus")],
-    Command.IBAT_VSC: [("Battery current",         "I_bat"),
-                       ("Supercapacitor voltage",  "V_sc")],
-    Command.ALL:      [("Supercapacitor current",  "I_sc"),
-                       ("Battery current",         "I_bat"),
-                       ("Bus voltage",             "V_bus"),
-                       ("Supercapacitor voltage",  "V_sc"),
-                       ("Battery voltage",         "V_bat")],
-}
-
-
-def get_data_names(command: int) -> list[str]:
-    """Display names of the signals in a data packet, in payload order."""
-    return [name for name, _ in _SIGNALS.get(command, ())]
-
-
-def get_short_names(command: int) -> list[str]:
-    """Short column labels for the same signals, for tabular output."""
-    return [short for _, short in _SIGNALS.get(command, ())]
 
 
 #: Gain sets that are known to work, by whether the decoupling is engaged.

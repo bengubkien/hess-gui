@@ -24,10 +24,9 @@ import time
 
 from serial import Serial
 
-from interfaz.calibration import to_counts
+from interfaz.serial_protocol import telemetry
 from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS,
-                                               STATUS_MASK, BoardStatus,
-                                               Command)
+                                               STATUS_MASK, BoardStatus)
 from interfaz.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
                                               REFERENCE_REGISTERS, Op,
                                               Register, Status, from_fixed,
@@ -39,8 +38,11 @@ from interfaz.serial_protocol.protocol import HessSerialPort, SYNC
 VIRTUAL_PORT_ID = "__virtual__"
 VIRTUAL_PORT_LABEL = "Virtual device"
 
-SAMPLE_HZ = 1000.0          # synthetic sample rate
-MAX_BURST = int(SAMPLE_HZ)  # at most 1 s of catch-up per generate()
+#: Rows of catch-up this device will synthesise in one go. The row period is
+#: whatever the selection implies, so at the fastest selection this is a little
+#: under a second of backlog; past that, a stalled consumer simply loses
+#: samples, which is what a real link does too.
+MAX_BURST = 12_000
 
 #: The command frame's sync byte. Named apart from protocol.SYNC (0xFF, the
 #: telemetry header) because both appear in this file and confusing them would
@@ -56,18 +58,6 @@ GAIN_REGISTERS = (Register.LAMBDA_SC, Register.ALPHA_SC,
 #: of the other.
 LIVE_REGISTERS = (Register.LAMBDA_SC_LIVE, Register.ALPHA_SC_LIVE,
                   Register.LAMBDA_BAT_LIVE, Register.ALPHA_BAT_LIVE)
-
-#: Signal order per data command. Must match calibration.CALIBRATION_MAP,
-#: which is indexed by the signal position within the packet.
-CHANNELS = {
-    Command.ISC:      ('i_sc',),
-    Command.IBAT:     ('i_bat',),
-    Command.VBUS:     ('v_bus',),
-    Command.VSC:      ('v_sc',),
-    Command.ISC_VBUS: ('i_sc', 'v_bus'),
-    Command.IBAT_VSC: ('i_bat', 'v_sc'),
-    Command.ALL:      ('i_sc', 'i_bat', 'v_bus', 'v_sc', 'v_bat'),
-}
 
 #: Which reference register holds which signal. Inverted from the protocol's
 #: own table rather than written out again, so the two cannot disagree.
@@ -100,12 +90,20 @@ def waveforms(t: float, refs: dict) -> dict:
         # with no register of its own. A battery under load sags slowly, so a
         # small drift is a more honest stand-in than a sine.
         'v_bat': 24.0 - 0.5 * _triangle(t, 23.0),
+
+        # The controller's own variables. The surfaces are tracking errors, so
+        # they hover near zero and change sign -- which is what makes them
+        # useful here: a decoder that loses the sign shows it immediately. The
+        # duty cycles sit where a boost converter at this ratio would.
+        's_1': 0.30 * math.sin(2 * math.pi * t / 2.0),
+        's_2': -0.20 * math.sin(2 * math.pi * t / 5.0),
+        'alpha_1': 10.0 + 0.5 * _triangle(t, 13.0),
+        'lambda_1': 0.5 + 0.05 * _triangle(t, 17.0),
+        'alpha_2': 10.0 + 0.5 * _triangle(t, 19.0),
+        'lambda_2': 0.5 + 0.05 * _triangle(t, 29.0),
+        'd_1': 0.50 + 0.05 * math.sin(2 * math.pi * t / 3.5),
+        'd_2': 0.45 + 0.05 * math.sin(2 * math.pi * t / 4.5),
     }
-
-
-def _packet(key: int, counts) -> bytes:
-    payload = b''.join(int(c).to_bytes(2, 'big') for c in counts)
-    return bytes([SYNC, (key << 4) | len(payload)]) + payload
 
 
 class VirtualHessPort(HessSerialPort):
@@ -132,8 +130,11 @@ class VirtualHessPort(HessSerialPort):
         self._generated = 0
         self._refs = dict(DEFAULT_REFS)
 
-        #: Register 0x01. None while stopped, mirroring the firmware's 0.
-        self._command = None
+        #: Register 0x01: whether telemetry is running.
+        self._running = False
+        #: Register 0x02: the selection mask. Nothing is sent until it is set,
+        #: mirroring the firmware, where an empty plan produces no packets.
+        self._sel = 0
         #: Register 0x00, the control configuration word. Stored so a write is
         #: accepted and can be inspected from a test; it deliberately does not
         #: alter the synthetic waveforms, which model a plant, not a controller.
@@ -160,7 +161,7 @@ class VirtualHessPort(HessSerialPort):
     # ------------------------------------------------------------------
     def close(self):
         with self._lock:
-            self._command = None
+            self._running = False
             self._pending.clear()
             self._rx.clear()
         self.is_open = False
@@ -256,10 +257,20 @@ class VirtualHessPort(HessSerialPort):
                 self.control_config = value & CONFIG_MASK
                 return Status.OK, self.control_config
             if address == Register.STREAM:
-                if value > Command.ALL:
-                    return Status.RANGE, self._stream_mode()
-                self._set_stream(value)
+                if value > 1:
+                    return Status.RANGE, int(self._running)
+                self._set_stream(bool(value))
                 return Status.OK, value
+            if address == Register.TELEM_SEL:
+                if self._running:
+                    # Frozen while running, exactly as the firmware freezes it:
+                    # a plan that changed mid-capture would put rows of two
+                    # shapes on the wire with nothing to tell them apart.
+                    return Status.BUSY, self._sel
+                self._sel = value & 0x1FFF
+                return Status.OK, self._sel
+            if address in (Register.TELEM_DIV, Register.TELEM_DROPS):
+                return Status.READ_ONLY, self._read_telem(address)
             if address in REFERENCE_OF:
                 self._refs[REFERENCE_OF[address]] = from_fixed(value)
                 return Status.OK, value & 0xFFFFFFFF
@@ -275,18 +286,30 @@ class VirtualHessPort(HessSerialPort):
             if address == Register.CONFIG:
                 return Status.OK, self.control_config
             if address == Register.STREAM:
-                return Status.OK, self._stream_mode()
+                return Status.OK, int(self._running)
+            if address in (Register.TELEM_SEL, Register.TELEM_DIV,
+                           Register.TELEM_DROPS):
+                return Status.OK, self._read_telem(address)
             if address in REFERENCE_OF:
                 return Status.OK, to_fixed(self._refs[REFERENCE_OF[address]]) & 0xFFFFFFFF
             return Status.BAD_ADDR, 0
 
         return Status.BAD_OP, 0
 
-    def _stream_mode(self) -> int:
-        return int(self._command) if self._command is not None else 0
+    def _read_telem(self, address) -> int:
+        if address == Register.TELEM_SEL:
+            return self._sel
+        if address == Register.TELEM_DIV:
+            # Computed from the selection, the way the board computes it, so a
+            # divider mismatch between the two implementations shows up here
+            # rather than as a wrong time axis on real hardware.
+            return telemetry.divider(self._sel) if self._sel else 0
+        # This board never falls behind: it synthesises exactly as many rows as
+        # wall-clock time allows, so there is nothing to drop.
+        return 0
 
-    def _set_stream(self, value):
-        self._command = Command(value) if value else None
+    def _set_stream(self, running: bool):
+        self._running = running
         self._t0 = time.perf_counter()
         self._generated = 0
 
@@ -294,20 +317,28 @@ class VirtualHessPort(HessSerialPort):
     # generation
     # ------------------------------------------------------------------
     def _generate(self):
-        """Top up the byte stream to match elapsed wall-clock time."""
-        if self._command is None:
+        """Top up the byte stream to match elapsed wall-clock time.
+
+        Rows are produced on the board's own period, the one the divider
+        implies, so a capture from this device has the same time base a real
+        one would -- which is what lets the workers' t = n*Ts arithmetic be
+        exercised without hardware.
+        """
+        if not self._running or not self._sel:
             return
-        due = int((time.perf_counter() - self._t0) * SAMPLE_HZ)
+        period = telemetry.sample_period(self._sel)
+        due = int((time.perf_counter() - self._t0) / period)
         if due <= self._generated:
             return
         # If the consumer stalled, skip the backlog rather than synthesising an
         # unbounded burst; a real link would simply have lost those samples.
         start = max(self._generated, due - MAX_BURST)
-        names = CHANNELS[self._command]
+        names = telemetry.names_of(self._sel)
         for k in range(start, due):
-            values = waveforms(k / SAMPLE_HZ, self._refs)
-            self._pending.extend(_packet(self._command, [
-                to_counts(self._command, i, values[name])
-                for i, name in enumerate(names)]))
+            values = waveforms(k * period, self._refs)
+            raw = {name: telemetry.BY_NAME[name].encode(values[name])
+                   for name in names}
+            for packet in telemetry.pack_row(self._sel, raw):
+                self._pending.extend(packet)
         self._generated = due
 

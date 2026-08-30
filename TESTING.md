@@ -39,8 +39,23 @@ The tests cover the normal operator workflow first:
 - hand a gain box over to the adaptive law when it is enabled -- read-only, but
   still following the board so the gain can be watched evolve -- and give it
   back when it is disabled;
-- receive every supported telemetry mode and calibrate normal HESS values;
-- start, display, export, and stop acquisition cleanly;
+- receive every signal in the table, alone and mixed across the three groups,
+  and decode each one into its normal operating range;
+- agree with the firmware about how a selection is packed: the same chunk
+  layouts and sampling dividers appear in `boost-fw/tb/phase_1/tb_telemetry_plan.v`,
+  and both sides sweep all 8191 selections to prove none needs a fifth packet;
+- rebuild rows from chunks, discard a row whose chunk sequence broke, and
+  resynchronise on the next one -- including the case a whole missing row
+  cannot be detected, which is asserted so it stays a known limit;
+- reconstruct time as `n * Ts` from the divider the board reports, with no host
+  arrival timestamps involved;
+- keep a selection when the group pill is switched, and keep the Streaming and
+  Export selections independent of each other;
+- start, display, export, and stop acquisition cleanly, and refuse to change a
+  selection while a capture is running;
+- write a CSV of only the selected signals with units in the header, beside a
+  sidecar `.meta.json` carrying the scales, the sampling period and the
+  protocol version;
 - handle fragmented serial reads without losing valid packets.
 
 They also check CRC corruption, timeouts, invalid framing, and explicit register
