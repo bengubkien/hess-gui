@@ -2553,6 +2553,34 @@ class MainWindow(QMainWindow):
         self._board_status = BoardStatus(response.value & STATUS_MASK)
         return True
 
+    def _suspend_status_poll(self):
+        """Take the interlock poll off the wire for the length of a capture.
+
+        Every poll is a register read, and a reply outranks telemetry in the
+        packer: twelve bytes is about 130 us on the wire while the fastest
+        sampling period is 80 us, so one poll reliably costs a row -- more when
+        the adaptive law adds four live-gain reads on top.
+
+        The switch positions then go *unknown* rather than stale, which is the
+        safe direction: :meth:`_stages_live` reads unknown as live, so the
+        controls that step the duty cycle lock themselves for the duration
+        instead of acting on an answer from before the capture started.
+        Reconfiguring the controller mid-experiment is not something to offer
+        anyway.
+        """
+        self._status_timer.stop()
+        self._board_status = None
+        self._apply_capabilities()
+
+    def _resume_status_poll(self):
+        """Put it back, with one immediate read so the panel is not left dark."""
+        if not self._connected():
+            return
+        self._read_board_status()
+        self._apply_capabilities()
+        self._status_timer.setInterval(STATUS_POLL_MS)
+        self._status_timer.start()
+
     def _poll_board_status(self):
         """Timer slot: refresh the switch positions and the controls they gate.
 
@@ -2560,7 +2588,7 @@ class MainWindow(QMainWindow):
         second and the answer changes when somebody moves a switch, so almost
         every tick would otherwise restyle a panel that did not move.
         """
-        if not self._connected():
+        if not self._connected() or self._is_acquiring():
             return
         before = self._board_status
 
@@ -2882,10 +2910,12 @@ class MainWindow(QMainWindow):
 
         self.csv_worker.start()
         self._lock_export_selection(True)
+        self._suspend_status_poll()
         self._update_transport()
 
     def export_acquisition_finished(self, filename):
         self.enable_lectura_signal.emit()
+        self._resume_status_poll()
         self._lock_export_selection(False)
         self._update_trigger_controls()
         self._update_transport()
@@ -2937,11 +2967,13 @@ class MainWindow(QMainWindow):
         # note in StreamingWorker.run.
         self.ctrl['break'] = False
         self.streaming_worker.start()
+        self._suspend_status_poll()
         self._update_transport()
         styles.set_status_text(self.label_status, "Streaming", "success")
 
     def streaming_finished(self):
         self.enable_lectura_signal.emit()
+        self._resume_status_poll()
         self.stream_started = False
         self._update_transport()
         self._finish_status("Paused" if self._paused else "Streaming stopped")

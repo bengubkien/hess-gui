@@ -29,7 +29,7 @@ def wait_for_rows(port, mask, timeout=1.0):
     while time.monotonic() < deadline:
         rows = assembler.feed(port.read_packets(assembler.keys, block=False))
         if rows:
-            return rows
+            return [sample.raw for sample in rows]
         time.sleep(0.002)
     raise AssertionError(f"no telemetry received for selection {mask:#06x}")
 

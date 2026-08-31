@@ -104,7 +104,7 @@ class HessSerialPort(Serial):
         A trailing partial packet is kept for the next call instead of being
         thrown away, so framing survives across reads and no sample is lost.
 
-        Replies (key 8) never appear in the result. They are decoded and queued
+        Replies (key 4) never appear in the result. They are decoded and queued
         for :meth:`take_responses` regardless of ``accept_keys``, because the
         thread that wants them is not the thread reading the port.
 

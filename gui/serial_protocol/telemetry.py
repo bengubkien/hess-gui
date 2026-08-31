@@ -195,7 +195,7 @@ DCDC = "DC-DC"
 #: and a full selection needs five. Interleaving the narrow signals between the
 #: wide ones fills those holes and brings it to four, which is the arithmetic
 #: minimum (19 words at 5 per packet). Four packets is also what makes keys
-#: 12-15 sufficient.
+#: 0-3 sufficient.
 #:
 #: ``tb_telemetry_planner`` and :func:`test_no_selection_needs_a_fifth_chunk` both
 #: check that bound exhaustively, so this order cannot be changed casually.

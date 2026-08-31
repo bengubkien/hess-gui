@@ -75,16 +75,19 @@ class CsvAcquisitionWorker(QThread):
                 self.status_msg.emit(warning, "info")
             self.period = telemetry.period_from_divider(divider)
 
-            # The trigger consumes rows before recording starts, and those rows
-            # are not part of the capture -- so the sample index the time axis
-            # is built from starts counting after it.
-            first_index = 0
+            # The first row that reaches the file is t = 0, whether that is
+            # the first row of the capture or the one that crossed the trigger.
+            # Rows consumed while waiting for a trigger are not part of the
+            # capture and must not push the origin forward: doing so started
+            # the CSV at a nonzero time, and once the wait outlasted the
+            # requested duration it ended the export before a single row was
+            # written.
+            origin = None
             pending = []
             if self.trigger_config.get('enabled', False):
                 pending = self.wait_for_trigger(assembler)
                 if pending is None:
                     return
-                first_index = assembler.rows - len(pending)
 
             now_dt = datetime.datetime.now()
             stem = now_dt.strftime("%Y-%m-%d-%H_%M_%S_%f")
@@ -104,17 +107,23 @@ class CsvAcquisitionWorker(QThread):
                         continue
 
                     stop_now = False
-                    for row in batch:
-                        # t = n * Ts, with n counted by the assembler. Nothing
-                        # here uses when the host saw the bytes: the adapter
-                        # delivers them in batches and holds each one for
-                        # milliseconds, so arrival time says nothing about
-                        # measurement time.
-                        stamp = (first_index + written) * self.period
+                    for sample in batch:
+                        if origin is None:
+                            origin = sample.slot
+                        # The board's sampling slot, not the number of rows
+                        # written. A row the board sent and we could not use
+                        # still consumed a tick, and that gap belongs in the
+                        # time column -- closing it up would slide every later
+                        # sample earlier and compress the transient.
+                        #
+                        # Nothing here uses when the host saw the bytes: the
+                        # adapter delivers them in batches and holds each one
+                        # for milliseconds.
+                        stamp = (sample.slot - origin) * self.period
                         if stamp > self.duration:
                             stop_now = True
                             break
-                        values = telemetry.decode_row(row)
+                        values = telemetry.decode_row(sample.raw)
                         writer.writerow(
                             [f"{stamp:.9f}"] +
                             [f"{values[name]:.6f}" for name in columns])
@@ -122,9 +131,10 @@ class CsvAcquisitionWorker(QThread):
 
                     now = time.perf_counter()
                     if batch and now - last_plot >= 1.0 / PLOT_HZ:
-                        stamp = min((first_index + written - 1) * self.period,
+                        stamp = min((batch[-1].slot - origin) * self.period,
                                     self.duration)
-                        self.data_ready.emit(stamp, telemetry.decode_row(batch[-1]))
+                        self.data_ready.emit(
+                            stamp, telemetry.decode_row(batch[-1].raw))
                         last_plot = now
 
                     if stop_now:
@@ -225,8 +235,8 @@ class CsvAcquisitionWorker(QThread):
 
         while self._is_running:
             batch = self._rows(assembler)
-            for index, row in enumerate(batch):
-                current = decode(row[channel])
+            for index, sample in enumerate(batch):
+                current = decode(sample.raw[channel])
                 if previous is not None and threshold_crossed(
                         previous, current, level, edge):
                     self.status_msg.emit("Trigger activated!", "success")

@@ -27,9 +27,23 @@ left spare.
 No Qt and no serial imports here, so the whole thing is testable without a
 display or a board.
 """
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 from gui.serial_protocol import telemetry
+
+
+class Sample(NamedTuple):
+    """One assembled row, and where it sits on the board's own time axis.
+
+    ``slot`` is the count of sampling ticks since the capture began, not the
+    count of rows delivered. The two differ whenever a row is discarded, and
+    the difference is the whole point: ``t = slot * Ts`` keeps a gap where the
+    lost sample was, while ``t = delivered * Ts`` would silently close it up
+    and slide every later sample earlier in time.
+    """
+
+    slot: int
+    raw: Dict[str, int]
 
 
 class RowAssembler:
@@ -52,9 +66,12 @@ class RowAssembler:
         #: means the reader was misaligned inside an otherwise well-formed
         #: packet.
         self.bad_rows = 0
-        #: Complete rows handed out since the assembler was created. This is
-        #: ``n`` in ``t[n] = n * Ts``.
+        #: Complete rows handed out since the assembler was created.
         self.rows = 0
+        #: Sampling ticks accounted for since the capture began -- delivered
+        #: rows plus the ones detected and thrown away. This is the ``n`` of
+        #: ``t[n] = n * Ts``; see :class:`Sample`.
+        self.slot = 0
 
         self._pending: Dict[str, int] = {}
         self._next_index = 0
@@ -65,19 +82,26 @@ class RowAssembler:
 
     # ------------------------------------------------------------------
     def reset(self) -> None:
-        """Drop any half-built row. Call between captures, never during one."""
+        """Drop any half-built row. Call between captures, never during one.
+
+        The slot counter goes with it: it measures time from the start of a
+        capture, so carrying it into the next one would offset that capture's
+        whole time axis.
+        """
         self._pending = {}
         self._next_index = 0
         self._orphaned = False
+        self.slot = 0
 
     # ------------------------------------------------------------------
-    def feed(self, packets: Iterable[Tuple[int, bytes]]) -> List[Dict[str, int]]:
+    def feed(self, packets: Iterable[Tuple[int, bytes]]) -> List[Sample]:
         """Consume packets and return the rows they completed.
 
-        Each returned row is ``{signal name: raw integer}`` covering the whole
-        selection. Decoding to engineering units is
-        :func:`telemetry.decode_row`; it is kept separate so a caller that only
-        needs some of the columns does not pay for the rest.
+        Each result is a :class:`Sample`: the physical slot it occupied and
+        ``{signal name: raw integer}`` covering the whole selection. Decoding to
+        engineering units is :func:`telemetry.decode_row`; it is kept separate
+        so a caller that only needs some of the columns does not pay for the
+        rest.
         """
         finished = []
         for key, payload in packets:
@@ -87,7 +111,7 @@ class RowAssembler:
         return finished
 
     # ------------------------------------------------------------------
-    def _feed_one(self, key: int, payload: bytes) -> Optional[Dict[str, int]]:
+    def _feed_one(self, key: int, payload: bytes) -> Optional[Sample]:
         chunk = self._by_key.get(key)
         if chunk is None:
             # A key outside the active plan. Either the selection changed under
@@ -125,6 +149,11 @@ class RowAssembler:
         self._pending = {}
         self._next_index = 0
 
+        # The tick is accounted for either way: a row the board sampled and
+        # sent reached us, so the clock moved on whether or not we can use it.
+        slot = self.slot
+        self.slot += 1
+
         if not telemetry.raw_looks_valid(row):
             # Every word framed correctly and the sequence was intact, but an
             # ADC count came back larger than the converter can produce. That
@@ -134,7 +163,7 @@ class RowAssembler:
             return None
 
         self.rows += 1
-        return row
+        return Sample(slot, row)
 
     # ------------------------------------------------------------------
     def _discard(self) -> None:
@@ -147,10 +176,12 @@ class RowAssembler:
         lost row; the ``_orphaned`` latch is what stops the second shape being
         counted once per leftover chunk.
         """
-        if self._next_index:
+        if self._next_index or not self._orphaned:
             self.partial_rows += 1
-        elif not self._orphaned:
-            self.partial_rows += 1
+            # One sampling tick is gone. Advancing the slot is what leaves a
+            # hole in the time axis instead of pulling the next sample back
+            # into the missing one's place.
+            self.slot += 1
         self._orphaned = True
         self._pending = {}
         self._next_index = 0

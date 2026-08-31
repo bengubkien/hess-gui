@@ -135,6 +135,13 @@ class VirtualHessPort(HessSerialPort):
         #: Register 0x02: the selection mask. Nothing is sent until it is set,
         #: mirroring the firmware, where an empty plan produces no packets.
         self._sel = 0
+        #: Register 0x04. This device never actually falls behind -- it
+        #: synthesises exactly as many rows as wall-clock time allows -- but it
+        #: models the counter's *lifetime* so the host's stop-then-read
+        #: sequence is exercised: cleared when a run starts, preserved across
+        #: the stop that precedes the read. Hardcoding it to zero is what let a
+        #: firmware bug that always reported zero go unnoticed.
+        self._drops = 0
         #: Register 0x00, the control configuration word. Stored so a write is
         #: accepted and can be inspected from a test; it deliberately does not
         #: alter the synthetic waveforms, which model a plant, not a controller.
@@ -304,11 +311,13 @@ class VirtualHessPort(HessSerialPort):
             # divider mismatch between the two implementations shows up here
             # rather than as a wrong time axis on real hardware.
             return telemetry.divider(self._sel) if self._sel else 0
-        # This board never falls behind: it synthesises exactly as many rows as
-        # wall-clock time allows, so there is nothing to drop.
-        return 0
+        return self._drops
 
     def _set_stream(self, running: bool):
+        # Cleared on the way *up*, like the firmware's rising-edge reset, so a
+        # stop leaves the finished run's count readable.
+        if running and not self._running:
+            self._drops = 0
         self._running = running
         self._t0 = time.perf_counter()
         self._generated = 0

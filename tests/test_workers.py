@@ -179,3 +179,83 @@ def test_a_running_export_will_not_let_its_selection_change(qtbot, virtual_port)
     assert virtual_port.write_register(Register.STREAM, 0).ok
     assert virtual_port.write_register(
         Register.TELEM_SEL, telemetry.mask_of(["i_sc"])).ok
+
+
+# ----------------------------------------------------------------------
+# the review's regression cases
+# ----------------------------------------------------------------------
+def test_a_triggered_export_starts_at_zero_however_long_the_wait(
+        qtbot, virtual_port, tmp_path):
+    """The trigger row is the origin, not the connection.
+
+    Before, the origin was the absolute count of rows consumed while waiting,
+    so the CSV opened at a nonzero time -- and once the wait outlasted the
+    requested duration, the first row already exceeded it and the export wrote
+    nothing at all.
+    """
+    names = ["v_bus"]
+    mask = telemetry.mask_of(names)
+    finished = []
+    worker = CsvAcquisitionWorker(
+        virtual_port, mask, duration=0.02, output_signals=names,
+        trigger_config={"enabled": True, "channel": "v_bus",
+                        "edge": "rising", "value": 24.0},
+        output_directory=tmp_path)
+    worker.finished.connect(finished.append)
+
+    worker.start()
+    qtbot.waitUntil(lambda: bool(finished), timeout=10000)
+
+    assert finished[0], "the export produced no file"
+    lines = Path(finished[0]).read_text(encoding="utf-8").splitlines()
+    stamps = [float(line.split(",")[0]) for line in lines[1:]]
+
+    assert len(stamps) > 1, "a triggered export wrote no rows"
+    assert stamps[0] == 0.0
+    assert stamps[-1] <= 0.02
+
+
+def test_a_lost_start_acknowledgement_still_stops_the_board(qtbot, virtual_port):
+    """session.start writes STREAM=1 last; a lost reply left it running."""
+    real_write = virtual_port.write_register
+
+    def swallow_the_start_ack(address, value, **kwargs):
+        reply = real_write(address, value, **kwargs)
+        if address == Register.STREAM and value == 1:
+            return None                     # applied, acknowledgement lost
+        return reply
+
+    virtual_port.write_register = swallow_the_start_ack
+
+    ctrl = {"break": False}
+    errors, done = [], []
+    worker = StreamingWorker(virtual_port, telemetry.mask_of(["v_bus"]), ctrl)
+    worker.status_msg.connect(
+        lambda m, level: errors.append(m) if level == "error" else None)
+    worker.finished.connect(lambda: done.append(True))
+
+    worker.start()
+    qtbot.waitUntil(lambda: bool(done), timeout=5000)
+
+    assert any("did not acknowledge" in m for m in errors)
+    # The board must not be left streaming behind a window reporting failure.
+    virtual_port.write_register = real_write
+    assert not virtual_port._running
+
+
+def test_board_drop_count_survives_the_stop_that_precedes_reading_it(
+        virtual_port):
+    """session.stop writes STREAM=0 and *then* reads 0x04.
+
+    The firmware used to clear the counter whenever enable fell, so this
+    sequence always read zero -- the one number that reports a corrupted time
+    axis was structurally incapable of reporting one.
+    """
+    from gui.acquisition import session
+
+    mask = telemetry.mask_of(["v_bus"])
+    session.start(virtual_port, mask)
+    virtual_port._drops = 7                 # as if the board had fallen behind
+
+    dropped = session.stop(virtual_port)
+    assert dropped == 7

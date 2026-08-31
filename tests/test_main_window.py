@@ -839,3 +839,40 @@ def test_the_streaming_selection_can_be_changed_while_it_runs(main_window, qtbot
 
     main_window.stop_acquisition()
     qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
+
+
+def test_the_interlock_poll_is_off_the_wire_during_a_capture(main_window, qtbot):
+    """A register reply outranks telemetry, so polling costs rows.
+
+    Twelve bytes is ~130 us on the wire; the fastest sampling period is 80 us.
+    Left running, the 500 ms interlock poll silently ate rows for the whole
+    capture -- and with the adaptive law on it took four more reads with it.
+    """
+    connect_virtual(main_window, qtbot)
+    assert main_window._status_timer.isActive(), "should poll while idle"
+
+    main_window.radio_streaming.click()
+    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+    assert not main_window._status_timer.isActive()
+    # Unknown rather than stale: the interlock then errs towards locked.
+    assert main_window._board_status is None
+    assert main_window._stages_live()
+
+    main_window.stop_acquisition()
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
+    qtbot.waitUntil(lambda: main_window._status_timer.isActive(), timeout=3000)
+
+
+def test_the_poll_declines_to_run_even_if_something_restarts_the_timer(
+        main_window, qtbot):
+    """Belt and braces: the slot itself checks before touching the port."""
+    connect_virtual(main_window, qtbot)
+    main_window.radio_streaming.click()
+    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+
+    main_window._board_status = None
+    main_window._poll_board_status()          # as if the timer had fired
+    assert main_window._board_status is None, "the poll went to the board anyway"
+
+    main_window.stop_acquisition()
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
