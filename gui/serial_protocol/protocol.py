@@ -12,7 +12,7 @@ row.  Key 4 is the board's reply to a command frame, and carries its own CRC
 This layer does not know what a chunk contains and does not try to: which words
 are 12-bit ADC counts and which are 32-bit controller quantities depends on the
 selection, which the acquisition workers hold.  So the range check that used to
-live here moved to :class:`~interfaz.acquisition.row_assembler.RowAssembler`,
+live here moved to :class:`~gui.acquisition.row_assembler.RowAssembler`,
 which has the mask.  What is left here is framing -- sync, length, continuity --
 and continuity is the stronger guard anyway, because it catches bytes lost
 *inside* a packet whatever the packet holds.
@@ -37,8 +37,8 @@ from collections import deque
 
 from serial import Serial
 
-from interfaz.serial_protocol.framing import (RESPONSE_KEY, Op, frame,
-                                              parse_response)
+from gui.serial_protocol.framing import (RESPONSE_KEY, Op, frame,
+                                         parse_response)
 
 SYNC = 0xFF
 #: Keys a telemetry chunk can arrive on: chunk *k* of a row travels on key k.
@@ -187,7 +187,7 @@ class HessSerialPort(Serial):
                  timeout: float = 0.25, pump: bool = True):
         """Send one frame and wait for the board's reply to *that* register.
 
-        Returns a :class:`~interfaz.serial_protocol.framing.Response`, or
+        Returns a :class:`~gui.serial_protocol.framing.Response`, or
         ``None`` if nothing came back in time. ``None`` means the link, not the
         board's opinion: a frame that fails its CRC gets no reply at all,
         because the board has no reason to trust the address it would name.

@@ -1,6 +1,6 @@
 """A two-position sliding switch, labelled with text instead of glyphs.
 
-Same visual family as :class:`~interfaz.theme_switch.ThemeSwitch` -- the
+Same visual family as :class:`~gui.theme_switch.ThemeSwitch` -- the
 rounded-rectangle track, the accent knob, the 160 ms slide -- but the knob
 covers half the track and each half carries a word. That difference is the
 point: a theme toggle is one thing you turn on, while a control architecture

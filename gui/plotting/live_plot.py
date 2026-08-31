@@ -1,6 +1,6 @@
 import collections
 
-from interfaz.serial_protocol import telemetry
+from gui.serial_protocol import telemetry
 
 from PyQt6.QtCore import QTimer
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas

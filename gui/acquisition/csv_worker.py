@@ -7,12 +7,12 @@ from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from interfaz.acquisition import session
-from interfaz.acquisition.export_logic import (VALID_TRIGGER_EDGES,
-                                               ordered_signal_subset,
-                                               threshold_crossed)
-from interfaz.acquisition.row_assembler import RowAssembler
-from interfaz.serial_protocol import telemetry
+from gui.acquisition import session
+from gui.acquisition.export_logic import (VALID_TRIGGER_EDGES,
+                                          ordered_signal_subset,
+                                          threshold_crossed)
+from gui.acquisition.row_assembler import RowAssembler
+from gui.serial_protocol import telemetry
 
 PLOT_HZ = 50.0          # cap Qt signal traffic; every sample still reaches the file
 

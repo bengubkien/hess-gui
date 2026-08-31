@@ -50,8 +50,8 @@ when a batch arrived says nothing about when its contents were measured.
 """
 from typing import Callable, Dict, List, NamedTuple, Sequence, Tuple
 
-from interfaz import calibration
-from interfaz.serial_protocol.framing import FIXED_SCALE, GAIN_SCALE
+from gui import calibration
+from gui.serial_protocol.framing import FIXED_SCALE, GAIN_SCALE
 
 #: Bumped whenever the wire format or the signal table changes in a way that
 #: makes an older interface misread a newer board, or the reverse. Recorded in
@@ -132,10 +132,6 @@ class Signal(NamedTuple):
     @property
     def bits(self) -> int:
         return 16 * self.words
-
-
-def _adc(conv, inv) -> Tuple[Callable, Callable]:
-    return (lambda raw: conv(raw), lambda value: inv(value))
 
 
 def _fixed(scale: int, bits: int) -> Tuple[Callable, Callable]:
@@ -366,10 +362,6 @@ def plan(mask: int) -> List[Chunk]:
         raise ValueError(f"selection needs {len(chunks)} chunks, "
                          f"more than the {MAX_CHUNKS} keys reserved")
     return chunks
-
-
-def chunk_keys(mask: int) -> List[int]:
-    return [c.key for c in plan(mask)]
 
 
 def bytes_per_row(mask: int) -> int:

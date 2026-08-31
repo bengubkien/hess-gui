@@ -24,15 +24,15 @@ import time
 
 from serial import Serial
 
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS,
-                                               STATUS_MASK, BoardStatus)
-from interfaz.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
-                                              REFERENCE_REGISTERS, Op,
-                                              Register, Status, from_fixed,
-                                              parse_frame, response_packet,
-                                              to_fixed)
-from interfaz.serial_protocol.protocol import HessSerialPort, SYNC
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.commands import (RECOMMENDED_GAINS,
+                                          STATUS_MASK, BoardStatus)
+from gui.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
+                                         REFERENCE_REGISTERS, Op,
+                                         Register, Status, from_fixed,
+                                         parse_frame, response_packet,
+                                         to_fixed)
+from gui.serial_protocol.protocol import HessSerialPort, SYNC
 
 #: Sentinel stored as the port combo userData for the test device.
 VIRTUAL_PORT_ID = "__virtual__"

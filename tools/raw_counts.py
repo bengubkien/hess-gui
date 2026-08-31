@@ -20,9 +20,9 @@ import time
 from serial import SerialException
 from serial.tools import list_ports
 
-from interfaz.acquisition.row_assembler import RowAssembler
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.framing import Op, Register
+from gui.acquisition.row_assembler import RowAssembler
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.framing import Op, Register
 
 # Seleccion por defecto: las cinco medidas fisicas, que es lo que este script
 # existe para mirar en crudo. Con --signals a,b,c se puede pedir cualquier

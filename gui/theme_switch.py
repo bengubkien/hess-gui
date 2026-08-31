@@ -19,7 +19,7 @@ from PyQt6.QtCore import (QPointF, QPropertyAnimation, QRectF, QSize, Qt,
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import QAbstractButton
 
-from interfaz.icons import paint_shape
+from gui.icons import paint_shape
 
 #: Overall control size, in logical pixels.
 TRACK_W, TRACK_H = 56, 28

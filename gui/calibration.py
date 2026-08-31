@@ -5,7 +5,7 @@ two numbers. They are recalibrated against reference instruments on the bench;
 the comments say when, and against how many points.
 
 These functions are the only place the coefficients live. The signal table in
-:mod:`interfaz.serial_protocol.telemetry` wraps them, and recovers each
+:mod:`gui.serial_protocol.telemetry` wraps them, and recovers each
 inverse by probing the forward function at two points rather than keeping a
 second copy -- so recalibrating means editing one number here and nothing else.
 

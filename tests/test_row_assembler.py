@@ -6,8 +6,8 @@ modes that ordering leaves open, and about the one it cannot cover.
 """
 import pytest
 
-from interfaz.acquisition.row_assembler import RowAssembler
-from interfaz.serial_protocol import telemetry
+from gui.acquisition.row_assembler import RowAssembler
+from gui.serial_protocol import telemetry
 
 #: A selection that spans three packets, so a row can be broken in the middle
 #: rather than only at its edges.

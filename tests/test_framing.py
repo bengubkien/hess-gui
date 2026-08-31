@@ -1,6 +1,6 @@
 import pytest
 
-from interfaz.serial_protocol.framing import (
+from gui.serial_protocol.framing import (
     CRC_VECTORS,
     FIXED_SCALE,
     Op,

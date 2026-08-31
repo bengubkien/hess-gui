@@ -10,25 +10,25 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox,
                              QStackedWidget, QVBoxLayout, QWidget)
 from PyQt6.QtCore import pyqtSignal, QTimer
 
-from interfaz.serial_protocol.protocol import HessSerialPort
-from interfaz.serial_protocol.ports import available_ports
-from interfaz.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
-                                                   VIRTUAL_PORT_LABEL)
-from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, STATUS_MASK,
-                                               BoardStatus, ControlFlag)
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
-                                              Op, Register, from_fixed,
-                                              from_gain, to_fixed, to_gain)
-from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
-from interfaz.acquisition.streaming_worker import StreamingWorker
-from interfaz.plotting.plot_manager import PlotManager
-from interfaz import styles
-from interfaz.icons import transport_icon, ICON_PX
-from interfaz.pill_selector import PillSelector
-from interfaz.segmented_switch import SegmentedSwitch, SLIDE_MS
-from interfaz.theme import DARK, ThemeManager
-from interfaz.theme_switch import ThemeSwitch
+from gui.serial_protocol.protocol import HessSerialPort
+from gui.serial_protocol.ports import available_ports
+from gui.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
+                                              VIRTUAL_PORT_LABEL)
+from gui.serial_protocol.commands import (RECOMMENDED_GAINS, STATUS_MASK,
+                                          BoardStatus, ControlFlag)
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
+                                         Op, Register, from_fixed,
+                                         from_gain, to_fixed, to_gain)
+from gui.acquisition.csv_worker import CsvAcquisitionWorker
+from gui.acquisition.streaming_worker import StreamingWorker
+from gui.plotting.plot_manager import PlotManager
+from gui import styles
+from gui.icons import transport_icon, ICON_PX
+from gui.pill_selector import PillSelector
+from gui.segmented_switch import SegmentedSwitch, SLIDE_MS
+from gui.theme import DARK, ThemeManager
+from gui.theme_switch import ThemeSwitch
 
 
 #: Short label for each signal, used wherever the full name does not fit: the
@@ -164,7 +164,7 @@ _SHARED_GROUPS = (
 #: contributed to the shared sub-card).
 #:
 #: Two, and the widget that selects them holds two. A third law is not another
-#: position on that slider -- see interfaz.segmented_switch.
+#: position on that slider -- see gui.segmented_switch.
 _ARCHITECTURES = (
     ("PI", ControlFlag(0), _PI_GROUPS,
      "an outer voltage loop sets each inner current loop's reference.",
@@ -720,7 +720,7 @@ class MainWindow(QMainWindow):
         card = QFrame(self.right_column)
         card.setObjectName("frame_control")
         # Dynamic property the global stylesheet keys off to paint a surface
-        # (see interfaz.theme); plain frames stay transparent.
+        # (see gui.theme); plain frames stay transparent.
         card.setProperty("card", True)
         card.setFrameShape(QFrame.Shape.StyledPanel)
         card_layout = QVBoxLayout(card)

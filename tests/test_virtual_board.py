@@ -2,9 +2,9 @@ import time
 
 import pytest
 
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.commands import BoardStatus, ControlFlag
-from interfaz.serial_protocol.framing import (
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.commands import BoardStatus, ControlFlag
+from gui.serial_protocol.framing import (
     CONFIG_MASK,
     Op,
     Register,
@@ -13,9 +13,8 @@ from interfaz.serial_protocol.framing import (
     from_fixed,
     to_fixed,
 )
-from interfaz.serial_protocol.protocol import HessSerialPort
-from interfaz.acquisition.row_assembler import RowAssembler
-from interfaz.serial_protocol.virtual_port import DEFAULT_REFS
+from gui.acquisition.row_assembler import RowAssembler
+from gui.serial_protocol.virtual_port import DEFAULT_REFS
 
 
 def wait_for_rows(port, mask, timeout=1.0):

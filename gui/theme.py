@@ -385,7 +385,7 @@ QPushButton[primary="true"]:disabled {{
     border-color: {p.border};
 }}
 
-/* Transport buttons carry painted icons (see interfaz/icons.py), so they only
+/* Transport buttons carry painted icons (see gui/icons.py), so they only
    need the padding trimmed to keep the glyph centred in a narrow button. */
 QPushButton#btn_play, QPushButton#btn_pause {{
     padding: 6px 10px;
@@ -501,9 +501,33 @@ class ThemeManager(QObject):
     #: non-QSS widgets (e.g. the matplotlib plot) recolor themselves.
     theme_changed = pyqtSignal(object)
 
+    #: Base style under the stylesheet.
+    #:
+    #: Everything this window looks like comes from ``build_stylesheet``, so
+    #: the base style is not deciding any colour -- it decides *behaviour* the
+    #: stylesheet cannot reach, and the platform default is the wrong one here.
+    #: Qt picks ``windows11``, whose combo-box popup animates itself in and out
+    #: and has had a run of dismissal bugs since it arrived in 6.7; painting a
+    #: stylesheet over that popup is exactly the combination those reports
+    #: involve, and the symptom is a dropdown that stays on screen after an
+    #: item is chosen.
+    #:
+    #: Fusion is the conventional base for an application that draws itself
+    #: entirely in QSS: it is the same on every platform, so what is on screen
+    #: here is what is on screen anywhere, and it has none of the native
+    #: popup machinery to disagree with.
+    BASE_STYLE = "Fusion"
+
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self._app = app
+        # Before the first apply(), so no widget is ever polished against the
+        # platform style and then re-polished against this one.
+        app.setStyle(self.BASE_STYLE)
+        # Organisation/application for the stored theme choice. Still
+        # "interfaz" on purpose: it is the key the preference was saved under,
+        # and renaming it with the package would silently reset everyone's
+        # dark/light choice to the default.
         self._settings = QSettings("HESS", "interfaz")
         # Default to dark on first launch (matches the historical look).
         self._dark = self._settings.value("dark_mode", True, type=bool)

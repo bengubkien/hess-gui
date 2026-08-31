@@ -132,7 +132,7 @@ class Register(IntEnum):
     #: Read-only: the control-clock divider the board derived from the
     #: selection, which sets the sampling period. The host reconstructs its
     #: time axis from this and nothing else -- see
-    #: :func:`interfaz.serial_protocol.telemetry.period_from_divider`.
+    #: :func:`gui.serial_protocol.telemetry.period_from_divider`.
     #:
     #: The board decides it rather than accepting one, because the constraint
     #: is the board's: a period the UART cannot sustain makes it drop rows.
@@ -181,7 +181,7 @@ class Register(IntEnum):
     ALPHA_BAT_LIVE = 0x27
 
     #: Read-only board state: which power stages are switching. See
-    #: :class:`~interfaz.serial_protocol.commands.BoardStatus` for the bits.
+    #: :class:`~gui.serial_protocol.commands.BoardStatus` for the bits.
     #:
     #: The PWM enables are physical switches on the board, so this is the only
     #: way the interface can know whether a converter is live -- and it has to

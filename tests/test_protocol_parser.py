@@ -2,8 +2,8 @@ import time
 
 from serial import Serial
 
-from interfaz.serial_protocol.framing import Op, Register, Status, response_packet
-from interfaz.serial_protocol.protocol import HessSerialPort, IDLE_FLUSH_S
+from gui.serial_protocol.framing import Op, Register, Status, response_packet
+from gui.serial_protocol.protocol import HessSerialPort, IDLE_FLUSH_S
 
 
 def data_packet(key, *words):

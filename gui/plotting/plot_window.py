@@ -1,7 +1,7 @@
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QWidget, QVBoxLayout
 
-from interfaz.plotting.live_plot import LivePlotWidget
+from gui.plotting.live_plot import LivePlotWidget
 
 
 def title_for(signal_names, index: int) -> str:

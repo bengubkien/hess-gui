@@ -19,8 +19,8 @@ On the way out, the board's dropped-row counter is read. It is the only thing
 that can tell you the time axis is wrong, because a row that never arrived
 leaves no other trace.
 """
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.framing import Register
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.framing import Register
 
 
 class TelemetryError(IOError):

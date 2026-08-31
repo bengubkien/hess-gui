@@ -29,7 +29,7 @@ display or a board.
 """
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from interfaz.serial_protocol import telemetry
+from gui.serial_protocol import telemetry
 
 
 class RowAssembler:

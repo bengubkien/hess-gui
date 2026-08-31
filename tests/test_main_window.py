@@ -1,12 +1,12 @@
 import pytest
 
-from interfaz.serial_protocol.commands import (RECOMMENDED_GAINS, BoardStatus,
-                                               ControlFlag)
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.framing import (Op, Register, Response, Status,
-                                              from_gain, to_gain)
-from interfaz.serial_protocol.virtual_port import (DEFAULT_REFS,
-                                                   VIRTUAL_PORT_ID)
+from gui.serial_protocol.commands import (RECOMMENDED_GAINS, BoardStatus,
+                                          ControlFlag)
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.framing import (Op, Register, Response, Status,
+                                         from_gain, to_gain)
+from gui.serial_protocol.virtual_port import (DEFAULT_REFS,
+                                              VIRTUAL_PORT_ID)
 
 
 #: The two boxes gated on ADAPTIVE_LAW_BUILT rather than on connecting.
@@ -484,7 +484,7 @@ def test_a_board_that_will_not_answer_the_status_word_is_refused(
     refusing it refuses everything. That is the stronger outcome -- unlocking a
     control panel over a link that cannot carry one command was never useful.
     """
-    from interfaz.serial_protocol.virtual_port import VirtualHessPort
+    from gui.serial_protocol.virtual_port import VirtualHessPort
 
     original = VirtualHessPort._apply
 
@@ -532,7 +532,7 @@ def test_a_board_that_goes_quiet_locks_the_controls_again(
     One dropped reply must not do it. A control that greys itself out whenever
     a frame goes missing is one an operator learns to ignore.
     """
-    from interfaz import main_window as main_window_module
+    from gui import main_window as main_window_module
 
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
@@ -719,7 +719,7 @@ def test_leaving_a_gain_box_alone_does_not_move_the_gain(main_window, qtbot):
 
 
 def main_window_gain_fields():
-    from interfaz.main_window import _GAIN_FIELDS
+    from gui.main_window import _GAIN_FIELDS
     return _GAIN_FIELDS
 
 

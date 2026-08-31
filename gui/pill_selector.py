@@ -1,6 +1,6 @@
 """A segmented row of pills: pick one of several, with a sliding knob.
 
-The same visual family as :class:`~interfaz.segmented_switch.SegmentedSwitch` --
+The same visual family as :class:`~gui.segmented_switch.SegmentedSwitch` --
 the rounded track, the accent knob, the 160 ms slide, the labels cross-fading
 as the knob arrives over them -- and deliberately a separate class rather than
 a widened one.
@@ -22,9 +22,9 @@ from PyQt6.QtCore import (QPropertyAnimation, QRectF, QSize, Qt, pyqtProperty,
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter
 from PyQt6.QtWidgets import QWidget
 
-from interfaz.segmented_switch import (SLIDE_MS, TRACK_H, _KNOB_R, _LABEL_PAD,
-                                       _PAD, _TRACK_R, _FONT_PT, _TRACKING,
-                                       _mix)
+from gui.segmented_switch import (SLIDE_MS, TRACK_H, _KNOB_R, _LABEL_PAD,
+                                  _PAD, _TRACK_R, _FONT_PT, _TRACKING,
+                                  _mix)
 
 
 class PillSelector(QWidget):

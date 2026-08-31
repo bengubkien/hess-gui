@@ -3,9 +3,9 @@ import time
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from interfaz.acquisition import session
-from interfaz.acquisition.row_assembler import RowAssembler
-from interfaz.serial_protocol import telemetry
+from gui.acquisition import session
+from gui.acquisition.row_assembler import RowAssembler
+from gui.serial_protocol import telemetry
 
 PLOT_HZ = 50.0                      # cap on how often the live plot is updated
 
@@ -17,7 +17,7 @@ class StreamingWorker(QThread):
 
     def __init__(self, serial_port, mask, ctrl):
         """
-        mask -- selection mask; see interfaz.serial_protocol.telemetry
+        mask -- selection mask; see gui.serial_protocol.telemetry
         ctrl -- dict shared with MainWindow containing keys:
                     - 'break': bool
         """

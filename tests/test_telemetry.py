@@ -8,9 +8,9 @@ means.
 """
 import pytest
 
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.telemetry import (BY_NAME, CANONICAL, FIRST_KEY,
-                                                MAX_CHUNKS, MAX_CHUNK_WORDS)
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.telemetry import (BY_NAME, CANONICAL, FIRST_KEY,
+                                           MAX_CHUNKS, MAX_CHUNK_WORDS)
 
 
 # ----------------------------------------------------------------------
@@ -113,7 +113,7 @@ def test_chunk_keys_are_the_chunk_index():
 
 def test_no_chunk_key_can_collide_with_the_command_reply():
     """Four chunks max, keys 0-3; the reply sits just above them on key 4."""
-    from interfaz.serial_protocol.framing import RESPONSE_KEY
+    from gui.serial_protocol.framing import RESPONSE_KEY
 
     assert RESPONSE_KEY == MAX_CHUNKS
     for mask in range(1, 1 << len(CANONICAL)):

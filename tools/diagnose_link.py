@@ -37,10 +37,10 @@ from statistics import median
 from serial import SerialException
 from serial.tools import list_ports
 
-from interfaz.acquisition.row_assembler import RowAssembler
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.framing import Op, Register
-from interfaz.serial_protocol.protocol import HessSerialPort
+from gui.acquisition.row_assembler import RowAssembler
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.framing import Op, Register
+from gui.serial_protocol.protocol import HessSerialPort
 
 BAUD = 921600
 UMBRAL_CUENTAS = 50      # separa el jitter normal (~2) de una corrupcion (>80)

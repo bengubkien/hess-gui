@@ -1,6 +1,6 @@
 from PyQt6.QtCore import QObject, QTimer
 
-from interfaz.plotting.plot_window import PlotWindow
+from gui.plotting.plot_window import PlotWindow
 
 
 class PlotManager(QObject):

@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from interfaz.acquisition.csv_worker import CsvAcquisitionWorker
-from interfaz.acquisition.streaming_worker import StreamingWorker
-from interfaz.serial_protocol import telemetry
-from interfaz.serial_protocol.framing import Register
+from gui.acquisition.csv_worker import CsvAcquisitionWorker
+from gui.acquisition.streaming_worker import StreamingWorker
+from gui.serial_protocol import telemetry
+from gui.serial_protocol.framing import Register
 
 
 def test_streaming_worker_normal_start_sample_and_clean_stop(qtbot, virtual_port):

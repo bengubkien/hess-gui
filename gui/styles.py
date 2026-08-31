@@ -1,9 +1,9 @@
 """Thin helpers for per-widget *state*.
 
 Visual styling now lives entirely in the global stylesheet (see
-:mod:`interfaz.theme`), so these helpers only flip widget state and let Qt's
+:mod:`gui.theme`), so these helpers only flip widget state and let Qt's
 ``:disabled`` pseudo-state restyle them. They keep their original names/signatures
-so existing call sites in :mod:`interfaz.main_window` need no changes.
+so existing call sites in :mod:`gui.main_window` need no changes.
 """
 
 

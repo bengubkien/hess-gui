@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 @pytest.fixture
 def virtual_port():
-    from interfaz.serial_protocol.virtual_port import VirtualHessPort
+    from gui.serial_protocol.virtual_port import VirtualHessPort
 
     port = VirtualHessPort()
     yield port
@@ -20,8 +20,8 @@ def virtual_port():
 
 @pytest.fixture
 def main_window(qtbot, monkeypatch):
-    from interfaz import main_window as main_window_module
-    from interfaz.serial_protocol.virtual_port import (
+    from gui import main_window as main_window_module
+    from gui.serial_protocol.virtual_port import (
         VIRTUAL_PORT_ID,
         VIRTUAL_PORT_LABEL,
     )

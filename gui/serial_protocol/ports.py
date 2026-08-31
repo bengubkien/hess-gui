@@ -3,13 +3,13 @@
 Run this module directly to print the identifiers of everything attached, which
 is how you fill in FRIENDLY_NAMES for a new adapter::
 
-    python -m interfaz.serial_protocol.ports
+    python -m gui.serial_protocol.ports
 """
 import platform
 
 from PyQt6.QtSerialPort import QSerialPortInfo
 
-from interfaz.serial_protocol.virtual_port import VIRTUAL_PORT_ID, VIRTUAL_PORT_LABEL
+from gui.serial_protocol.virtual_port import VIRTUAL_PORT_ID, VIRTUAL_PORT_LABEL
 
 #: (vendor id, product id) -> what to call the board in the UI.
 #:
