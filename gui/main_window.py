@@ -245,6 +245,20 @@ STATUS_POLL_MS = 500
 #: nothing to learn from a board that is not talking.
 STATUS_POLL_QUIET_MS = 1000
 
+#: The interval while a live stream is running.
+#:
+#: A poll costs a telemetry row: a reply outranks telemetry in the packer, and
+#: twelve bytes is about 130 us against a sampling period as short as 80 us.
+#: An export cannot afford that -- every row it drops is a hole in a CSV -- so
+#: there the poll comes off the wire altogether. Streaming writes nothing, so
+#: the same row is a pixel nobody misses, and paying it is what buys an
+#: interlock that reports the board instead of one that holds the control
+#: panel closed for as long as the plots are running.
+#:
+#: Slower than the idle rate all the same: half the ticks for half the rows,
+#: and a finger on a toggle is still far slower than one second.
+STATUS_POLL_STREAM_MS = 1000
+
 #: How long to wait for the status reply, in seconds.
 #:
 #: The reply itself is 21 bytes, about 230 us on the wire. What sets this is
@@ -1959,6 +1973,15 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
+    def _exporting(self) -> bool:
+        """Whether the capture that is writing a file is running.
+
+        The distinction the interlock poll turns on: a row lost to a register
+        reply is a hole in a CSV during an export and a pixel during a stream.
+        """
+        worker = getattr(self, 'csv_worker', None)
+        return worker is not None and worker.isRunning()
+
     def _apply_transport_icons(self, palette):
         """Repaint the play/pause icons for the active palette.
 
@@ -2554,19 +2577,26 @@ class MainWindow(QMainWindow):
         return True
 
     def _suspend_status_poll(self):
-        """Take the interlock poll off the wire for the length of a capture.
+        """Take the interlock poll off the wire for the length of an export.
 
         Every poll is a register read, and a reply outranks telemetry in the
         packer: twelve bytes is about 130 us on the wire while the fastest
         sampling period is 80 us, so one poll reliably costs a row -- more when
-        the adaptive law adds four live-gain reads on top.
+        the adaptive law adds four live-gain reads on top. An export is being
+        written to a file and the row it loses is a hole in it, so the poll
+        stops rather than pays.
 
         The switch positions then go *unknown* rather than stale, which is the
         safe direction: :meth:`_stages_live` reads unknown as live, so the
         controls that step the duty cycle lock themselves for the duration
         instead of acting on an answer from before the capture started.
-        Reconfiguring the controller mid-experiment is not something to offer
-        anyway.
+        Reconfiguring the controller in the middle of a recording is not
+        something to offer anyway.
+
+        Streaming is the other case and does not come here. It writes nothing,
+        so it keeps polling at :data:`STATUS_POLL_STREAM_MS` and keeps the
+        panel usable -- watching a change take effect on the live plots is what
+        the mode is for.
         """
         self._status_timer.stop()
         self._board_status = None
@@ -2578,23 +2608,35 @@ class MainWindow(QMainWindow):
             return
         self._read_board_status()
         self._apply_capabilities()
-        self._status_timer.setInterval(STATUS_POLL_MS)
+        self._status_timer.setInterval(self._poll_interval())
         self._status_timer.start()
+
+    def _poll_interval(self) -> int:
+        """How often to poll, given what is on the wire right now.
+
+        ``stream_started`` rather than the worker's own state: this is asked
+        from the handler that runs when a stream ends, and the thread that
+        emitted that signal has not necessarily returned from run() yet.
+        """
+        return STATUS_POLL_STREAM_MS if self.stream_started else STATUS_POLL_MS
 
     def _poll_board_status(self):
         """Timer slot: refresh the switch positions and the controls they gate.
 
-        Only repaints when the answer changed. The poll runs four times a
-        second and the answer changes when somebody moves a switch, so almost
-        every tick would otherwise restyle a panel that did not move.
+        Only repaints when the answer changed. The poll runs twice a second and
+        the answer changes when somebody moves a switch, so almost every tick
+        would otherwise restyle a panel that did not move.
+
+        An export is the one thing that stops it: see :meth:`
+        _suspend_status_poll`. A stream keeps it, more slowly.
         """
-        if not self._connected() or self._is_acquiring():
+        if not self._connected() or self._exporting():
             return
         before = self._board_status
 
         if self._read_board_status():
             self._status_failures = 0
-            self._status_timer.setInterval(STATUS_POLL_MS)
+            self._status_timer.setInterval(self._poll_interval())
         else:
             self._status_failures += 1
             # Back off on the first miss, not on the third. How long to wait
@@ -2967,14 +3009,23 @@ class MainWindow(QMainWindow):
         # note in StreamingWorker.run.
         self.ctrl['break'] = False
         self.streaming_worker.start()
-        self._suspend_status_poll()
+        # The interlock poll stays on the wire, unlike an export: what it costs
+        # is a row of pixels, and what it buys is a control panel that is still
+        # usable while the plots run. See STATUS_POLL_STREAM_MS.
+        if self._status_timer.isActive():
+            self._status_timer.setInterval(STATUS_POLL_STREAM_MS)
         self._update_transport()
         styles.set_status_text(self.label_status, "Streaming", "success")
 
     def streaming_finished(self):
         self.enable_lectura_signal.emit()
-        self._resume_status_poll()
+        # Cleared first: it is what _poll_interval reads, and this is the
+        # moment the stream stops paying for its own slower cadence.
         self.stream_started = False
+        # Nothing was suspended, so this is only the cadence going back to
+        # idle -- with the immediate read that keeps the panel from waiting a
+        # second for its first answer.
+        self._resume_status_poll()
         self._update_transport()
         self._finish_status("Paused" if self._paused else "Streaming stopped")
 

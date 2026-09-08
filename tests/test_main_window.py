@@ -841,38 +841,107 @@ def test_the_streaming_selection_can_be_changed_while_it_runs(main_window, qtbot
     qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
 
 
-def test_the_interlock_poll_is_off_the_wire_during_a_capture(main_window, qtbot):
+def test_the_interlock_poll_is_off_the_wire_during_an_export(
+        main_window, qtbot, monkeypatch, tmp_path):
     """A register reply outranks telemetry, so polling costs rows.
 
     Twelve bytes is ~130 us on the wire; the fastest sampling period is 80 us.
-    Left running, the 500 ms interlock poll silently ate rows for the whole
-    capture -- and with the adaptive law on it took four more reads with it.
+    Left running, the interlock poll silently ate rows for the whole capture --
+    and with the adaptive law on it took four more reads with it. An export is
+    writing those rows to a file, so it stops rather than pays.
     """
+    monkeypatch.chdir(tmp_path)
+
     connect_virtual(main_window, qtbot)
     assert main_window._status_timer.isActive(), "should poll while idle"
 
-    main_window.radio_streaming.click()
-    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+    main_window.radio_export.click()
+    main_window.export_checks["v_bus"].setChecked(True)
+    main_window.spin_export_duration.setValue(0.05)
+    main_window.start_export_acquisition()
+
     assert not main_window._status_timer.isActive()
     # Unknown rather than stale: the interlock then errs towards locked.
     assert main_window._board_status is None
     assert main_window._stages_live()
 
-    main_window.stop_acquisition()
-    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=5000)
     qtbot.waitUntil(lambda: main_window._status_timer.isActive(), timeout=3000)
 
 
 def test_the_poll_declines_to_run_even_if_something_restarts_the_timer(
-        main_window, qtbot):
+        main_window, qtbot, monkeypatch, tmp_path):
     """Belt and braces: the slot itself checks before touching the port."""
+    monkeypatch.chdir(tmp_path)
+
     connect_virtual(main_window, qtbot)
-    main_window.radio_streaming.click()
-    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+    main_window.radio_export.click()
+    main_window.export_checks["v_bus"].setChecked(True)
+    main_window.spin_export_duration.setValue(0.5)
+    main_window.start_export_acquisition()
 
     main_window._board_status = None
     main_window._poll_board_status()          # as if the timer had fired
     assert main_window._board_status is None, "the poll went to the board anyway"
+
+    main_window.stop_acquisition()
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
+
+
+def test_streaming_keeps_the_control_panel_usable(main_window, qtbot):
+    """The mode exists to watch a change take effect, so it must allow one.
+
+    Streaming writes nothing, so the row a poll costs is a pixel nobody misses.
+    Paying it keeps the switch positions known, and known-and-open is what
+    leaves the architecture selector and the surface bits clickable while the
+    plots run. Suspending the poll here locked half the panel for as long as
+    anyone was looking at a plot.
+    """
+    from gui import main_window as main_window_module
+
+    connect_virtual(main_window, qtbot)
+    main_window.radio_streaming.click()
+    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+
+    assert main_window._status_timer.isActive()
+    assert main_window._status_timer.interval() == (
+        main_window_module.STATUS_POLL_STREAM_MS)
+    assert main_window._board_status is not None
+    assert not main_window._stages_live()
+    assert main_window.arch_switch.isEnabled()
+    for flag in LOCKED_FLAGS:
+        if flag not in DEPENDENT_FLAGS:
+            assert main_window._control_checks[flag].isEnabled()
+
+    # And the switch reaches the board, mid-stream.
+    main_window.arch_switch.click()
+    qtbot.waitUntil(
+        lambda: main_window._board_config is not None
+        and bool(main_window._board_config & int(ControlFlag.CONTROLLER_STC))
+        == bool(int(main_window._control_flags())
+                & int(ControlFlag.CONTROLLER_STC)),
+        timeout=3000)
+
+    main_window.stop_acquisition()
+    qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
+    # And the idle cadence comes back with it.
+    qtbot.waitUntil(
+        lambda: main_window._status_timer.interval()
+        == main_window_module.STATUS_POLL_MS, timeout=3000)
+
+
+def test_a_switching_converter_still_locks_the_panel_while_streaming(
+        main_window, qtbot):
+    """The interlock is about the PWM enables, not about who owns the port."""
+    connect_virtual(main_window, qtbot)
+    main_window.radio_streaming.click()
+    qtbot.waitUntil(lambda: main_window._latest_sample is not None, timeout=3000)
+    assert main_window.arch_switch.isEnabled()
+
+    # As if somebody had thrown the enable on the board.
+    main_window.serial_object.pwm_enable = BoardStatus.PWM_SC
+    qtbot.waitUntil(lambda: not main_window.arch_switch.isEnabled(), timeout=5000)
+    assert main_window._board_status == BoardStatus.PWM_SC
 
     main_window.stop_acquisition()
     qtbot.waitUntil(lambda: not main_window._is_acquiring(), timeout=3000)
