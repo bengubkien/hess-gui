@@ -162,15 +162,25 @@ STATUS_MASK = 0x0003
 #:
 #: Both come from simulation, and they are starting points rather than
 #: tunings. The decoupled set is the published work's, divided by the 2^shift
-#: the decoupling normalises with; it holds the bus to 47.94 V against a 48 V
-#: reference. The other comes from a gain sweep against a single operating
-#: point on a simplified plant -- it is the weaker of the two claims, and the
-#: reason this is a button an operator presses rather than something that
-#: happens on its own.
+#: the decoupling normalises with. The undecoupled set comes from a sweep
+#: against a single operating point on a simplified plant -- the battery
+#: branch at 24 V into 48 V through 200 uH -- so converter 1's copy of it is
+#: an extrapolation. That is the weaker of the two claims, and the reason this
+#: is a button an operator presses rather than something that happens on its
+#: own.
+#:
+#: Both sets predate the firmware fix that made the super-twisting integrator
+#: integrate; until then alpha did nothing at any value, so every number here
+#: was chosen with only lambda in play. The undecoupled pair has been redone
+#: against the fixed controller and now reads alpha as what it is -- the time
+#: constant of the ramp to the operating duty, 0.5/(alpha*Ts), 5 ms at 100 --
+#: while lambda sets how much ADC noise reaches the duty cycle. The decoupled
+#: set has NOT been redone: it needs tb_control_subsystem run again before it
+#: is worth more than a starting point.
 #: Held as the raw register words rather than as engineering units, so that
 #: what gets written is bit-for-bit the constant the firmware documents. Going
 #: through a float and back rounds some of them off by one count.
 RECOMMENDED_GAINS = {
-    False: (0x00000800, 0x0000A000, 0x00000800, 0x0000A000),
+    False: (0x0000019A, 0x00064000, 0x0000019A, 0x00064000),
     True:  (0x0001FA4,  0x00278D0,  0x0000A60,  0x00067C2),
 }

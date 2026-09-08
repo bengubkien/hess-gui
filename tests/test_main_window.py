@@ -626,8 +626,11 @@ def test_gains_come_from_the_board_and_go_back_to_it(main_window, qtbot):
     """
     connect_virtual(main_window, qtbot)
 
-    assert main_window.spin_lambda_sc.value() == pytest.approx(0.5)
-    assert main_window.spin_alpha_sc.value() == pytest.approx(10.0)
+    # The board powers up on the undecoupled pair, whatever that pair is now.
+    assert main_window.spin_lambda_sc.value() == pytest.approx(
+        from_gain(RECOMMENDED_GAINS[False][0]), abs=5e-4)
+    assert main_window.spin_alpha_sc.value() == pytest.approx(
+        from_gain(RECOMMENDED_GAINS[False][1]), abs=5e-4)
 
     main_window.spin_lambda_bat.setValue(1.25)
     main_window.spin_lambda_bat.editingFinished.emit()
@@ -635,7 +638,8 @@ def test_gains_come_from_the_board_and_go_back_to_it(main_window, qtbot):
     assert main_window._board_gains[Register.LAMBDA_BAT] == 1.25 * 4096
     assert main_window.serial_object.gains[Register.LAMBDA_BAT] == 1.25 * 4096
     # And the others were left alone.
-    assert main_window.serial_object.gains[Register.LAMBDA_SC] == 0.5 * 4096
+    assert (main_window.serial_object.gains[Register.LAMBDA_SC]
+            == RECOMMENDED_GAINS[False][0])
 
 
 def test_a_negative_gain_is_refused_and_the_box_shows_what_survived(
@@ -655,7 +659,7 @@ def test_a_negative_gain_is_refused_and_the_box_shows_what_survived(
     response = port.write_register(Register.ALPHA_SC, 0xFFFFF800)
 
     assert response.status == Status.RANGE
-    assert port.gains[Register.ALPHA_SC] == 0.5 * 4096 * 20   # 10.0, unchanged
+    assert port.gains[Register.ALPHA_SC] == RECOMMENDED_GAINS[False][1]  # unchanged
 
 
 def test_the_preset_button_loads_the_set_that_matches_the_mode(
@@ -675,8 +679,13 @@ def test_the_preset_button_loads_the_set_that_matches_the_mode(
     main_window.spin_lambda_sc.editingFinished.emit()
     main_window.btn_gain_preset.click()
 
-    assert main_window.spin_lambda_sc.value() == pytest.approx(0.5)
-    assert main_window.serial_object.gains[Register.LAMBDA_SC] == 0x800
+    # Read from the table rather than spelled out: the undecoupled pair moved
+    # when the super-twisting integrator was fixed, and a literal here is one
+    # more place for the next move to go stale.
+    assert main_window.spin_lambda_sc.value() == pytest.approx(
+        from_gain(RECOMMENDED_GAINS[False][0]), abs=5e-4)
+    assert (main_window.serial_object.gains[Register.LAMBDA_SC]
+            == RECOMMENDED_GAINS[False][0])
     assert "undecoupled" in main_window.label_status.text()
 
     # Decoupled: the published set, and the board gets it bit for bit.
