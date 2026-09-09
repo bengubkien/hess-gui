@@ -6,15 +6,15 @@ from PyQt6.QtCore import (QEasingCurve, QEvent, QParallelAnimationGroup, QSize,
                           Qt, QVariantAnimation)
 from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox,
                              QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout,
-                             QLabel, QMainWindow, QPushButton, QSizePolicy,
-                             QStackedWidget, QVBoxLayout, QWidget)
+                             QLabel, QMainWindow, QPushButton, QScrollArea,
+                             QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 from PyQt6.QtCore import pyqtSignal, QTimer
 
 from gui.serial_protocol.protocol import HessSerialPort
 from gui.serial_protocol.ports import available_ports
 from gui.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
                                               VIRTUAL_PORT_LABEL)
-from gui.serial_protocol.commands import (RECOMMENDED_GAINS, STATUS_MASK,
+from gui.serial_protocol.commands import (STATUS_MASK,
                                           BoardStatus, ControlFlag)
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
@@ -186,11 +186,32 @@ _ARCHITECTURES = (
 #: Deliberately short. Feedforward and the two cascade bits step the duty cycle
 #: as well, and adding either here is one line -- but they have always been
 #: changed live on this bench, and locking a control an operator relies on is
-#: its own kind of hazard. These two are the ones the interlock was asked for.
-_LIVE_LOCKED = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT,
-                ControlFlag.DECOUPLING)
+#: its own kind of hazard.
+#:
+#: The two cross-coupled surfaces used to be here too and are not any more.
+#: Bringing the pair up is a staged job -- close the bus loop on converter 1,
+#: see it hold, then hand converter 2 its own surface -- and requiring both
+#: power stages to be open for it meant the staging could not be done at all.
+#: What replaces the lock is :data:`_LIVE_ONE_WAY`: they can be switched on
+#: with the stage running, and not off. See :meth:`MainWindow._cross_enabled`.
+_LIVE_LOCKED = (ControlFlag.DECOUPLING,)
 
-#: The four gain registers, in the order RECOMMENDED_GAINS lists them: the
+#: Switched on while a converter is switching, but not off again.
+#:
+#: Turning one of these on steps the duty cycle by 4094 * lambda * sqrt(|s|),
+#: and s is the bus error the instant it is ticked -- a couple of hundred
+#: counts if the bus is near its reference, over a thousand if it is volts
+#: away. The integrator is not touched, so there is no wind-up to unload and
+#: the loop re-converges; the step is the whole cost.
+#:
+#: Off is the direction that is refused. Dropping converter 1's surface takes
+#: converter 2 and the decoupling with it, so one click would step both duty
+#: cycles at once, and the surface it falls back to is the one whose integrator
+#: state is now meaningless. There is no bench procedure that needs it: an
+#: operator backing out of a cross-coupled run opens a switch first.
+_LIVE_ONE_WAY = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
+
+#: The four gain registers, converter 1 then converter 2: the
 #: attribute each spin box is reachable under, and the label beside it.
 #:
 #: The label names the gain the way the register does and the way the rest of
@@ -216,9 +237,21 @@ _GAIN_OWNER = {
     Register.ALPHA_BAT: (ControlFlag.ADAPTIVE_BAT, Register.ALPHA_BAT_LIVE),
 }
 
+#: The smallest the window may be dragged. Below this the status bar starts
+#: dropping its readings (see _update_status_density) and the scroll area is
+#: carrying almost the whole layout, which is usable but not pleasant. Chosen
+#: to sit under a 1366 x 768 panel's usable height with room to spare.
+_MIN_WINDOW = (900, 520)
+
 #: Qt's own "no maximum", spelled out. Handing setMaximumHeight this is how a
 #: cap put on for an animation is taken off again.
 _UNBOUNDED = 16777215
+
+#: Lo que dice una caja de ganancia cuando el operador la maneja. Vive
+#: aca porque _apply_gain_ownership lo vuelve a poner cuando la ley
+#: adaptiva suelta la caja, y dos copias del mismo texto se separan.
+_GAIN_TOOLTIP = ("%s \u2014 converter %d super-twisting gain.\nType it here, "
+                 "then press LOAD to write all four to the board.")
 
 #: What a gain box will accept. The lower bound is zero because the board
 #: refuses negatives; the upper one is a long way above anything sensible and
@@ -499,17 +532,38 @@ class MainWindow(QMainWindow):
         one; unclamped, this would open a window whose right-hand column is off
         the edge of the screen.
         """
+        # Small enough for any laptop panel, large enough that the status
+        # bar still has room for a message beside the readings.
+        self.setMinimumSize(*_MIN_WINDOW)
+
+        # The window's own hint no longer includes the cards: a scroll area
+        # reports what its viewport needs, not what is inside it, so asking the
+        # window would open it at the size of an empty frame.
+        #
+        # So what the cards want is asked of the holder directly, and what the
+        # scroll area would have contributed on its own is taken back out. The
+        # rest of the window -- header, status bar, spacings, margins -- still
+        # comes from Qt, so nothing here has to be kept in step by hand.
         hint = self.sizeHint()
+        holder = self.body_scroll.widget().sizeHint()
+        spare = self.body_scroll.sizeHint()
+        grow_w = max(0, holder.width() - spare.width())
+        grow_h = max(0, holder.height() - spare.height())
+
         screen = self.screen()
         room = screen.availableGeometry() if screen is not None else None
 
-        width = hint.width() + 24
-        height = hint.height() + 24
+        width = hint.width() + grow_w + 24
+        height = hint.height() + grow_h + 24
         if room is not None:
             width = min(width, room.width() - 40)
             height = min(height, room.height() - 60)
-        self.resize(max(width, self.minimumWidth()),
-                    max(height, self.minimumHeight()))
+        # No `max(..., minimumHeight())` here any more. That is what used to
+        # undo the clamp two lines above: the window inherited the content's
+        # minimum, which is larger than a laptop panel, so the clamp computed
+        # the right number and then handed back the wrong one. With the columns
+        # in a scroll area the window has no such floor and the clamp stands.
+        self.resize(width, height)
 
         # Centred on the screen it will open on, so a window sized to its
         # content does not also open half off the side of a small display.
@@ -859,7 +913,6 @@ class MainWindow(QMainWindow):
         # Which gain set the boxes are meant to be holding, tracked so that a
         # change of the decoupling switch can be told apart from any other
         # click in the panel. False is the board's power-up state.
-        self._gains_follow_decoupling = False
         # What each gain box was last *shown*, after the box rounded it to the
         # decimals it displays. A register holds 1/4096 steps and the box shows
         # three decimals, so the two do not round-trip: 8100 counts displays as
@@ -950,6 +1003,10 @@ class MainWindow(QMainWindow):
             self._shown_once = True
             self._pin_arch_page_height()
             self._reserve_control_growth()
+            # And only now is the content's own hint worth asking for, which
+            # is what _size_to_content needs: called from __init__ it saw an
+            # unstyled holder and opened the window at its floor.
+            self._size_to_content()
 
     def _build_control_group(self, parent, caption, path, rows,
                              extras=None) -> QFrame:
@@ -1138,6 +1195,7 @@ class MainWindow(QMainWindow):
         grid.setColumnStretch(3, 1)
 
         self._gain_boxes = {}
+        self._gain_tooltips = {}
         for index, (register, attr, label) in enumerate(_GAIN_FIELDS):
             # Two per converter, in register order: the first row is the
             # supercapacitor's pair, the second the battery's.
@@ -1151,41 +1209,50 @@ class MainWindow(QMainWindow):
 
             box = QDoubleSpinBox(parent)
             box.setObjectName(attr)
-            box.setDecimals(3)
+            # Cuatro decimales y no tres, para que apretar LOAD sin haber
+            # tocado nada no pueda cambiar una ganancia. El registro es Q20.12
+            # y su paso es 1/4096 = 0.000244: con tres decimales una palabra
+            # como 0x1FA4 (1.97754) se muestra 1.978 y se devolveria como
+            # 0x1FA6, o sea que el boton caminaria la sintonia un par de
+            # cuentas cada vez que se lo aprieta.
+            box.setDecimals(4)
             box.setRange(0.0, _GAIN_MAX)
             box.setSingleStep(0.1)
             box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            box.setToolTip(
-                "%s \u2014 converter %d super-twisting gain.\nWritten when you "
-                "leave the box, then shows what the board stored."
-                % (label, converter))
+            self._gain_tooltips[register] = _GAIN_TOOLTIP % (label, converter)
+            box.setToolTip(self._gain_tooltips[register])
             box.setEnabled(False)
-            # Bound at construction so the slot knows which register it owns
-            # without having to work it out from the sender.
-            box.editingFinished.connect(
-                lambda reg=register: self._send_gain(reg))
+            # valueChanged y no editingFinished: aca ya no se escribe nada
+            # hasta que se apriete LOAD, asi que lo unico que hay que hacer es
+            # marcar que la caja tiene algo que la placa no tiene, y eso es
+            # cierto desde la primera tecla.
+            box.valueChanged.connect(
+                lambda _value, reg=register: self._mark_gain_pending(reg))
             grid.addWidget(box, row, column + 1)
             setattr(self, attr, box)
             self._gain_boxes[register] = box
 
         layout.addLayout(grid)
 
-        # "LOAD", like the Reference card's button: both write the numbers
-        # beside them to the board, and the caption above already says which
-        # numbers those are. What the word leaves out, the tooltip carries.
-        self.btn_gain_preset = QPushButton("LOAD", parent)
-        self.btn_gain_preset.setToolTip(
-            "Load the recommended gains for the current decoupling mode and "
-            "write them to the board.\nDecoupled and undecoupled are two "
-            "different tunings, not one scaled.")
-        self.btn_gain_preset.setEnabled(False)
-        # Through a lambda, not connected directly: clicked emits a bool,
-        # and PyQt would feed it to the first optional parameter -- which
-        # is `announce`, so the button would silently stop saying what it
-        # had loaded.
-        self.btn_gain_preset.clicked.connect(
-            lambda: self._load_recommended_gains())
-        layout.addWidget(self.btn_gain_preset)
+        # "LOAD", igual que el boton de la tarjeta de referencias: escribe en
+        # la placa los numeros que tiene al lado.
+        #
+        # Antes hacia lo contrario -- llenaba las cajas con un juego
+        # recomendado y descartaba lo que hubiera escrito el operador -- y eso
+        # se leia como que las ganancias se reseteaban solas, porque para el
+        # modo sin desacoplar ese juego es ademas el de encendido de la placa.
+        # Los juegos recomendados siguen anotados en RECOMMENDED_GAINS, que es
+        # documentacion; la interfaz ya no los ofrece.
+        self.btn_gain_load = QPushButton("LOAD", parent)
+        self.btn_gain_load.setToolTip(
+            "Write the four gains above to the board.\nThe boxes stay "
+            "marked until you do; afterwards they show what the board "
+            "stored.")
+        self.btn_gain_load.setEnabled(False)
+        # Por lambda y no conectado directo: clicked emite un bool y PyQt se lo
+        # pasaria al primer parametro opcional del slot.
+        self.btn_gain_load.clicked.connect(lambda: self._load_gains())
+        layout.addWidget(self.btn_gain_load)
 
     # ------------------------------------------------------------------
     # status bar
@@ -1750,48 +1817,16 @@ class MainWindow(QMainWindow):
         # The chips are painted from the reply, not from the click, so this
         # runs first and the strip only moves once the board has spoken.
         self._send_control_config()
-        switched = self._sync_gains_to_mode()
         self._update_control_chips()
         self._apply_capabilities()
         self._apply_gain_ownership()
         if dropped:
             styles.set_status_text(
                 self.label_status,
-                "Switched off what no longer had what it needs: the "
-                "decoupling needs both cross-coupled surfaces, and the "
-                "adaptive law needs the decoupling", "error")
-        elif switched:
-            styles.set_status_text(
-                self.label_status,
-                "Decoupling {}: loaded the {} gains".format(
-                    "on" if self._gains_follow_decoupling else "off",
-                    "decoupled" if self._gains_follow_decoupling
-                    else "undecoupled"), "success")
-
-    def _sync_gains_to_mode(self) -> bool:
-        """Load the gain set the decoupling switch calls for. True if it did.
-
-        The two sets are not interchangeable and there is no single factor
-        between them, so running one in the other's mode is not a slight
-        mistuning -- it is the wrong controller. Leaving the operator to
-        remember the button meant the most likely mistake was a badly tuned
-        loop that looked correctly configured, because the switch said what
-        they intended and only the numbers said otherwise.
-
-        So the gains follow the switch, in both directions. It overwrites
-        whatever was there, hand-tuned or not; that is deliberate, and it is
-        why the recommended values are also still on a button -- reloading
-        after a tuning session is one click either way.
-
-        Only on an actual change of the switch, not on every click in the
-        panel: otherwise ticking feedforward would quietly undo a tuning.
-        """
-        decoupled = self._control_checks[ControlFlag.DECOUPLING].isChecked()
-        if decoupled == self._gains_follow_decoupling:
-            return False
-        self._gains_follow_decoupling = decoupled
-        self._load_recommended_gains(announce=False)
-        return True
+                "Switched off what no longer had what it needs: "
+                "converter 2's surface needs converter 1's, the decoupling "
+                "needs both, and the adaptive law needs the decoupling",
+                "error")
 
     def _adaptive_allowed(self) -> bool:
         """Whether the adaptive law can be selected at all right now.
@@ -1805,6 +1840,29 @@ class MainWindow(QMainWindow):
         decoupling does.
         """
         return self._control_checks[ControlFlag.DECOUPLING].isChecked()
+
+    def _cross_bat_allowed(self) -> bool:
+        """Whether converter 2's cross surface can be selected yet.
+
+        Converter 1's first. Its surface is the one carrying the bus voltage
+        error, so it is the loop that makes the bus regulated at all; handing
+        converter 2 a surface built on the supercapacitor voltage while nothing
+        is holding the bus is a pair of loops fighting over an unregulated
+        rail. Doing it in this order means each step is one loop closing
+        against something that is already steady.
+        """
+        return self._control_checks[ControlFlag.CROSS_SURFACE_SC].isChecked()
+
+    def _cross_enabled(self, flag) -> bool:
+        """Whether one cross-surface box can be clicked right now."""
+        if not self._connected():
+            return False
+        if flag == ControlFlag.CROSS_SURFACE_BAT and not self._cross_bat_allowed():
+            return False
+        # Ticked and a stage is switching: it stays ticked. See _LIVE_ONE_WAY.
+        if self._stages_live() and self._control_checks[flag].isChecked():
+            return False
+        return True
 
     def _decoupling_allowed(self) -> bool:
         """Whether the decoupling can be selected at all right now.
@@ -1834,6 +1892,16 @@ class MainWindow(QMainWindow):
         # off it. Dropping the decoupling has to take the law with it in the
         # same pass, or the word sent to the board would still carry a law
         # whose gains only make sense decoupled.
+        # Converter 2's surface leans on converter 1's, so it goes first:
+        # dropping it may be what leaves the decoupling without its pair, and
+        # the decoupling is checked after.
+        box = self._control_checks[ControlFlag.CROSS_SURFACE_BAT]
+        if box.isChecked() and not self._cross_bat_allowed():
+            box.blockSignals(True)
+            box.setChecked(False)
+            box.blockSignals(False)
+            dropped = True
+
         box = self._control_checks[ControlFlag.DECOUPLING]
         if box.isChecked() and not self._decoupling_allowed():
             box.blockSignals(True)
@@ -1856,7 +1924,7 @@ class MainWindow(QMainWindow):
             styles.set_checkable_style(box, enabled)
         for box in self._gain_boxes.values():
             styles.set_checkable_style(box, enabled)
-        styles.set_button_style(self.btn_gain_preset, enabled)
+        styles.set_button_style(self.btn_gain_load, enabled)
         for label in self._control_captions:
             styles.set_label_style(label, enabled)
         styles.set_label_style(self.label_control, enabled, is_title=True)
@@ -1867,26 +1935,67 @@ class MainWindow(QMainWindow):
         self._update_control_chips(enabled)
 
     def _assemble_columns(self):
-        """Lay the four columns out side by side, pinned to the top.
+        """Lay the four columns out side by side, inside a scroll area.
 
         Connection, then the capture settings, then the control configuration,
-        then the references those loops follow. The columns never wrap: the
-        window's minimum width is set to hold all four, so the only thing a
-        wrapping mode could ever do here is stack a column the window has no
-        height for and clip the one beside it.
+        then the references those loops follow.
+
+        The scroll area is what lets the window be smaller than the cards it
+        holds. Without it the window inherited the content's own minimum --
+        1715 x 820 px, measured -- and `_size_to_content` then clamped the size
+        to the screen and immediately lost the clamp to `minimumHeight()`. On a
+        1366 x 768 laptop panel that put the bottom 112 px of every column
+        under the edge of the screen, which is where the PLOT button lives: the
+        last widget of the tallest column. Nothing was wrong with the layout,
+        there was simply no way to reach the end of it.
+
+        The columns still never wrap. A wrapping mode would stack a column the
+        window has no height for and clip the one beside it, which is the
+        problem this is fixing rather than a second way to solve it; scrolling
+        keeps the four-column reading and puts the part that does not fit one
+        gesture away instead of nowhere.
         """
+        holder = QWidget()
+        holder.setObjectName("body_holder")
+        grid = QGridLayout(holder)
+        grid.setContentsMargins(self.body_layout.contentsMargins())
+        grid.setHorizontalSpacing(self.body_layout.horizontalSpacing())
+        grid.setVerticalSpacing(self.body_layout.verticalSpacing())
+
         alignment = Qt.AlignmentFlag.AlignTop
         columns = (self.left_column, self.center_column, self.right_column,
                    self.reference_column)
         for column, widget in enumerate(columns):
-            self.body_layout.addWidget(widget, 0, column, 1, 1, alignment)
+            grid.addWidget(widget, 0, column, 1, 1, alignment)
 
         # The denser settings column receives a little more of the spare room.
         for column, stretch in enumerate((2, 3, 2, 2)):
-            self.body_layout.setColumnStretch(column, stretch)
+            grid.setColumnStretch(column, stretch)
         # Spare height goes to the empty row below, so the cards stay at the top.
-        self.body_layout.setRowStretch(0, 0)
-        self.body_layout.setRowStretch(1, 1)
+        grid.setRowStretch(0, 0)
+        grid.setRowStretch(1, 1)
+
+        self.body_scroll = QScrollArea()
+        self.body_scroll.setObjectName("body_scroll")
+        self.body_scroll.setWidget(holder)
+        # Resizable, so on a screen with room the holder stretches to fill the
+        # viewport and the layout behaves exactly as it did before.
+        self.body_scroll.setWidgetResizable(True)
+        self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.body_scroll.viewport().setAutoFillBackground(False)
+        holder.setAutoFillBackground(False)
+
+        # The empty grid that came from the .ui is replaced rather than reused:
+        # a QGridLayout already installed in the main layout cannot be moved to
+        # a widget without detaching it first, and there is nothing in it worth
+        # carrying over but its margins, which were copied above.
+        index = self.verticalLayout_main.indexOf(self.body_layout)
+        self.verticalLayout_main.removeItem(self.body_layout)
+        self.body_layout.setParent(None)
+        self.verticalLayout_main.insertWidget(index, self.body_scroll)
+        # Everything spare goes to the scroll area; the header and the status
+        # bar keep their own heights.
+        self.verticalLayout_main.setStretch(index, 1)
 
     def _update_status_density(self):
         """Drop the live readings when the status bar runs out of room.
@@ -2173,7 +2282,9 @@ class MainWindow(QMainWindow):
         self._board_config = None
         self._board_status = None
         self._board_gains = {}
-        self._gains_follow_decoupling = False
+        self._gain_shown = {}
+        for box in self._gain_boxes.values():
+            styles.set_state(box, "")
         self._status_timer.stop()
         self._set_control_config_enabled(False)
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
@@ -2490,39 +2601,36 @@ class MainWindow(QMainWindow):
     def _show_gain(self, register):
         """Put the board's word for one gain in its box, without writing back.
 
-        Records what the box ended up showing, which is not what it was given:
-        the box rounds to the decimals it displays. See ``_gain_shown``.
+        Records what the box ended up showing, which is not always what it was
+        given, and clears the pending mark: after this the box and the register
+        agree, which is exactly what the mark means.
         """
         box = self._gain_boxes[register]
         box.blockSignals(True)
         box.setValue(from_gain(self._board_gains[register]))
         box.blockSignals(False)
         self._gain_shown[register] = box.value()
+        styles.set_state(box, "")
 
-    def _send_gain(self, register, raw=None) -> bool:
-        """Write one gain to its register and show what the board kept.
+    def _mark_gain_pending(self, register):
+        """Mark a box whose value the board does not have yet.
 
-        ``raw`` writes an exact register word instead of whatever the box shows.
-        The recommended sets are held as the firmware's own constants, and
-        putting one through a three-decimal box on the way out would land a
-        couple of counts off the value it is supposed to be.
+        Without this the boxes would quietly lie: nothing is written until
+        LOAD, so between typing and pressing it the number on screen is a
+        proposal and not a reading. The mark comes off in _show_gain, when the
+        board has answered with what it stored.
         """
+        box = self._gain_boxes[register]
+        pending = box.value() != self._gain_shown.get(register)
+        styles.set_state(box, "pending" if pending else "")
+
+    def _send_gain(self, register) -> bool:
+        """Write one gain to its register and show what the board kept."""
         if not self._connected():
             return False
 
-        box = self._gain_boxes[register]
-        if raw is None:
-            if box.value() == self._gain_shown.get(register):
-                # editingFinished also fires on focus loss, so most of these
-                # are a box being left alone rather than a value being changed.
-                # Compared against what was shown, not against the register:
-                # the two do not round-trip.
-                return True
-            wanted = to_gain(box.value())
-        else:
-            wanted = raw
-
-        response = self._register(Op.WRITE, register, wanted)
+        response = self._register(Op.WRITE, register, to_gain(
+            self._gain_boxes[register].value()))
         if response is None:
             styles.set_status_text(
                 self.label_status, "No reply from board: gain not applied",
@@ -2535,31 +2643,47 @@ class MainWindow(QMainWindow):
             styles.set_status_text(
                 self.label_status, f"Gain {response.describe()}", "error")
             return False
-        styles.set_status_text(self.label_status, "Gain applied", "success")
         return True
 
-    def _load_recommended_gains(self, announce=True):
-        """Fill the four boxes with the set that suits the current mode.
+    def _load_gains(self):
+        """Write the four boxes to the board. What the LOAD button does.
 
-        A button and not a side effect of the decoupling switch. The two sets
-        are not interchangeable, so something has to offer them -- but doing it
-        automatically would throw away a tuning every time somebody toggled the
-        switch to compare, and the undecoupled numbers are a starting point
-        from one operating point in simulation, not a result that has earned
-        the right to overwrite anybody's work.
+        All four every time, not just the ones that changed: a tuning is the
+        four numbers together, and an operator who edited two of them and
+        pressed the button once should not have to wonder which two went.
+        Writing a gain that already holds that value costs one frame and
+        changes nothing.
+
+        The exception is a gain the adaptive law owns. That box is a readout of
+        what the law is doing, so sending it back would be writing the law's
+        own output into the setpoint it is ignoring.
         """
-        decoupled = self._control_checks[ControlFlag.DECOUPLING].isChecked()
-        for (register, _attr, _label), value in zip(
-                _GAIN_FIELDS, RECOMMENDED_GAINS[decoupled]):
-            # The word, not the box's reading of it. _send_gain then refreshes
-            # the box from what the board echoed.
-            self._send_gain(register, raw=value)
+        if not self._connected():
+            styles.set_status_text(
+                self.label_status, "Serial not connected", "error")
+            return
 
-        if announce and self._connected():
+        sent = 0
+        for register, _attr, _label in _GAIN_FIELDS:
+            flag, _live = _GAIN_OWNER[register]
+            if self._control_checks[flag].isChecked():
+                continue
+            if not self._send_gain(register):
+                # _send_gain has already put the reason in the status bar.
+                return
+            sent += 1
+
+        if sent == 0:
             styles.set_status_text(
                 self.label_status,
-                "Loaded the {} gains".format(
-                    "decoupled" if decoupled else "undecoupled"), "success")
+                "The adaptive law owns all four gains: nothing to write",
+                "error")
+        else:
+            styles.set_status_text(
+                self.label_status,
+                "Gains applied" if sent == len(_GAIN_FIELDS)
+                else f"{sent} of {len(_GAIN_FIELDS)} gains applied; the "
+                     f"adaptive law owns the rest", "success")
 
     def _read_board_status(self) -> bool:
         """Ask the board which power stages are switching. True if it said.
@@ -2675,6 +2799,7 @@ class MainWindow(QMainWindow):
                 box.setValue(value)
                 box.blockSignals(False)
                 self._gain_shown[register] = box.value()
+                styles.set_state(box, "")
 
     def _stages_live(self) -> bool:
         """Whether any converter is switching, erring towards yes.
@@ -2730,8 +2855,7 @@ class MainWindow(QMainWindow):
             # The decoupling has a second condition of its own, and it is the
             # one worth naming: an operator who has not selected the surfaces
             # yet is not waiting on a switch they need to open.
-            needs_surfaces = (flag == ControlFlag.DECOUPLING
-                              and not self._decoupling_allowed())
+            needs_surfaces = not self._decoupling_allowed()
             styles.set_checkable_style(
                 box, connected and not live and not needs_surfaces)
             if needs_surfaces and connected:
@@ -2741,6 +2865,33 @@ class MainWindow(QMainWindow):
             else:
                 box.setToolTip(self._live_lock_tooltip() if blocked
                                else self._control_tooltips[flag])
+
+        for flag in _LIVE_ONE_WAY:
+            box = self._control_checks[flag]
+            styles.set_checkable_style(box, self._cross_enabled(flag))
+            if not connected:
+                box.setToolTip(self._control_tooltips[flag])
+            elif flag == ControlFlag.CROSS_SURFACE_BAT \
+                    and not self._cross_bat_allowed():
+                box.setToolTip(
+                    "Close converter 1's cross-coupled surface first: that is "
+                    "the loop that regulates the bus, and converter 2's "
+                    "surface is built on a bus it assumes is already held.")
+            elif live and box.isChecked():
+                box.setToolTip(
+                    "On with the stage switching is allowed; off is not.\n"
+                    "Dropping it steps both duty cycles and leaves the "
+                    "integrator holding a state that belonged to the other "
+                    "surface. Open the PWM switch first.")
+            elif live:
+                box.setToolTip(
+                    self._control_tooltips[flag] + "\n\n"
+                    "Switching this on while the stage runs steps the duty "
+                    "cycle once, by an amount set by how far the bus is from "
+                    "its reference. Set the reference first and the step is "
+                    "small.")
+            else:
+                box.setToolTip(self._control_tooltips[flag])
 
         needs_decoupling = not self._adaptive_allowed()
         for flag in (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT):
@@ -2784,9 +2935,7 @@ class MainWindow(QMainWindow):
                     "The adaptive law is driving this gain. Read-only: the "
                     "value is what the controller is using right now.")
             else:
-                box.setToolTip(
-                    "Super-twisting gain.\nWritten when you leave the box, "
-                    "then shows what the board stored.")
+                box.setToolTip(self._gain_tooltips[register])
 
     def _live_lock_tooltip(self) -> str:
         """Why a control is dead, naming the switch that has to be opened.

@@ -453,6 +453,39 @@ QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
     border-color: {p.border};
 }}
 
+/* ---- Scroll area holding the four columns -------------------------------
+   Frameless and transparent, so on a screen with room it is invisible and the
+   page looks exactly as it did before the columns were put inside it. The bars
+   are styled because the application sets a global stylesheet: left alone they
+   would render in the platform's own colours, which is a light scrollbar down
+   the side of the dark theme. */
+QScrollArea#body_scroll, QScrollArea#body_scroll > QWidget > QWidget {{
+    background: transparent;
+    border: none;
+}}
+QScrollBar:vertical, QScrollBar:horizontal {{
+    background: transparent;
+    margin: 0;
+}}
+QScrollBar:vertical {{ width: 10px; }}
+QScrollBar:horizontal {{ height: 10px; }}
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
+    background: {p.border};
+    border-radius: 5px;
+    min-height: 32px;
+    min-width: 32px;
+}}
+QScrollBar::handle:hover {{
+    background: {p.text_muted};
+}}
+QScrollBar::add-line, QScrollBar::sub-line {{
+    height: 0;
+    width: 0;
+}}
+QScrollBar::add-page, QScrollBar::sub-page {{
+    background: transparent;
+}}
+
 /* ---- Text inputs, combos & spin boxes ---------------------------------- */
 QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{
     background-color: {p.surface_alt};
@@ -469,6 +502,14 @@ QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {{
 QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled, QSpinBox:disabled {{
     color: {p.text_muted};
     background-color: {p.surface};
+}}
+/* Una caja de ganancia que tiene algo que la placa todavia no tiene. Nada se
+   escribe hasta que se aprieta LOAD, asi que entre que se tipea y se aprieta
+   el numero en pantalla es una propuesta y no una lectura, y la caja lo dice
+   en vez de hacerlas pasar por lo mismo. */
+QDoubleSpinBox[state="pending"] {{
+    border-color: {p.info};
+    color: {p.info};
 }}
 QComboBox::drop-down {{
     border: none;

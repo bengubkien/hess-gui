@@ -13,17 +13,26 @@ from gui.serial_protocol.virtual_port import (DEFAULT_REFS,
 ADAPTIVE_FLAGS = (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
 
 #: The boxes the interlock takes away while a converter is switching.
-LOCKED_FLAGS = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT,
-                ControlFlag.DECOUPLING)
+LOCKED_FLAGS = (ControlFlag.DECOUPLING,)
 
-#: Gated on something else being selected first, not on connecting. The
-#: decoupling needs both cross surfaces; the adaptive law needs the decoupling.
-DEPENDENT_FLAGS = (ControlFlag.DECOUPLING,
+#: Allowed on with a stage switching, refused off. Bringing the cross-coupled
+#: pair up is staged -- converter 1 closes the bus loop, then converter 2 --
+#: and requiring both stages open made that impossible.
+ONE_WAY_FLAGS = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
+
+#: Gated on something else being selected first, not on connecting. Converter
+#: 2's surface needs converter 1's; the decoupling needs both cross surfaces;
+#: the adaptive law needs the decoupling.
+DEPENDENT_FLAGS = (ControlFlag.CROSS_SURFACE_BAT, ControlFlag.DECOUPLING,
                    ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
 
 
 def select_cross_surfaces(window):
-    """Tick both cross-surface boxes, which is what the decoupling needs."""
+    """Tick both cross-surface boxes, which is what the decoupling needs.
+
+    In this order and not the other: converter 2's box stays disabled until
+    converter 1's is ticked, so clicking it first would do nothing.
+    """
     for flag in (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT):
         window._control_checks[flag].click()
 
@@ -53,12 +62,10 @@ def test_normal_connect_synchronizes_identity_references_and_configuration(
     assert sorted(main_window._board_refs.values()) == pytest.approx(
         sorted(DEFAULT_REFS.values())
     )
-    # Every bit the firmware acts on is clickable. The adaptive pair is not:
-    # ADAPTIVE_LAW_BUILT is False, matching a firmware that does not
-    # instantiate the module.
     # Every bit the firmware acts on and that is legal right now. The
-    # adaptive pair is out because ADAPTIVE_LAW_BUILT is False; the decoupling
-    # is out because it needs both cross-coupled surfaces first.
+    # adaptive pair is out because it needs the decoupling; the decoupling is
+    # out because it needs both cross surfaces; converter 2's surface is out
+    # because it needs converter 1's.
     assert enabled_flags(main_window) == (
         set(main_window._control_checks)
         - set(ADAPTIVE_FLAGS) - set(DEPENDENT_FLAGS))
@@ -226,10 +233,11 @@ def test_cross_surfaces_are_selectable_per_converter(main_window, qtbot):
         | ControlFlag.CROSS_SURFACE_BAT)
     assert main_window.serial_object.control_config == main_window._board_config
 
-    # And back off again, one at a time.
+    # And off again. Converter 2's surface leans on converter 1's, so
+    # dropping 1 drops 2 with it rather than leaving a battery loop riding a
+    # bus nothing is regulating.
     main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
-    assert main_window._board_config == int(
-        ControlFlag.CONTROLLER_STC | ControlFlag.CROSS_SURFACE_BAT)
+    assert main_window._board_config == int(ControlFlag.CONTROLLER_STC)
 
 
 def test_surface_bits_are_not_sent_under_the_pi_architecture(
@@ -407,7 +415,7 @@ def test_a_board_that_refuses_the_greeting_is_not_accepted(main_window):
 def test_switching_converter_locks_the_surface_and_architecture_controls(
     main_window, qtbot
 ):
-    """Closing a PWM enable takes away everything that would bump the duty.
+    """Closing a PWM enable takes away what it is not safe to change.
 
     Driven through the real poll rather than by calling the handler, because
     what is being checked is that a switch moved on the board reaches the
@@ -416,20 +424,79 @@ def test_switching_converter_locks_the_surface_and_architecture_controls(
     """
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
-    box = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
-    assert box.isEnabled() and main_window.arch_switch.isEnabled()
+    select_cross_surfaces(main_window)
+    decoupling = main_window._control_checks[ControlFlag.DECOUPLING]
+    cross_sc = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+    assert decoupling.isEnabled() and main_window.arch_switch.isEnabled()
 
     main_window.serial_object.pwm_enable = BoardStatus.PWM_SC
-    qtbot.waitUntil(lambda: not box.isEnabled(), timeout=2000)
+    qtbot.waitUntil(lambda: not decoupling.isEnabled(), timeout=2000)
 
     assert main_window._board_status == BoardStatus.PWM_SC
     assert not main_window.arch_switch.isEnabled()
     for flag in LOCKED_FLAGS:
         assert not main_window._control_checks[flag].isEnabled()
+    # A cross surface that is already on cannot be taken off either.
+    assert cross_sc.isChecked() and not cross_sc.isEnabled()
 
     # Everything else keeps working: the interlock is about the bits that step
     # the duty cycle, not about locking the panel because a converter is on.
     assert main_window._control_checks[ControlFlag.FEEDFORWARD].isEnabled()
+
+
+def test_a_cross_surface_can_be_closed_on_a_running_converter(
+    main_window, qtbot
+):
+    """The bus loop is closed on a converter that is already switching.
+
+    That is the whole point of bringing the pair up in stages: converter 1
+    takes the bus, it is watched, and only then does converter 2 get its own
+    surface. Requiring both power stages open made the staging impossible, so
+    the direction that is refused is off, not on.
+    """
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    cross_sc = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+    cross_bat = main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT]
+
+    main_window.serial_object.pwm_enable = (
+        BoardStatus.PWM_SC | BoardStatus.PWM_BAT)
+    qtbot.waitUntil(lambda: main_window._stages_live(), timeout=2000)
+
+    # Converter 2 waits for converter 1, live or not.
+    assert cross_sc.isEnabled()
+    assert not cross_bat.isEnabled()
+
+    cross_sc.click()
+    assert main_window._board_config & int(ControlFlag.CROSS_SURFACE_SC)
+    # Now converter 2 is offered, and converter 1 can no longer be withdrawn.
+    assert cross_bat.isEnabled()
+    assert not cross_sc.isEnabled()
+
+    cross_bat.click()
+    assert main_window._board_config & int(ControlFlag.CROSS_SURFACE_BAT)
+    assert not cross_bat.isEnabled()
+
+
+def test_the_live_tooltip_says_which_direction_is_refused(main_window, qtbot):
+    """A box that can be ticked but not unticked has to say so."""
+    connect_virtual(main_window, qtbot)
+    main_window.arch_switch.click()
+    cross_sc = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+    cross_bat = main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT]
+
+    main_window.serial_object.pwm_enable = BoardStatus.PWM_SC
+    qtbot.waitUntil(lambda: main_window._stages_live(), timeout=2000)
+
+    # Converter 2, still waiting on converter 1, names what to do about it.
+    assert "converter 1" in cross_bat.toolTip()
+
+    # Converter 1, off and live: says what ticking it will cost.
+    assert "steps the duty cycle" in cross_sc.toolTip()
+
+    cross_sc.click()
+    assert "off is not" in cross_sc.toolTip()
+    assert "Open the PWM switch first" in cross_sc.toolTip()
 
 
 def test_the_lock_names_the_switch_that_has_to_be_opened(main_window, qtbot):
@@ -441,7 +508,8 @@ def test_the_lock_names_the_switch_that_has_to_be_opened(main_window, qtbot):
     """
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
-    box = main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT]
+    select_cross_surfaces(main_window)
+    box = main_window._control_checks[ControlFlag.DECOUPLING]
 
     main_window.serial_object.pwm_enable = BoardStatus.PWM_BAT
     qtbot.waitUntil(lambda: not box.isEnabled(), timeout=2000)
@@ -461,6 +529,9 @@ def test_opening_the_switches_gives_the_controls_back(main_window, qtbot):
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
     box = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+    # Ticked first: an empty cross-surface box is not held by the interlock
+    # any more, so an untouched one would prove nothing here.
+    box.click()
 
     main_window.serial_object.pwm_enable = BoardStatus.PWM_BAT
     qtbot.waitUntil(lambda: not box.isEnabled(), timeout=2000)
@@ -537,6 +608,9 @@ def test_a_board_that_goes_quiet_locks_the_controls_again(
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
     box = main_window._control_checks[ControlFlag.CROSS_SURFACE_SC]
+    # Ticked, because that is the state the interlock holds: an empty box can
+    # be filled with a stage running and so is never disabled by this.
+    box.click()
     # Waited for rather than asserted outright: a poll that times out under a
     # loaded machine is exactly the transient this test is about tolerating,
     # and starting the clock on a bare assert would make it the flakiest test
@@ -612,10 +686,15 @@ def test_dropping_a_surface_takes_the_decoupling_with_it(main_window, qtbot):
     main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
 
     assert not main_window._control_checks[ControlFlag.DECOUPLING].isChecked()
+    # Converter 2's surface goes too, for its own reason: it leans on
+    # converter 1's.
+    assert not main_window._control_checks[
+        ControlFlag.CROSS_SURFACE_BAT].isChecked()
     assert not main_window._board_config & int(ControlFlag.DECOUPLING)
+    assert not main_window._board_config & int(ControlFlag.CROSS_SURFACE_BAT)
     assert not main_window.serial_object.control_config & int(
         ControlFlag.DECOUPLING)
-    assert "needs both cross-coupled" in main_window.label_status.text()
+    assert "the decoupling needs both" in main_window.label_status.text()
 
 
 def test_gains_come_from_the_board_and_go_back_to_it(main_window, qtbot):
@@ -628,18 +707,59 @@ def test_gains_come_from_the_board_and_go_back_to_it(main_window, qtbot):
 
     # The board powers up on the undecoupled pair, whatever that pair is now.
     assert main_window.spin_lambda_sc.value() == pytest.approx(
-        from_gain(RECOMMENDED_GAINS[False][0]), abs=5e-4)
+        from_gain(RECOMMENDED_GAINS[False][0]), abs=5e-5)
     assert main_window.spin_alpha_sc.value() == pytest.approx(
-        from_gain(RECOMMENDED_GAINS[False][1]), abs=5e-4)
+        from_gain(RECOMMENDED_GAINS[False][1]), abs=5e-5)
 
     main_window.spin_lambda_bat.setValue(1.25)
-    main_window.spin_lambda_bat.editingFinished.emit()
+    main_window.btn_gain_load.click()
 
     assert main_window._board_gains[Register.LAMBDA_BAT] == 1.25 * 4096
     assert main_window.serial_object.gains[Register.LAMBDA_BAT] == 1.25 * 4096
-    # And the others were left alone.
+    # The other three were written too, with the values they already held, so
+    # nothing moved.
     assert (main_window.serial_object.gains[Register.LAMBDA_SC]
             == RECOMMENDED_GAINS[False][0])
+
+
+def test_typing_a_gain_does_not_write_it_until_load(main_window, qtbot):
+    """The board is not touched until the button is pressed.
+
+    That is the whole point of the card: four numbers are one tuning, and an
+    operator setting them one at a time should not be running three
+    intermediate controllers on the way to the one they meant.
+    """
+    connect_virtual(main_window, qtbot)
+    before = dict(main_window.serial_object.gains)
+
+    main_window.spin_lambda_sc.setValue(0.42)
+    main_window.spin_alpha_bat.setValue(55.0)
+    assert main_window.serial_object.gains == before
+
+    main_window.btn_gain_load.click()
+    assert main_window.serial_object.gains[Register.LAMBDA_SC] == to_gain(0.42)
+    assert main_window.serial_object.gains[Register.ALPHA_BAT] == to_gain(55.0)
+
+
+def test_an_edited_box_says_the_board_does_not_have_it_yet(main_window, qtbot):
+    """Between typing and LOAD the number on screen is a proposal.
+
+    Without the mark the boxes would read as measurements of the board while
+    holding something it has never been told.
+    """
+    connect_virtual(main_window, qtbot)
+    box = main_window.spin_lambda_sc
+    assert box.property("state") in (None, "")
+
+    box.setValue(0.42)
+    assert box.property("state") == "pending"
+
+    main_window.btn_gain_load.click()
+    assert box.property("state") == ""
+
+    # And typing the value the board already holds is not pending at all.
+    box.setValue(box.value())
+    assert box.property("state") == ""
 
 
 def test_a_negative_gain_is_refused_and_the_box_shows_what_survived(
@@ -662,68 +782,51 @@ def test_a_negative_gain_is_refused_and_the_box_shows_what_survived(
     assert port.gains[Register.ALPHA_SC] == RECOMMENDED_GAINS[False][1]  # unchanged
 
 
-def test_the_preset_button_loads_the_set_that_matches_the_mode(
-    main_window, qtbot
-):
-    """Two sets, and no single factor between them, so somebody has to choose.
+def test_load_writes_all_four_boxes(main_window, qtbot):
+    """All four every time, not only the ones that changed.
 
-    The button is that choice made explicit. It is not wired to the decoupling
-    switch, because toggling that to compare would then silently throw away
-    whatever had been tuned.
+    A tuning is the four numbers together. An operator who edited two of them
+    and pressed the button once should not have to work out which two went.
     """
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
+    port = main_window.serial_object
 
-    # Undecoupled: the set the board already powers up with.
-    main_window.spin_lambda_sc.setValue(7.5)
-    main_window.spin_lambda_sc.editingFinished.emit()
-    main_window.btn_gain_preset.click()
+    main_window.spin_lambda_sc.setValue(0.25)
+    main_window.spin_alpha_sc.setValue(80.0)
+    main_window.spin_lambda_bat.setValue(0.35)
+    main_window.spin_alpha_bat.setValue(90.0)
+    main_window.btn_gain_load.click()
 
-    # Read from the table rather than spelled out: the undecoupled pair moved
-    # when the super-twisting integrator was fixed, and a literal here is one
-    # more place for the next move to go stale.
-    assert main_window.spin_lambda_sc.value() == pytest.approx(
-        from_gain(RECOMMENDED_GAINS[False][0]), abs=5e-4)
-    assert (main_window.serial_object.gains[Register.LAMBDA_SC]
-            == RECOMMENDED_GAINS[False][0])
-    assert "undecoupled" in main_window.label_status.text()
-
-    # Decoupled: the published set, and the board gets it bit for bit.
-    select_cross_surfaces(main_window)
-    main_window._control_checks[ControlFlag.DECOUPLING].click()
-    main_window.btn_gain_preset.click()
-
-    wanted = RECOMMENDED_GAINS[True]
-    assert main_window.serial_object.gains[Register.LAMBDA_SC] == wanted[0]
-    assert main_window.serial_object.gains[Register.ALPHA_SC] == wanted[1]
-    assert main_window.serial_object.gains[Register.LAMBDA_BAT] == wanted[2]
-    assert main_window.serial_object.gains[Register.ALPHA_BAT] == wanted[3]
-    assert main_window.spin_alpha_sc.value() == pytest.approx(
-        from_gain(wanted[1]), abs=1e-3)
-    assert "decoupled" in main_window.label_status.text()
+    assert port.gains[Register.LAMBDA_SC] == to_gain(0.25)
+    assert port.gains[Register.ALPHA_SC] == to_gain(80.0)
+    assert port.gains[Register.LAMBDA_BAT] == to_gain(0.35)
+    assert port.gains[Register.ALPHA_BAT] == to_gain(90.0)
+    assert "Gains applied" in main_window.label_status.text()
 
 
-def test_leaving_a_gain_box_alone_does_not_move_the_gain(main_window, qtbot):
-    """A register step is 1/4096; the box shows three decimals. They do not
-    round-trip.
+def test_load_without_editing_anything_moves_no_gain(main_window, qtbot):
+    """Pressing the button twice must not walk the tuning.
 
-    8100 counts displays as 1.978, and reading 1.978 back gives 8102. Without
-    care, tabbing through the panel would walk every gain a couple of counts
-    each time -- silently, and only visibly after enough passes to matter.
+    The register step is 1/4096 and the box shows what it can. At three
+    decimals a word like 0x1FA4 (1.97754) displayed as 1.978 and was sent back
+    as 0x1FA6, so every press moved four gains by a couple of counts --
+    silently, and only visible after enough presses to matter. Four decimals is
+    finer than the register, so the round trip is exact.
     """
     connect_virtual(main_window, qtbot)
-    main_window.btn_gain_preset.click()          # undecoupled set
-    select_cross_surfaces(main_window)
-    main_window._control_checks[ControlFlag.DECOUPLING].click()
-    main_window.btn_gain_preset.click()          # decoupled set: awkward values
+
+    # Awkward values on purpose: the decoupled set is the one that does not
+    # land on round numbers.
+    for (register, attr, _label), word in zip(main_window_gain_fields(),
+                                              RECOMMENDED_GAINS[True]):
+        getattr(main_window, attr).setValue(from_gain(word))
+    main_window.btn_gain_load.click()
 
     before = dict(main_window.serial_object.gains)
     assert before[Register.LAMBDA_SC] == RECOMMENDED_GAINS[True][0]
 
-    # Focus in and out of every box, touching nothing.
-    for _register, attr, _label in main_window_gain_fields():
-        getattr(main_window, attr).editingFinished.emit()
-
+    main_window.btn_gain_load.click()
     assert main_window.serial_object.gains == before
 
 
@@ -732,79 +835,47 @@ def main_window_gain_fields():
     return _GAIN_FIELDS
 
 
-def test_the_gains_follow_the_decoupling_switch_both_ways(main_window, qtbot):
-    """Ticking the decoupling loads its gains, and unticking loads the others.
+def test_the_decoupling_switch_leaves_the_gains_alone(main_window, qtbot):
+    """Flipping it used to reload a recommended set over whatever was there.
 
-    Overwriting whatever was there is the point, not a side effect. The two
-    sets are not interchangeable and there is no single factor between them, so
-    running one in the other's mode is not a slight mistuning -- it is the
-    wrong controller, on a panel whose switches all say the right thing.
+    It was meant to stop the wrong tuning being run in the wrong mode, but it
+    read as the gains resetting themselves, and under a card whose button now
+    sends what is in the boxes it would also change what the next press does
+    without anybody touching a gain. The two sets are still written down in
+    RECOMMENDED_GAINS; choosing one is the operator's.
     """
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
     select_cross_surfaces(main_window)
     port = main_window.serial_object
 
-    # Something deliberately wrong, to prove it gets replaced.
     main_window.spin_lambda_sc.setValue(7.5)
-    main_window.spin_lambda_sc.editingFinished.emit()
+    main_window.btn_gain_load.click()
     assert port.gains[Register.LAMBDA_SC] == to_gain(7.5)
 
     main_window._control_checks[ControlFlag.DECOUPLING].click()
+    assert port.gains[Register.LAMBDA_SC] == to_gain(7.5)
+    assert main_window.spin_lambda_sc.value() == pytest.approx(7.5)
 
-    wanted = RECOMMENDED_GAINS[True]
-    assert port.gains[Register.LAMBDA_SC] == wanted[0]
-    assert port.gains[Register.ALPHA_SC] == wanted[1]
-    assert port.gains[Register.LAMBDA_BAT] == wanted[2]
-    assert port.gains[Register.ALPHA_BAT] == wanted[3]
-    assert "loaded the decoupled gains" in main_window.label_status.text()
-
-    # And back the other way.
     main_window._control_checks[ControlFlag.DECOUPLING].click()
-
-    assert port.gains[Register.LAMBDA_SC] == RECOMMENDED_GAINS[False][0]
-    assert "loaded the undecoupled gains" in main_window.label_status.text()
+    assert port.gains[Register.LAMBDA_SC] == to_gain(7.5)
 
 
 def test_other_switches_do_not_disturb_a_tuning(main_window, qtbot):
-    """Only the decoupling moves the gains, and only when it changes.
-
-    If any click in the panel reloaded them, ticking feedforward would throw
-    away a tuning session -- which is the failure this whole mechanism exists
-    to prevent, arriving from the other direction.
-    """
+    """No click in the control panel writes a gain. Only LOAD does."""
     connect_virtual(main_window, qtbot)
     main_window.arch_switch.click()
     select_cross_surfaces(main_window)
-    main_window._control_checks[ControlFlag.DECOUPLING].click()
 
     main_window.spin_lambda_bat.setValue(1.75)
-    main_window.spin_lambda_bat.editingFinished.emit()
+    main_window.btn_gain_load.click()
     tuned = dict(main_window.serial_object.gains)
 
     main_window._control_checks[ControlFlag.FEEDFORWARD].click()
     assert main_window.serial_object.gains == tuned
 
-    # And clicking a cross surface that is already on changes nothing either.
-    main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT].click()   # off
-    main_window._control_checks[ControlFlag.CROSS_SURFACE_BAT].click()   # on
-    # Turning it off dropped the decoupling, which reloaded the undecoupled
-    # set; turning it back on does not re-tick the decoupling, so the gains
-    # stay where that left them rather than bouncing.
-    assert main_window.serial_object.gains[Register.LAMBDA_BAT] == (
-        RECOMMENDED_GAINS[False][2])
-
-
-def test_the_preset_button_still_says_what_it_loaded(main_window, qtbot):
-    """clicked emits a bool, and PyQt feeds it to the first optional argument.
-
-    That argument is `announce`, so connecting the slot directly turned the
-    button silent -- it still worked, it just stopped telling you which set it
-    had loaded. Worth pinning: it is invisible from the behaviour of the gains.
-    """
-    connect_virtual(main_window, qtbot)
-    main_window.btn_gain_preset.click()
-    assert "Loaded the undecoupled gains" in main_window.label_status.text()
+    main_window._control_checks[ControlFlag.DECOUPLING].click()
+    assert main_window.serial_object.gains == tuned
 
 
 def test_a_running_export_locks_its_own_selection(main_window, qtbot, monkeypatch,
