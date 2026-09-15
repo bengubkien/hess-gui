@@ -160,27 +160,36 @@ STATUS_MASK = 0x0003
 #: firmware cannot rescale one set into the other and somebody has to choose.
 #: That is what the interface offers them for.
 #:
-#: Both come from simulation, and they are starting points rather than
-#: tunings. The decoupled set is the published work's, divided by the 2^shift
-#: the decoupling normalises with. The undecoupled set comes from a sweep
-#: against a single operating point on a simplified plant -- the battery
-#: branch at 24 V into 48 V through 200 uH -- so converter 1's copy of it is
-#: an extrapolation. That is the weaker of the two claims, and the reason this
-#: is a button an operator presses rather than something that happens on its
-#: own.
+#: The decoupled set is the published work's, divided by the 2^shift the
+#: decoupling normalises with. It is still simulation, it predates the firmware
+#: fix that made the super-twisting integrator integrate -- until then alpha
+#: did nothing at any value, so its numbers were chosen with only lambda in
+#: play -- and it needs tb_control_subsystem run again before it is worth more
+#: than a starting point.
 #:
-#: Both sets predate the firmware fix that made the super-twisting integrator
-#: integrate; until then alpha did nothing at any value, so every number here
-#: was chosen with only lambda in play. The undecoupled pair has been redone
-#: against the fixed controller and now reads alpha as what it is -- the time
-#: constant of the ramp to the operating duty, 0.5/(alpha*Ts), 5 ms at 100 --
-#: while lambda sets how much ADC noise reaches the duty cycle. The decoupled
-#: set has NOT been redone: it needs tb_control_subsystem run again before it
-#: is worth more than a starting point.
+#: The undecoupled set is not simulation any more. It comes from the gain sweep
+#: of 2026-09-15: four pairs inside one 30 s capture on the board, so the
+#: comparison is at one bitstream, one operating point and seconds apart. It is
+#: also the firmware's power-up default, GAIN_LAMBDA_RST / GAIN_ALPHA_RST in
+#: uart_rx_decoder.v. Keep the two in step -- the boxes mark themselves when
+#: they hold something the board does not, so a mismatch would make every fresh
+#: connection look like it had unsaved edits.
+#:
+#: What that sweep measured is that the ripple is linear in alpha, and that at
+#: alpha = 100 three quarters of it was being made by the integral term itself:
+#: 0.2226 A of standard deviation on a 0.5 A reference, against 0.0112 A at
+#: alpha = 1. Alpha is in duty per second, and the operating point drifts by
+#: roughly 1e-3 per second as the supercapacitor discharges, so 100 was over by
+#: four orders of magnitude. What alpha does buy is startup: the integrator has
+#: to climb from zero to the operating duty, which takes d_eq/alpha seconds --
+#: 180 ms at alpha = 2. Below 2 the ripple stops improving and startup keeps
+#: getting worse, so there is no reason to go lower. See
+#: docs/stc-gain-sweep-2026-09-15.md in boost-fw.
+#:
 #: Held as the raw register words rather than as engineering units, so that
 #: what gets written is bit-for-bit the constant the firmware documents. Going
 #: through a float and back rounds some of them off by one count.
 RECOMMENDED_GAINS = {
-    False: (0x0000019A, 0x00064000, 0x0000019A, 0x00064000),
+    False: (0x00000029, 0x00002000, 0x00000029, 0x00002000),
     True:  (0x0001FA4,  0x00278D0,  0x0000A60,  0x00067C2),
 }
