@@ -58,6 +58,45 @@ The tests cover the normal operator workflow first:
   protocol version;
 - handle fragmented serial reads without losing valid packets.
 
+The electronic load has its own set, against a synthetic IT8514B that parses
+the real command frames. Every test that crosses the wire runs twice, once in
+each dialect, because which one a unit answers is a question about its firmware
+and not its model number:
+
+- negotiate the command set by asking -- SCPI first, ITECH's binary frame as the
+  fallback -- and refuse a port where neither greeting is answered;
+- take the front panel away on connect, without which a load acknowledges
+  setpoints and then ignores them;
+- write the mode before its setpoint, since a setpoint lands in the register of
+  the mode named alongside it;
+- refuse a setpoint outside the instrument's plate before anything reaches the
+  wire, so a rejected number cannot leave the load in a new mode holding the old
+  value;
+- open the input and return to local on disconnect, on window close, and when
+  the link is dropped after three silent polls -- a load left sinking current
+  with nothing watching it is the state these tests exist for;
+- play a preset step by step, stop on the first step the load refuses, and leave
+  the last setpoint standing when it is stopped;
+- keep the control card dead until a load answers, write nothing until LOAD is
+  pressed, and never arm the input except from the INPUT button.
+
+SCPI gets extra attention because, unlike the binary frame, it acknowledges
+nothing on its own -- a refused command and an accepted one are both answered
+with silence. So the tests also cover:
+
+- drop the link after three silent polls *through the real dialect*, not just
+  through a patched one. Swallowing a timed-out read left the controller
+  counting zero failures forever and the card lit up over an unplugged
+  instrument;
+- read the error queue after every command, so a setpoint the load rejected
+  stops being reported as applied;
+- tell a fumbled reading from a silent one: unreadable text blanks one cell,
+  no answer at all drops the link;
+- switch the checking off for a firmware with no error queue, rather than
+  failing every command against a question it cannot answer;
+- clear stale faults at connect, so the first command this GUI sends is not
+  blamed for whatever the previous user left behind.
+
 They also check CRC corruption, timeouts, invalid framing, and explicit register
 rejections. Tests that eventually operate real power hardware should be marked
 `@pytest.mark.hardware`; the default command excludes that marker so connecting

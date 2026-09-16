@@ -17,7 +17,9 @@ Widgets opt into styling through dynamic properties read by the QSS:
     * ``role="title"``     on section headings    -> larger, bold accent text
     * ``role="caption"``   on field/group labels  -> small muted uppercase text
     * ``role="chip"``      on status-bar pills    -> rounded state indicator
+    * ``role="note"``      on a wrapped explanatory label -> muted prose
     * ``role="hint"``      on the tooltip panel's label -> quiet body text
+    * ``armed="true"``    on the load input button -> red, because it is on
     * ``primary="true"``   on call-to-action buttons -> filled accent button
     * ``level="..."``      on ``label_status``    -> info / success / error color
     * ``state="..."``      on chips and readouts  -> on / off / idle / pending /
@@ -248,6 +250,16 @@ QLabel[role="captionHint"] {{
 QLabel[role="captionHint"]:disabled {{
     color: {p.text_muted};
 }}
+/* A sentence rather than a signpost: what a preset will do, wrapped under the
+   picker. Proportional and not monospaced -- captionHint is a signal name and
+   this is prose, and a wrapped paragraph in a mono face reads as output. */
+QLabel[role="note"] {{
+    font-size: 8.5pt;
+    color: {p.text_muted};
+}}
+QLabel[role="note"]:disabled {{
+    color: {p.text_muted};
+}}
 
 /* ---- Hint panel -------------------------------------------------------- */
 /* Where every tooltip in the main window is shown: a fixed panel above the
@@ -380,6 +392,25 @@ QPushButton[primary="true"]:pressed {{
     border-color: {p.accent_pressed};
 }}
 QPushButton[primary="true"]:disabled {{
+    background-color: {p.surface_alt};
+    color: {p.text_muted};
+    border-color: {p.border};
+}}
+
+/* The electronic load's input, while it is armed. The only chromatic control
+   in this window, and the exception the palette already allows for: red is
+   what is legible before it is read, and an instrument that is drawing current
+   must not be a state the operator has to go looking for. Everything else that
+   is merely "on" stays monochrome. */
+QPushButton[armed="true"] {{
+    background-color: {p.error};
+    color: {p.window};
+    border: 1px solid {p.error};
+}}
+QPushButton[armed="true"]:hover {{
+    border-color: {p.text};
+}}
+QPushButton[armed="true"]:disabled {{
     background-color: {p.surface_alt};
     color: {p.text_muted};
     border-color: {p.border};

@@ -51,17 +51,27 @@ def label_for(info: QSerialPortInfo) -> str:
     return name
 
 
+def real_ports() -> list:
+    """``(label, port_name)`` for every device actually attached.
+
+    No test device appended. Two cards now offer a port list -- the board's and
+    the electronic load's -- and each ends it with its own synthetic device, so
+    the part they share is the real hardware and nothing else. The load reaches
+    this machine the same way the board does, over USB-over-IP, so it is the
+    same list.
+    """
+    return [(label_for(info), info.portName())
+            for info in QSerialPortInfo.availablePorts()
+            if not is_placeholder(info.portName())]
+
+
 def available_ports() -> list:
     """``(label, port_name)`` for every selectable port, test device last.
 
     The label is what the user sees; the port name is what gets opened, so
     renaming a board in the UI can never change which device is addressed.
     """
-    ports = [(label_for(info), info.portName())
-             for info in QSerialPortInfo.availablePorts()
-             if not is_placeholder(info.portName())]
-    ports.append((VIRTUAL_PORT_LABEL, VIRTUAL_PORT_ID))
-    return ports
+    return real_ports() + [(VIRTUAL_PORT_LABEL, VIRTUAL_PORT_ID)]
 
 
 if __name__ == '__main__':

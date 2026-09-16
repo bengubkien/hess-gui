@@ -20,6 +20,8 @@ from gui.serial_protocol import telemetry
 from gui.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
                                          Op, Register, from_fixed,
                                          from_gain, to_fixed, to_gain)
+from gui.eload.controller import LoadController
+from gui.eload.panel import LoadLinkPanel, LoadPanel
 from gui.acquisition.csv_worker import CsvAcquisitionWorker
 from gui.acquisition.streaming_worker import StreamingWorker
 from gui.plotting.plot_manager import PlotManager
@@ -372,6 +374,13 @@ class MainWindow(QMainWindow):
         ui_path = os.path.join(os.path.dirname(__file__), 'main_window.ui')
         uic.loadUi(ui_path, self)
         self.setWindowTitle("HESS GUI")
+        # Built before the columns, because the columns are where its two cards
+        # go. The controller is the only thing that holds the link; both cards
+        # watch it, and neither knows the other exists.
+        self.load_controller = LoadController(self)
+        self.load_link = LoadLinkPanel(self.load_controller, self.centralwidget)
+        self.load_panel = LoadPanel(self.load_controller, self.centralwidget)
+        self.load_controller.status.connect(self._on_load_status)
         self._compose_settings_columns()
         self._compose_control_column()
         self._compose_status_bar()
@@ -397,6 +406,7 @@ class MainWindow(QMainWindow):
         self._pin_control_panel_geometry()
         self._reserve_control_growth()
         self._measure_signal_panels()
+        self._pin_load_panel_geometry()
         # Also a measurement, and it has to come after the two above: the size
         # the window opens at is the size the panel it holds turned out to be,
         # in the taller of the two architectures.
@@ -587,6 +597,10 @@ class MainWindow(QMainWindow):
         self.left_column_layout.setSpacing(10)
 
         self.left_column_layout.addWidget(self.frame_2)
+        # The second instrument under the first, in the column that is already
+        # about what is plugged in. Both arrive over USB-over-IP and both are
+        # connected to the same way, so they read as one question asked twice.
+        self.left_column_layout.addWidget(self.load_link)
         self.left_column_layout.addStretch(1)
 
         # The two signal pickers. Both cards get the same control -- a pill
@@ -619,6 +633,10 @@ class MainWindow(QMainWindow):
         self.reference_column_layout.setSpacing(10)
 
         self.reference_column_layout.addWidget(self.frame_7)
+        # Under the references, at the far right. What the converter is told to
+        # hold, and then what it is being asked to hold it against: the load is
+        # the other half of that sentence and belongs beside it.
+        self.reference_column_layout.addWidget(self.load_panel)
         self.reference_column_layout.addStretch(1)
 
     def _build_signal_panel(self, card, layout, kind, insert_at=None):
@@ -978,6 +996,22 @@ class MainWindow(QMainWindow):
         self.right_column.setMinimumHeight(
             self.right_column.sizeHint().height() + growth)
 
+    def _pin_load_panel_geometry(self):
+        """Measure the load card's moving part, and reserve the room it needs.
+
+        The same two steps the control panel gets, for the same reason. Its
+        MANUAL and PRESET pages are not the same height -- a value box is
+        shorter than a picker with a paragraph under it -- so the stack is held
+        at the height of the page on show, and the column it sits in is given a
+        floor that already includes the taller one. The card then unfolds into
+        room that was always there, and flipping the switch never resizes the
+        window or loses the bottom of a card off the end of the column.
+        """
+        self.load_panel.pin_page_height()
+        self.reference_column.setMinimumHeight(
+            self.reference_column.sizeHint().height()
+            + self.load_panel.reserve_height())
+
     def _pin_arch_page_height(self):
         """Hold the stack at the height of the page it is showing.
 
@@ -1003,6 +1037,7 @@ class MainWindow(QMainWindow):
             self._shown_once = True
             self._pin_arch_page_height()
             self._reserve_control_growth()
+            self._pin_load_panel_geometry()
             # And only now is the content's own hint worth asking for, which
             # is what _size_to_content needs: called from __init__ it saw an
             # unstyled holder and opened the window at its floor.
@@ -2016,12 +2051,23 @@ class MainWindow(QMainWindow):
         self._readout_separator.setVisible(mode == "wide")
         self._responsive_layout_mode = mode
 
+    def _on_load_status(self, text, level):
+        """Put one of the load controller's messages in the status bar.
+
+        The same strip the board's messages use, deliberately. There is one
+        bench and one operator, and a second message area for the second
+        instrument would be a second place to have to look -- the sentences
+        say which instrument they are about.
+        """
+        styles.set_status_text(self.label_status, text, level)
+
     def _on_theme_changed(self, palette):
         """React to a theme switch: recolor the toggles and every open plot."""
         self.theme_switch.apply_theme(palette)
         self.arch_switch.apply_theme(palette)
         self.stream_pill.apply_theme(palette)
         self.export_pill.apply_theme(palette)
+        self.load_panel.apply_theme(palette)
         self._apply_transport_icons(palette)
         self.plots.apply_theme(palette)
 
@@ -2139,8 +2185,16 @@ class MainWindow(QMainWindow):
         self.stop_acquisition()
 
     def closeEvent(self, event):
-        """Quiet the board, then close the plot windows so the app can exit."""
+        """Quiet both instruments, then close the plot windows so it can exit.
+
+        The load is let go first and unconditionally. Closing the window is the
+        same act of giving up control that pressing DISCONNECT is, and it opens
+        the input for the same reason -- a load left sinking current after the
+        interface that armed it has gone is the worst version of that state,
+        because there is no longer anything on screen saying so.
+        """
         self._status_timer.stop()
+        self.load_controller.disconnect_load()
         if self._is_acquiring():
             self.stop_acquisition()
         self.plots.close_all()
