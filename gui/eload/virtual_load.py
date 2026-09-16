@@ -2,21 +2,18 @@
 
 Selecting the test device in the load's port list connects to this instead of a
 serial port. It parses the real command frames -- both dialects -- and answers
-them the way the instrument does: acknowledgements with status bytes, a model
-string for the greeting, and measurements that move when a setpoint is written.
+the way the instrument does: acknowledgements with status bytes, a model string
+for the greeting, and measurements that move when a setpoint is written. The
+negotiation, the encoders, the range checks and the card's state machine are
+all the real ones in a test; only the wire is replaced.
 
-Which means the negotiation, the encoders, the range checks and the card's own
-state machine are all the real ones in a test. Only the wire is replaced.
-
-It also refuses what the instrument refuses. A setpoint arrives while the load
-is in local mode and is acknowledged and dropped, exactly as a real one does,
-because that failure is silent on the bench and a GUI that survives it here is
-a GUI that will not produce it there.
+It also refuses what the instrument refuses, including acknowledging and then
+dropping a setpoint written in local mode -- a failure that is silent on the
+bench, so a GUI that survives it here will not produce it there.
 
 The source behind the input is an ideal 24 V bench supply through 0.15 ohm, and
-it is noiseless on purpose. A test that asserts 5.000 A is easier to read than
-one that asserts 5 A give or take, and the noise would be modelling the
-converter rather than the load.
+it is noiseless: a test that asserts 5.000 A reads better than one that asserts
+5 A give or take, and noise would be modelling the converter, not the load.
 """
 import math
 from collections import deque
@@ -47,9 +44,8 @@ def operating_point(mode, setpoint, input_on: bool) -> dict:
     """Volts, amps and watts for one mode and setpoint against the source.
 
     With the input open there is no current and the full open-circuit voltage
-    stands at the terminals, which is what a real load shows and not zero: the
-    instrument is measuring its own terminals, and they are still connected to
-    something.
+    stands at the terminals -- not zero, which is what a real load shows: it is
+    measuring its own terminals, still connected to something.
     """
     if not input_on or mode is None or setpoint is None:
         return {"voltage": SOURCE_V, "current": 0.0, "power": 0.0}
@@ -84,9 +80,8 @@ class VirtualLoadPort:
     """A port-shaped object that answers like a load on the other end.
 
     Implements the handful of :class:`serial.Serial` methods the dialects use
-    and nothing else. Subclassing Serial the way the board's virtual port does
-    would buy nothing here: that one inherits the KLV framing it needs, and
-    there is no equivalent to inherit on this side.
+    and nothing else; unlike the board's virtual port there is no framing to
+    inherit.
 
     ``dialect`` decides which language it understands. A real instrument speaks
     one, so this one does too -- a device that answered both would make the
@@ -153,8 +148,8 @@ class VirtualLoadPort:
     def reset_input_buffer(self):
         """Discard replies nobody collected.
 
-        Named for the caller's point of view, not this one: what the dialect
-        calls its input is this object's output.
+        Named from the caller's point of view: what the dialect calls its input
+        is this object's output.
         """
         self._out.clear()
 
@@ -183,9 +178,9 @@ class VirtualLoadPort:
     def _fault(self, code: int, text: str):
         """Queue a fault, the way SCPI does. Read back with ``:SYST:ERR?``.
 
-        Queued rather than answered on the spot, because that is the whole
-        awkwardness of SCPI this models: the command is accepted silently and
-        the complaint has to be collected afterwards, by asking.
+        Queued rather than answered on the spot: that is the awkwardness of
+        SCPI this models -- the command is accepted silently and the complaint
+        has to be collected afterwards, by asking.
         """
         self.errors.append(f'{code},"{text}"')
 
@@ -247,11 +242,10 @@ class VirtualLoadPort:
     def _consume_frames(self):
         """Take whole frames off the front, skipping anything that is not one.
 
-        Resynchronising on the sync byte rather than assuming the buffer starts
-        on a frame boundary is what a real instrument does, and it is not
-        theoretical here: negotiation says hello in SCPI first, so a binary
-        unit has six bytes of ``*IDN?`` sitting in front of the first frame it
-        is ever sent. Without this, every binary load would fail to greet.
+        Resynchronising on the sync byte rather than assuming a frame boundary
+        is what a real instrument does, and it is needed here: negotiation says
+        hello in SCPI first, so a binary unit has six bytes of ``*IDN?`` in
+        front of the first frame it is ever sent.
         """
         while True:
             start = self._in.find(framing.SYNC)

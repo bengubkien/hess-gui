@@ -82,7 +82,7 @@ def test_parser_recovers_after_an_invalid_length():
 
     assert port.read_packets({0}, block=False) == [(0, b"\x05\x55")]
     assert port.frames_dropped >= 1
-    assert port.rejects["longitud invalida"] >= 1
+    assert port.rejects["invalid length"] >= 1
 
 
 def test_the_parser_no_longer_judges_a_packet_by_its_contents():

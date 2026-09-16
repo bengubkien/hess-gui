@@ -1,18 +1,14 @@
 """Everything the load card does that is not drawing: the link, and the timers.
 
-Kept apart from the panels so that the two cards -- the connection one on the
-left, the control one on the right -- talk to one object rather than to each
-other. Neither knows the other exists; both watch this.
+Apart from the panels so the two cards -- connection on the left, control on
+the right -- talk to one object rather than to each other. Neither knows the
+other exists; both watch this.
 
-Three things run on timers here and they are separated on purpose:
-
-* the measurement poll, which is the only traffic on the wire when nothing is
-  being asked of the instrument, and which stops the moment the link drops;
-* the preset runner, which writes one setpoint per step and nothing in between;
-* nothing else. There is no periodic re-send of the mode or the setpoint. The
-  load holds what it was given, and a GUI that kept restating it would be
-  writing to a power instrument once a second for no reason -- the same mistake
-  the board's control panel was built to stop making.
+Two things run on timers: the measurement poll, which is the only traffic on
+the wire when nothing is being asked and which stops the moment the link drops,
+and the preset runner, which writes one setpoint per step. Nothing else -- the
+mode and the setpoint are never re-sent, because the load holds what it was
+given and restating it would be writing to a power instrument for no reason.
 """
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from serial import SerialException
@@ -21,20 +17,15 @@ from gui.eload.commands import LoadMode
 from gui.eload.protocol import ElectronicLoad, LoadError
 from gui.eload.virtual_load import VIRTUAL_LOAD_ID, VirtualLoadPort
 
-#: How often the card asks the load what it is measuring.
-#:
-#: Twice a second. Fast enough to see a preset step land, slow enough that at
-#: 9600 baud the poll uses a small fraction of the link -- and slow enough that
-#: the round trip it costs the GUI thread is not something an operator can feel
-#: while typing a setpoint.
+#: How often the card asks the load what it is measuring. Twice a second: fast
+#: enough to see a preset step land, slow enough that at 9600 baud the poll
+#: uses a small fraction of the link and the round trip it costs the GUI thread
+#: is not something an operator can feel while typing.
 POLL_MS = 500
 
-#: Consecutive failed polls before the link is declared gone.
-#:
-#: Three rather than one: USB-over-IP drops a transaction now and then without
-#: the device having gone anywhere, and tearing the card down over a single
-#: timeout would make a working bench look flaky. Three missed polls is a
-#: second and a half of silence, which is not a hiccup.
+#: Consecutive failed polls before the link is declared gone. Three rather than
+#: one: USB-over-IP drops a transaction now and then without the device having
+#: gone anywhere. Three missed polls is a second and a half of silence.
 POLL_FAILURES = 3
 
 
@@ -68,7 +59,7 @@ class LoadController(QObject):
 
         # Single-shot and rescheduled per step, because the steps are not the
         # same length. A repeating timer would need the shortest step as its
-        # interval and a counter on top, which is the same thing written twice.
+        # interval plus a counter on top.
         self._step_timer = QTimer(self)
         self._step_timer.setSingleShot(True)
         self._step_timer.timeout.connect(self._advance_preset)
@@ -114,9 +105,9 @@ class LoadController(QObject):
     def disconnect_load(self):
         """Stop everything, open the input, and let the port go.
 
-        In this order. Stopping the preset first is what stops a step landing
-        on a port that is being closed underneath it, and opening the input
-        before dropping the link is the point of the whole method -- see
+        In this order: stopping the preset first keeps a step from landing on a
+        port being closed underneath it, and opening the input before dropping
+        the link is the point of the whole method -- see
         :meth:`gui.eload.protocol.ElectronicLoad.close`.
         """
         had_load = self.load is not None
@@ -127,10 +118,9 @@ class LoadController(QObject):
             self.load = None
         self._poll_failures = 0
         if not had_load:
-            # Nothing was open, so nothing was disconnected. Saying otherwise
-            # would put a message in the status bar for an event that did not
-            # happen -- which this is called for on window close, and again
-            # ahead of every connect.
+            # Nothing was open, so nothing was disconnected. This is called
+            # on window close and ahead of every connect, so saying otherwise
+            # would report an event that did not happen.
             return
         self.input_changed.emit(False)
         self.link_changed.emit(False)
@@ -140,9 +130,8 @@ class LoadController(QObject):
     def _guard(self, action, what: str) -> bool:
         """Run one instrument write, and say so in the status bar if it failed.
 
-        Every write in this class goes through here for one reason: a load that
-        has stopped answering has to look the same whichever command found out,
-        and the card has to stop believing it is connected. A refused command
+        Every write goes through here so that a load which has stopped
+        answering looks the same whichever command found out. A refused command
         does not drop the link -- the instrument is plainly there -- but a
         timeout or a closed port does.
         """
@@ -213,12 +202,10 @@ class LoadController(QObject):
     def start_preset(self, preset) -> bool:
         """Play a profile, one setpoint per step. What LOAD does in PRESET.
 
-        The input is deliberately not armed here. A preset is a sequence of
-        setpoints, and a sequence of setpoints into an open input draws nothing
-        -- which is a perfectly reasonable dry run, and the only way to watch a
-        profile play before committing the converter to it. What it must not be
-        is a surprise, so an unarmed input is said out loud rather than fixed
-        silently.
+        The input is not armed here. A sequence of setpoints into an open input
+        draws nothing, which is a reasonable dry run and the only way to watch
+        a profile play before committing the converter to it. What it must not
+        be is a surprise, so an unarmed input is said out loud.
         """
         if not self.connected:
             self.status.emit("No electronic load connected: preset not started",
@@ -243,9 +230,9 @@ class LoadController(QObject):
     def _advance_preset(self):
         """Write the next step, and book the one after it.
 
-        The timer is set from the step that was just written, not from the one
-        coming: a step's duration is how long it is *held*, so the clock starts
-        when its setpoint lands.
+        The timer is set from the step just written, not the one coming: a
+        step's duration is how long it is *held*, so the clock starts when its
+        setpoint lands.
         """
         if self._preset is None:
             return
@@ -271,10 +258,10 @@ class LoadController(QObject):
     def stop_preset(self, quiet: bool = False):
         """Stop the runner where it is. The setpoint written last stays.
 
-        Stopping does not open the input and does not wind the setpoint back to
-        zero. Both would be this object deciding what a halted test should
-        leave the converter looking at, and it has no business deciding that --
-        INPUT is one press away and it is the operator's press.
+        Stopping does not open the input and does not wind the setpoint back
+        to zero. Both would be this object deciding what a halted test leaves
+        the converter looking at; INPUT is one press away, and it is the
+        operator's press.
         """
         running = self._preset is not None
         name = self._preset.name if running else ""

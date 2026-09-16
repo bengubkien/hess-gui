@@ -34,10 +34,9 @@ class StreamingWorker(QThread):
         dropped_rows = None
         origin = None
 
-        # The stop has to happen even if the start is what failed. session.start
-        # writes STREAM=1 last, so a start whose acknowledgement is lost raises
-        # here with the board already streaming; returning without stopping it
-        # left the link running while the window reported a failure.
+        # The stop has to happen even if the start is what failed:
+        # session.start writes STREAM=1 last, so a start whose acknowledgement
+        # is lost raises here with the board already streaming.
         try:
             try:
                 divider, warning = session.start(self.serial_port, self.mask)
@@ -49,11 +48,9 @@ class StreamingWorker(QThread):
             self.period = telemetry.period_from_divider(divider)
 
             # ctrl['break'] is cleared by whoever starts this thread, before
-            # start(), and never here. Clearing it here was a deadlock: stop() runs
-            # on the GUI thread and can set the flag before this line executes, at
-            # which point this wiped the request and looped forever while the GUI
-            # sat in QThread.wait(). Connecting and immediately disconnecting was
-            # enough to hang the window.
+            # start(), and never here: stop() runs on the GUI thread and could
+            # set the flag between the two, and clearing it here would wipe the
+            # request and loop forever while the GUI sat in QThread.wait().
             self.time_elapsed = 0.0
 
             last_plot = time.perf_counter()
@@ -67,10 +64,9 @@ class StreamingWorker(QThread):
                     if not rows:
                         continue
 
-                    # Only the newest row is displayed, so the rest of the batch is
-                    # skipped rather than flooding the plot with thousands of
-                    # points. At up to 12 kHz, decoding every row just to discard
-                    # it would starve the GUI.
+                    # Only the newest row is displayed; at up to 12 kHz,
+                    # decoding every row just to discard it would starve the
+                    # GUI.
                     now = time.perf_counter()
                     if now - last_plot >= 1.0 / PLOT_HZ:
                         # The time axis is the board's, not the host's: the sample
@@ -104,13 +100,12 @@ class StreamingWorker(QThread):
     def _report_health(self, assembler, dropped_rows):
         notes = []
         if self.serial_port.frames_dropped:
-            notes.append(f"{self.serial_port.frames_dropped} trama(s) "
-                         f"descartada(s) por el lector")
+            notes.append(f"{self.serial_port.frames_dropped} frame(s) dropped")
         if assembler.partial_rows:
-            notes.append(f"{assembler.partial_rows} fila(s) incompleta(s)")
+            notes.append(f"{assembler.partial_rows} partial row(s) discarded")
         if assembler.bad_rows:
-            notes.append(f"{assembler.bad_rows} fila(s) fuera de rango")
+            notes.append(f"{assembler.bad_rows} out-of-range row(s)")
         if dropped_rows:
-            notes.append(f"{dropped_rows} fila(s) perdida(s) en la placa")
+            notes.append(f"{dropped_rows} row(s) dropped by the board")
         if notes:
             self.status_msg.emit(", ".join(notes) + ".", "info")

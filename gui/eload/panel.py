@@ -1,23 +1,20 @@
 """The load's two cards: the link on the left, the controls on the right.
 
-Both are built here rather than in :mod:`gui.main_window` and both are plain
-widgets, so the window places them and knows nothing else about them. That is
-the opposite of how the board's cards are put together -- those are declared in
-the .ui file and wired up by hand across three hundred lines of the window --
-and it is deliberate. The load is a second instrument, not a second opinion
-about the first one, and everything it needs is in one package.
+Both are built here rather than in :mod:`gui.main_window`, and both are plain
+widgets the window only has to place. The load is a second instrument, and
+everything it needs is in one package.
 
 The two cards do not talk to each other. Both watch a
-:class:`~gui.eload.controller.LoadController`, which is what actually holds the
-link, so connecting in the left card lights up the right one through the same
-signal a dropped link would use to put it out again.
+:class:`~gui.eload.controller.LoadController`, which holds the link, so
+connecting in the left card lights up the right one through the same signal a
+dropped link would use to put it out again.
 """
 from PyQt6.QtCore import (QEasingCurve, Qt, QVariantAnimation)
 from PyQt6.QtWidgets import (QAbstractSpinBox, QComboBox, QDoubleSpinBox,
                              QFrame, QHBoxLayout, QLabel, QPushButton,
                              QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
-from gui import styles
+from gui import cards, styles
 from gui.eload.commands import (IT8514B, MEASURED, MEASURED_UNITS,
                                 MODE_HINTS, MODE_ORDER, LoadMode)
 from gui.eload.controller import LoadController
@@ -25,76 +22,23 @@ from gui.eload.ports import load_ports
 from gui.eload.presets import PRESETS
 from gui.eload.protocol import BAUD_RATES, DEFAULT_BAUD
 from gui.pill_selector import PillSelector
-from gui.segmented_switch import SLIDE_MS, SegmentedSwitch
+from gui.segmented_switch import SegmentedSwitch
+from gui.sliding_track import SLIDE_MS
 from gui.theme import DARK
 
 #: The two things the right-hand card can be doing, in switch order.
 MANUAL, PRESET = 0, 1
 
 
-def _card(parent, object_name: str) -> tuple:
-    """A titled card, returning it and its layout.
-
-    Same two dynamic properties the rest of the window's cards carry, so the
-    stylesheet paints these exactly as it paints Connection and Reference and
-    there is no second definition of what a card looks like.
-    """
-    card = QFrame(parent)
-    card.setObjectName(object_name)
-    card.setProperty("card", True)
-    card.setFrameShape(QFrame.Shape.StyledPanel)
-    layout = QVBoxLayout(card)
-    layout.setContentsMargins(12, 10, 12, 12)
-    layout.setSpacing(6)
-    return card, layout
-
-
-def _subcard(parent) -> tuple:
-    """A panel nested inside a card, returning it and its layout."""
-    frame = QFrame(parent)
-    frame.setProperty("subcard", True)
-    frame.setFrameShape(QFrame.Shape.StyledPanel)
-    layout = QVBoxLayout(frame)
-    layout.setContentsMargins(10, 8, 10, 8)
-    layout.setSpacing(6)
-    return frame, layout
-
-
-def _caption(parent, text: str) -> QLabel:
-    """The small uppercase label above a field."""
-    label = QLabel(text, parent)
-    label.setProperty("role", "caption")
-    return label
-
-
-def _title(parent, text: str) -> QLabel:
-    label = QLabel(text, parent)
-    label.setProperty("role", "title")
-    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    return label
-
-
-def _centred(widget) -> QHBoxLayout:
-    """One widget held in the middle of its own row."""
-    row = QHBoxLayout()
-    row.setContentsMargins(0, 0, 0, 2)
-    row.addStretch(1)
-    row.addWidget(widget)
-    row.addStretch(1)
-    return row
-
-
 class LoadLinkPanel(QFrame):
     """The connection card, laid out to match the board's one exactly.
 
-    Same order, same words, same shortcuts' worth of controls: a port, a baud
-    rate, CONNECT, then UPDATE beside DISCONNECT. Two instruments that arrive
-    over the same wire and are connected to the same way should be connected to
-    by the same card, and an operator who has used one of these has used both.
+    Same order and same words: a port, a baud rate, CONNECT, then UPDATE beside
+    DISCONNECT. An operator who has used one of these has used both.
 
-    The baud rate is here and not hidden because it has to be: the load's is
-    set from its own front panel menu and the two have to agree, which is the
-    single most common reason an ITECH on a bench says nothing at all.
+    The baud rate is shown rather than hidden because the load's is set from
+    its own front panel menu and the two have to agree -- the single most
+    common reason an ITECH on a bench says nothing at all.
     """
 
     def __init__(self, controller: LoadController, parent=None):
@@ -107,10 +51,10 @@ class LoadLinkPanel(QFrame):
         layout.setContentsMargins(12, 10, 12, 12)
         layout.setSpacing(4)
 
-        self.label_title = _title(self, "Electronic load")
+        self.label_title = cards.title(self, "Electronic load")
         layout.addWidget(self.label_title)
 
-        self.label_port = _caption(self, "PORT")
+        self.label_port = cards.caption(self, "PORT")
         layout.addWidget(self.label_port)
         self.combo_ports = QComboBox(self)
         self.combo_ports.setObjectName("combo_load_ports")
@@ -123,7 +67,7 @@ class LoadLinkPanel(QFrame):
         layout.addWidget(self.combo_ports)
         layout.addSpacing(4)
 
-        self.label_baud = _caption(self, "BAUD RATE")
+        self.label_baud = cards.caption(self, "BAUD RATE")
         layout.addWidget(self.label_baud)
         self.combo_baudrates = QComboBox(self)
         self.combo_baudrates.setObjectName("combo_load_baudrates")
@@ -176,9 +120,8 @@ class LoadLinkPanel(QFrame):
     def refresh_ports(self):
         """Rebuild the port list, keeping the selection if it is still there.
 
-        Keeping it matters more here than on the board's card. Pressing UPDATE
-        because a load was plugged in after the window opened should not also
-        move the selection off the port that was already picked.
+        Pressing UPDATE because a load was plugged in after the window opened
+        should not also move the selection off the port already picked.
         """
         wanted = self.combo_ports.currentData()
         self.combo_ports.clear()
@@ -198,26 +141,24 @@ class LoadLinkPanel(QFrame):
 
     def _on_link_changed(self, connected: bool):
         """Only one of CONNECT and DISCONNECT is ever live, like the board's."""
-        styles.set_button_style(self.btn_connect, not connected)
-        styles.set_button_style(self.btn_refresh, not connected)
-        styles.set_button_style(self.btn_disconnect, connected)
-        styles.set_checkable_style(self.combo_ports, not connected)
-        styles.set_checkable_style(self.combo_baudrates, not connected)
+        self.btn_connect.setEnabled(not connected)
+        self.btn_refresh.setEnabled(not connected)
+        self.btn_disconnect.setEnabled(connected)
+        self.combo_ports.setEnabled(not connected)
+        self.combo_baudrates.setEnabled(not connected)
 
 
 class LoadPanel(QFrame):
     """The control card: pick a mode and a value, or pick a canned test.
 
-    Nothing in this card reaches the instrument on its own. Moving the pill,
-    typing a number, choosing a preset -- all of it is a proposal until LOAD is
-    pressed, which is the one behaviour the request was explicit about and the
-    one worth defending. A spin box that wrote as it was typed would take a
-    load asked for 120 A through 1 A and 12 A first, because those are the
-    prefixes of the number -- and on a 240 A instrument every one of those
-    intermediate values is perfectly legal, so nothing would refuse them.
+    Nothing here reaches the instrument on its own. Moving the pill, typing a
+    number, choosing a preset -- all of it is a proposal until LOAD is pressed.
+    A spin box that wrote as it was typed would take a load asked for 120 A
+    through 1 A and 12 A first, and on a 240 A instrument every one of those
+    intermediate values is legal, so nothing would refuse them.
 
-    Arming the input is a separate press for the same reason, and a stronger
-    one: a setpoint is a number, and an armed input is current.
+    Arming the input is a separate press for a stronger version of the same
+    reason: a setpoint is a number, and an armed input is current.
     """
 
     def __init__(self, controller: LoadController, parent=None):
@@ -230,27 +171,27 @@ class LoadPanel(QFrame):
         layout.setContentsMargins(12, 10, 12, 12)
         layout.setSpacing(8)
 
-        self.label_title = _title(self, "Load control")
+        self.label_title = cards.title(self, "Load control")
         layout.addWidget(self.label_title)
 
-        # The source switch, centred under the title and above the pages, in
-        # the same place and for the same reason the architecture switch sits
-        # above the control panel's sub-cards: it decides what they are.
+        # Centred under the title and above the pages, where the architecture
+        # switch sits in the control panel and for the same reason: it decides
+        # what the pages are.
         self.switch_source = SegmentedSwitch("MANUAL", "PRESET", DARK, self)
         self.switch_source.setAccessibleName("Load setpoint source")
         self.switch_source.setToolTip(
             "MANUAL: one mode and one value, written when LOAD is pressed.\n"
             "PRESET: a canned profile, played step by step until it ends or "
             "STOP is pressed.")
-        layout.addLayout(_centred(self.switch_source))
+        layout.addLayout(cards.centred(self.switch_source))
 
         self.pages = QStackedWidget(self)
         self.pages.addWidget(self._build_manual_page())
         self.pages.addWidget(self._build_preset_page())
         layout.addWidget(self.pages)
 
-        # LOAD takes the width; INPUT keeps its own, the way the Reference
-        # card's value box and LOAD button share a row.
+        # LOAD takes the width; INPUT keeps its own, like the Reference
+        # card's value box and button.
         actions = QHBoxLayout()
         actions.setSpacing(6)
         self.btn_load = QPushButton("LOAD", self)
@@ -280,8 +221,8 @@ class LoadPanel(QFrame):
         controller.input_changed.connect(self._on_input_changed)
         controller.preset_step.connect(self._on_preset_step)
 
-        # Runs the stack between its two page heights on a flip, the same
-        # animation and the same duration as the knob that caused it.
+        # Runs the stack between its two page heights on a flip, over the same
+        # duration as the knob that caused it.
         self._page_anim = QVariantAnimation(self)
         self._page_anim.setDuration(SLIDE_MS)
         self._page_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -296,22 +237,21 @@ class LoadPanel(QFrame):
     def _build_manual_page(self) -> QWidget:
         """The mode pill over the value it sets.
 
-        Laid out as a sub-card, the shape this window uses everywhere for a
-        thing you configure: the selector centred at the top, the field it
-        governs underneath.
+        A sub-card, the shape this window uses everywhere for a thing you
+        configure: selector centred at the top, the field it governs beneath.
         """
         page = QWidget(self.pages)
         page_layout = QVBoxLayout(page)
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(6)
 
-        group, group_layout = _subcard(page)
+        group, group_layout = cards.subcard(page)
         self.pill_mode = PillSelector([m.label for m in MODE_ORDER], DARK,
                                       group)
         self.pill_mode.selected.connect(self._on_mode_changed)
-        group_layout.addLayout(_centred(self.pill_mode))
+        group_layout.addLayout(cards.centred(self.pill_mode))
 
-        self.label_setpoint = _caption(group, "SETPOINT")
+        self.label_setpoint = cards.caption(group, "SETPOINT")
         group_layout.addWidget(self.label_setpoint)
 
         self.spin_setpoint = QDoubleSpinBox(group)
@@ -332,8 +272,8 @@ class LoadPanel(QFrame):
         page_layout.setContentsMargins(0, 0, 0, 0)
         page_layout.setSpacing(6)
 
-        group, group_layout = _subcard(page)
-        self.label_preset = _caption(group, "TEST")
+        group, group_layout = cards.subcard(page)
+        self.label_preset = cards.caption(group, "TEST")
         group_layout.addWidget(self.label_preset)
 
         self.combo_preset = QComboBox(group)
@@ -344,8 +284,7 @@ class LoadPanel(QFrame):
         self.combo_preset.currentIndexChanged.connect(self._on_preset_changed)
         group_layout.addWidget(self.combo_preset)
 
-        # What the chosen profile does, and -- for the ones whose real
-        # definition is still outstanding -- that it is a stand-in. A preset
+        # What the chosen profile does, and whether it is a stand-in. A preset
         # that claimed to be US06 while running five arbitrary steps would be
         # the worst thing in this card.
         self.label_preset_note = QLabel("", group)
@@ -364,17 +303,17 @@ class LoadPanel(QFrame):
         """Volts, amps and watts as the instrument reports them.
 
         The only numbers in this card that are not the GUI's own. Everything
-        above is what the load was told; this is what it is doing, which is not
-        the same thing the moment a limit is reached or the converter cannot
-        supply what was asked for.
+        above is what the load was told; this is what it is doing, which
+        diverges the moment a limit is reached or the converter cannot supply
+        what was asked for.
         """
-        group, group_layout = _subcard(self)
+        group, group_layout = cards.subcard(self)
         group.setToolTip(
             "Measured at the load's own terminals, twice a second.\n"
             "These are the instrument's numbers, not this window's: a "
             "setpoint it could not reach shows up here and nowhere else.")
         group_layout.setSpacing(4)
-        group_layout.addWidget(_caption(group, "MEASURED"))
+        group_layout.addWidget(cards.caption(group, "MEASURED"))
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -391,9 +330,8 @@ class LoadPanel(QFrame):
             value.setProperty("state", "idle")
             value.setAlignment(Qt.AlignmentFlag.AlignRight |
                                Qt.AlignmentFlag.AlignVCenter)
-            # Fixed width and a monospaced face, for the same reason the status
-            # bar's readouts have both: these change twice a second and must
-            # not shuffle the row while they do.
+            # Fixed width and a monospaced face: these change twice a second
+            # and must not shuffle the row while they do.
             value.setMinimumWidth(62)
             value.setSizePolicy(QSizePolicy.Policy.Expanding,
                                 QSizePolicy.Policy.Preferred)
@@ -408,9 +346,9 @@ class LoadPanel(QFrame):
     def pin_page_height(self):
         """Hold the stack at the height of the page it is showing.
 
-        Asked for rather than remembered, and asked for after the stylesheet is
-        up: a page's hint is a few pixels short until the style has finished
-        with it, and those pixels are the bottom of a spin box.
+        Asked for after the stylesheet is up: a page's hint is a few pixels
+        short until the style has finished with it, and those pixels are the
+        bottom of a spin box.
         """
         self.pages.setFixedHeight(self._page_height(self.pages.currentIndex()))
 
@@ -420,10 +358,9 @@ class LoadPanel(QFrame):
     def reserve_height(self) -> int:
         """How much taller than now this card can get, in pixels.
 
-        The column it sits in is given this as extra floor, so that flipping to
-        the taller page unfolds into room that was already there instead of
-        asking the window to grow -- or being clipped by a window that will
-        not. Same trick, and the same reason, as the control panel's
+        The column it sits in gets this as extra floor, so flipping to the
+        taller page unfolds into room that was already there instead of asking
+        the window to grow. Same trick as the control panel's
         ``_reserve_control_growth``.
         """
         tallest = max(self._page_height(index)
@@ -441,15 +378,12 @@ class LoadPanel(QFrame):
         """Give the value box the selected mode's range, unit and resolution.
 
         Qt's default range is 0 to 99.99, which refuses most of a 240 A load
-        and all of a 1200 W one. The rating is the honest limit and it is the
-        instrument's, so a number the load would reject cannot be typed --
-        there is nothing useful to show an operator after the fact that
-        "0 to 240 A" would not have said first.
+        and all of a 1200 W one. The instrument's own plate is the honest
+        limit, so a number the load would reject cannot be typed.
         """
         mode = MODE_ORDER[max(0, min(index, len(MODE_ORDER) - 1))]
-        # The connected instrument's own plate if there is one, and the
-        # IT8514B's otherwise -- the card has to bound its box before anything
-        # is plugged in, and this is the load it was written for.
+        # The connected instrument's plate if there is one, the IT8514B's
+        # otherwise: the box has to be bounded before anything is plugged in.
         rating = self.controller.load.rating if self.controller.connected             else IT8514B
         low, high = mode.span(rating)
         self.spin_setpoint.setDecimals(mode.decimals)
@@ -471,10 +405,9 @@ class LoadPanel(QFrame):
     def _on_source_changed(self, _checked: bool):
         """Swap the page, and run the stack's height between the two.
 
-        A preset that is running does not survive the flip. It was started from
-        the page that is going away, and leaving it playing under a MANUAL page
-        that shows a different setpoint would be the card lying about what the
-        instrument is doing.
+        A running preset does not survive the flip: leaving it playing under a
+        MANUAL page showing a different setpoint would be the card lying about
+        what the instrument is doing.
         """
         index = self.switch_source.current_index()
         self.controller.stop_preset()
@@ -490,9 +423,8 @@ class LoadPanel(QFrame):
         """What LOAD does, which depends on which page is showing.
 
         In MANUAL it writes the mode and the value. In PRESET it starts the
-        profile, or stops one that is already running -- the same button,
-        because starting and stopping a test are the same decision seen from
-        either side, and a separate STOP would be dead half the time.
+        profile, or stops one already running -- the same button, because a
+        separate STOP would be dead half the time.
         """
         if self.switch_source.current_index() == MANUAL:
             self.controller.apply(self.current_mode(),
@@ -512,12 +444,11 @@ class LoadPanel(QFrame):
     def _on_link_changed(self, connected: bool):
         """Light the card up, or put it out.
 
-        Everything below the title goes with the link. A card that accepted a
+        Everything below the title goes with the link: a card that accepted a
         setpoint with nothing on the other end would be collecting a number to
-        throw away, and the operator would find out from the status bar rather
-        than from the control.
+        throw away.
         """
-        styles.set_label_style(self.label_title, connected, is_title=True)
+        self.label_title.setEnabled(connected)
         for widget in (self.switch_source, self.pill_mode, self.spin_setpoint,
                        self.combo_preset, self.btn_load, self.btn_input,
                        self.label_setpoint, self.label_preset,
@@ -537,10 +468,9 @@ class LoadPanel(QFrame):
     def _on_input_changed(self, on: bool):
         """Say whether the input is armed, in words and in colour.
 
-        The only chromatic control in this window. The palette keeps red for
-        things that have to be legible before they are read, and "this
-        instrument is drawing current" is one of them -- an armed input is not
-        a state to have to go looking for.
+        The only chromatic control in this window: the palette keeps red for
+        what has to be legible before it is read, and an armed input is not a
+        state to have to go looking for.
         """
         self.btn_input.setText("INPUT ON" if on else "INPUT OFF")
         styles.set_property(self.btn_input, "armed", bool(on))
@@ -572,10 +502,9 @@ class LoadPanel(QFrame):
     def _refresh_load_button(self):
         """LOAD, or STOP while a profile is playing.
 
-        The picker and the switch are locked for the duration. Changing either
+        The picker and the switch are locked for the duration: changing either
         mid-test would leave the card describing a profile that is not the one
-        running, and the flip already stops the runner -- locking it says so
-        before it happens rather than after.
+        running.
         """
         running = self.controller.running_preset is not None
         preset_page = self.switch_source.current_index() == PRESET

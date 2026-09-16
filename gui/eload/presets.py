@@ -1,22 +1,20 @@
 """Canned load profiles: a sequence of setpoints, each held for a while.
 
-A preset is a list of ``(seconds, mode, value)`` and nothing more. That is
-deliberately the least structure that can describe the three tests asked for,
-and it is what makes the runner in :mod:`gui.eload.controller` twenty lines:
-there is one thing to do on a tick, which is write the next setpoint.
+A preset is a list of ``(seconds, mode, value)`` and nothing more, which is
+what keeps the runner in :mod:`gui.eload.controller` short: one thing to do on
+a tick, which is write the next setpoint.
 
-PROVISIONAL. The request that put this file here named US06, PULSES and STEP as
-examples and said the real set would be decided later, so what is below is the
-shape and not the content. STEP and PULSES are real -- they are fully described
-by their own parameters, and the numbers here are ordinary bench values for a
-24 V bus that are meant to be edited. US06 is not, and says so: it is an EPA
-drive cycle given as vehicle speed against time, and turning that into a
-battery current needs a vehicle, a drivetrain and a pack that this file has no
-business inventing. Its entry carries a short stand-in and is flagged, so the
-card can offer it without the GUI quietly claiming to run a standard test.
+PROVISIONAL. The real set of profiles has not been decided, so what is below is
+the shape rather than the content. STEP and PULSES are real tests, fully
+described by their own parameters, with ordinary bench values for a 24 V bus
+that are meant to be edited. US06 is not: it is an EPA drive cycle given as
+vehicle speed against time, and turning that into a battery current needs a
+vehicle, a drivetrain and a pack this file has no business inventing. Its entry
+is a flagged stand-in, so the card can offer it without the GUI claiming to run
+a standard test.
 
-Nothing here is written to the instrument until LOAD is pressed, and the runner
-stops on the first write that fails.
+Nothing here reaches the instrument until LOAD is pressed, and the runner stops
+on the first write that fails.
 """
 from dataclasses import dataclass
 
@@ -27,10 +25,9 @@ from gui.eload.commands import LoadMode
 class LoadStep:
     """Hold one setpoint for ``seconds``.
 
-    The mode travels with the step rather than with the preset so that a
-    profile *can* cross modes -- a CC pulse train on top of a CR baseline is a
-    real test. None of the three below does, and one that does should expect a
-    visible glitch at each crossing: the instrument re-arms its loop.
+    The mode travels with the step rather than with the preset so a profile
+    *can* cross modes -- a CC pulse train on a CR baseline is a real test.
+    Expect a visible glitch at each crossing: the instrument re-arms its loop.
     """
     seconds: float
     mode: LoadMode
@@ -61,8 +58,8 @@ class Preset:
 def _pulse_train(count, high, low, high_s, low_s, mode=LoadMode.CC) -> tuple:
     """``count`` pulses from ``low`` to ``high``, starting and ending low.
 
-    Written as a generator rather than typed out because the interesting part
-    of a pulse train is its four numbers, and a table of forty rows hides them.
+    Generated rather than typed out: the interesting part of a pulse train is
+    its four numbers, and a table of forty rows hides them.
     """
     steps = [LoadStep(low_s, mode, low)]
     for _ in range(count):
@@ -71,8 +68,6 @@ def _pulse_train(count, high, low, high_s, low_s, mode=LoadMode.CC) -> tuple:
     return tuple(steps)
 
 
-#: A single load step, up and back down.
-#:
 #: The classic transient test: sit at a light load until the bus has settled,
 #: take a large step, hold it long enough for the outer loop to recover, then
 #: release it and watch the overshoot on the way back.
@@ -86,11 +81,10 @@ STEP = Preset(
     ),
 )
 
-#: A train of short pulses at a repetition rate the outer loop cannot follow.
-#:
-#: Where STEP asks what the controller does once, this asks what it does
-#: repeatedly -- whether the supercapacitor is still doing the work by the
-#: tenth pulse, or the battery has been left holding it.
+#: Short pulses at a repetition rate the outer loop cannot follow. Where STEP
+#: asks what the controller does once, this asks what it does repeatedly --
+#: whether the supercapacitor is still doing the work by the tenth pulse, or
+#: the battery has been left holding it.
 PULSES = Preset(
     name="PULSES",
     summary="Ten 0.5 s pulses on a light baseline.",

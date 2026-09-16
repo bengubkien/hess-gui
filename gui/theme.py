@@ -46,30 +46,24 @@ class Palette:
     text: str          # primary foreground
     text_muted: str    # secondary / disabled foreground
 
-    # Accent and its interaction states.
-    #
-    # Monochrome by design: the accent is the far end of the neutral ramp --
-    # near-white on dark, near-black on light -- so emphasis comes from
-    # contrast rather than from a hue. It still behaves like an accent
-    # everywhere it is used (filled buttons, checked boxes, focus rings, the
-    # switch knobs), which is why it keeps the name.
+    # Accent and its interaction states. Monochrome by design: the far end of
+    # the neutral ramp, so emphasis comes from contrast rather than hue. It
+    # still behaves like an accent everywhere -- filled buttons, checked boxes,
+    # focus rings, switch knobs.
     accent: str
     accent_hover: str
     accent_pressed: str
     on_accent: str     # text/icon color drawn on top of the accent
 
-    # Status colors. The two that carry a verdict stay chromatic: red is the
-    # only thing in an error message that is legible before the sentence is
-    # read, and a greyscale one would have to be read to be noticed. `info`
-    # goes neutral, because it marks a message rather than a verdict.
+    # Status colors. The two that carry a verdict stay chromatic -- red is
+    # legible before the sentence is read. `info` is neutral: it marks a
+    # message rather than a verdict.
     success: str
     error: str
     info: str
 
-    # Matplotlib plot. The series keep their hues: five traces separated only
-    # by shade of grey stop being separable the moment two of them cross, and
-    # a plot is the one place in this window where colour is the data rather
-    # than decoration.
+    # Matplotlib plot. The series keep their hues: traces separated only by
+    # shade of grey stop being separable the moment two of them cross.
     plot_bg: str
     plot_grid: str
     plot_axis: str
@@ -86,10 +80,10 @@ MONO_FAMILY = ('"Cascadia Mono", "Consolas", "SF Mono", "DejaVu Sans Mono", '
                '"Courier New", monospace')
 
 
-#: Four steps of neutral for the surfaces, then a text pair, then the accent at
-#: the bright end of the same ramp. Titles land brighter than body text rather
-#: than a different colour from it, so the hierarchy survives being printed,
-#: screenshotted or read by someone who cannot separate two hues.
+#: Four steps of neutral for the surfaces, a text pair, then the accent at the
+#: bright end of the same ramp. Titles land brighter than body text rather than
+#: a different colour, so the hierarchy survives being printed or read by
+#: someone who cannot separate two hues.
 DARK = Palette(
     name="dark",
     window="#0f1114",
@@ -104,8 +98,7 @@ DARK = Palette(
     on_accent="#101216",
     success="#5cc98f",
     error="#f0736b",
-    #: Neutral on purpose: an informational message is the resting state of the
-    #: status label, and the QSS already paints that muted.
+    #: Neutral: an informational message is the status label's resting state.
     info="#8b919b",
     plot_bg="#16181c",
     plot_grid="#2b2f36",
@@ -166,9 +159,8 @@ QToolTip {{
 }}
 
 /* ---- Cards (group frames) ---------------------------------------------- */
-/* Plain frames are transparent containers; only cards paint a surface. This
-   keeps nested container frames see-through and avoids specificity conflicts
-   with cards nested inside other cards. */
+/* Plain frames are transparent containers; only cards paint a surface, which
+   keeps nested container frames see-through. */
 QFrame {{
     background-color: transparent;
 }}
@@ -185,19 +177,18 @@ QFrame[subcard="true"] {{
     border: 1px solid {p.border};
     border-radius: 8px;
 }}
-/* An unchecked indicator is normally painted in `surface_alt`, which is what a
-   sub-card is filled with -- it would vanish. Only the unchecked state is
-   redirected, so the accent fill of a ticked box is left alone. */
+/* An unchecked indicator is painted in `surface_alt`, which is what a sub-card
+   is filled with, so it would vanish. Only the unchecked state is redirected;
+   a ticked box keeps its accent fill. */
 QFrame[subcard="true"] QCheckBox::indicator:unchecked,
 QFrame[subcard="true"] QRadioButton::indicator:unchecked {{
     background-color: {p.surface};
 }}
 
 /* A group inside a sub-card: an outline and nothing else. There is no fourth
-   surface on the ramp to give it, and every fill available collides with one
-   of the two an input can have -- `surface_alt` enabled, `surface` disabled --
-   so a filled well would swallow its own spin boxes in one state or the other.
-   An outline groups them without claiming a depth the palette cannot paint. */
+   surface on the ramp, and every available fill collides with one of the two
+   an input can have -- `surface_alt` enabled, `surface` disabled -- so a
+   filled well would swallow its own spin boxes in one state or the other. */
 QFrame[well="true"] {{
     background-color: transparent;
     border: 1px solid {p.border};
@@ -235,8 +226,8 @@ QLabel[role="caption"] {{
     color: {p.text_muted};
     padding: 1px 0;
 }}
-/* The muted color is already the disabled color, so a disabled caption needs no
-   rule of its own -- but saying so keeps it from picking up the generic one. */
+/* Stated explicitly so a disabled caption does not pick up the generic rule;
+   the muted colour is already the disabled colour. */
 QLabel[role="caption"]:disabled {{
     color: {p.text_muted};
 }}
@@ -251,8 +242,8 @@ QLabel[role="captionHint"]:disabled {{
     color: {p.text_muted};
 }}
 /* A sentence rather than a signpost: what a preset will do, wrapped under the
-   picker. Proportional and not monospaced -- captionHint is a signal name and
-   this is prose, and a wrapped paragraph in a mono face reads as output. */
+   picker. Proportional, not monospaced -- a wrapped paragraph in a mono face
+   reads as output. */
 QLabel[role="note"] {{
     font-size: 8.5pt;
     color: {p.text_muted};
@@ -263,9 +254,8 @@ QLabel[role="note"]:disabled {{
 
 /* ---- Hint panel -------------------------------------------------------- */
 /* Where every tooltip in the main window is shown: a fixed panel above the
-   status bar rather than a box that follows the cursor. Painted one step
-   brighter than a card and given a visible edge, because it floats over the
-   cards instead of sitting among them and has to read as being in front. */
+   status bar. One step brighter than a card and given a visible edge, because
+   it floats over the cards rather than sitting among them. */
 QFrame#hint_panel {{
     background-color: {p.surface_alt};
     border: 1px solid {p.border};
@@ -296,9 +286,8 @@ QLabel#label_status[level="error"]   {{ color: {p.error}; }}
 QLabel#label_status[level="info"]    {{ color: {p.info}; }}
 
 /* Live readings: a muted name and a brighter value, both monospaced. The name
-   is a signal identifier (`v_bus`), spelled the way the control panel and the
-   firmware spell it, and a proportional bold crushes the underscore against
-   the baseline until it reads as `vbus`. */
+   is a signal identifier (`v_bus`), and a proportional bold crushes the
+   underscore against the baseline until it reads as `vbus`. */
 QLabel[role="readoutName"] {{
     font-family: {MONO_FAMILY};
     font-size: 8.5pt;
@@ -335,11 +324,8 @@ QLabel[role="chip"][state="on"] {{
     color: {p.on_accent};
 }}
 /* `pending` is a bit the board was asked about but never confirmed: dashed,
-   because an outline that is merely thinner would read as `off`, and `off`
-   here means the board said so. It only appears when a transaction fails --
-   a healthy round trip resolves in tens of milliseconds, well before any
-   repaint -- so it never flickers past on an ordinary click.
-   `mismatch` is worse than either: the board answered, and disagreed. */
+   because a thinner outline would read as `off`, and `off` here means the
+   board said so. `mismatch` is worse: the board answered, and disagreed. */
 QLabel[role="chip"][state="pending"] {{
     border-color: {p.border};
     border-style: dashed;
@@ -398,10 +384,9 @@ QPushButton[primary="true"]:disabled {{
 }}
 
 /* The electronic load's input, while it is armed. The only chromatic control
-   in this window, and the exception the palette already allows for: red is
-   what is legible before it is read, and an instrument that is drawing current
-   must not be a state the operator has to go looking for. Everything else that
-   is merely "on" stays monochrome. */
+   in this window: an instrument drawing current must not be a state the
+   operator has to go looking for. Everything else merely "on" stays
+   monochrome. */
 QPushButton[armed="true"] {{
     background-color: {p.error};
     color: {p.window};
@@ -485,11 +470,10 @@ QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
 }}
 
 /* ---- Scroll area holding the four columns -------------------------------
-   Frameless and transparent, so on a screen with room it is invisible and the
-   page looks exactly as it did before the columns were put inside it. The bars
-   are styled because the application sets a global stylesheet: left alone they
-   would render in the platform's own colours, which is a light scrollbar down
-   the side of the dark theme. */
+   Frameless and transparent, so on a screen with room it is invisible. The
+   bars are styled because the application sets a global stylesheet: left
+   alone they render in the platform's colours, which is a light scrollbar
+   down the side of the dark theme. */
 QScrollArea#body_scroll, QScrollArea#body_scroll > QWidget > QWidget {{
     background: transparent;
     border: none;
@@ -534,10 +518,9 @@ QLineEdit:disabled, QComboBox:disabled, QDoubleSpinBox:disabled, QSpinBox:disabl
     color: {p.text_muted};
     background-color: {p.surface};
 }}
-/* Una caja de ganancia que tiene algo que la placa todavia no tiene. Nada se
-   escribe hasta que se aprieta LOAD, asi que entre que se tipea y se aprieta
-   el numero en pantalla es una propuesta y no una lectura, y la caja lo dice
-   en vez de hacerlas pasar por lo mismo. */
+/* A gain box holding something the board does not have yet. Nothing is
+   written until LOAD, so between typing and pressing it the number on screen
+   is a proposal and not a reading, and the box says so. */
 QDoubleSpinBox[state="pending"] {{
     border-color: {p.info};
     color: {p.info};
@@ -556,8 +539,8 @@ QComboBox QAbstractItemView {{
 }}
 /* Every spin box here is typed into rather than nudged, so all of them hide
    their arrows. A styled subcontrol still reserves its box once the stylesheet
-   gives it a width, which quietly ate 18px of every numeric field and clipped
-   the unit off the end of it. Zero width gives that room back. */
+   gives it a width -- 18px of every numeric field, enough to clip the unit off
+   the end -- so the width is set to zero. */
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button,
 QSpinBox::up-button, QSpinBox::down-button {{
     width: 0;
@@ -573,21 +556,12 @@ class ThemeManager(QObject):
     #: non-QSS widgets (e.g. the matplotlib plot) recolor themselves.
     theme_changed = pyqtSignal(object)
 
-    #: Base style under the stylesheet.
-    #:
-    #: Everything this window looks like comes from ``build_stylesheet``, so
-    #: the base style is not deciding any colour -- it decides *behaviour* the
-    #: stylesheet cannot reach, and the platform default is the wrong one here.
-    #: Qt picks ``windows11``, whose combo-box popup animates itself in and out
-    #: and has had a run of dismissal bugs since it arrived in 6.7; painting a
-    #: stylesheet over that popup is exactly the combination those reports
-    #: involve, and the symptom is a dropdown that stays on screen after an
-    #: item is chosen.
-    #:
-    #: Fusion is the conventional base for an application that draws itself
-    #: entirely in QSS: it is the same on every platform, so what is on screen
-    #: here is what is on screen anywhere, and it has none of the native
-    #: popup machinery to disagree with.
+    #: Base style under the stylesheet. It decides no colour -- that all comes
+    #: from ``build_stylesheet`` -- but it decides *behaviour* the stylesheet
+    #: cannot reach. Qt's default here is ``windows11``, whose animated
+    #: combo-box popup misbehaves under a stylesheet and can stay on screen
+    #: after an item is chosen. Fusion has no native popup machinery and is the
+    #: same on every platform.
     BASE_STYLE = "Fusion"
 
     def __init__(self, app, parent=None):
@@ -596,12 +570,9 @@ class ThemeManager(QObject):
         # Before the first apply(), so no widget is ever polished against the
         # platform style and then re-polished against this one.
         app.setStyle(self.BASE_STYLE)
-        # Organisation/application for the stored theme choice. Still
-        # "interfaz" on purpose: it is the key the preference was saved under,
-        # and renaming it with the package would silently reset everyone's
-        # dark/light choice to the default.
+        # "interfaz" is the key the preference was saved under; renaming it
+        # with the package would silently reset everyone's choice.
         self._settings = QSettings("HESS", "interfaz")
-        # Default to dark on first launch (matches the historical look).
         self._dark = self._settings.value("dark_mode", True, type=bool)
 
     def current(self) -> Palette:

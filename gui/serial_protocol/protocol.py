@@ -33,7 +33,7 @@ thread.
 """
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 
 from serial import Serial
 
@@ -41,8 +41,6 @@ from gui.serial_protocol.framing import (RESPONSE_KEY, Op, frame,
                                          parse_response)
 
 SYNC = 0xFF
-#: Keys a telemetry chunk can arrive on: chunk *k* of a row travels on key k.
-DATA_KEYS = frozenset({0, 1, 2, 3})
 _MAX_BUFFER = 1 << 16           # safety valve; framing never needs this much
 
 #: How long the stream must be quiet before a packet sitting at the end of the
@@ -75,8 +73,8 @@ class HessSerialPort(Serial):
         """
         self._buf = bytearray()
         self.frames_dropped = 0
-        self.overflows = 0      # veces que se descarto el buffer por atraso
-        self.rejects = {}       # motivo -> cuenta, para diagnostico
+        self.overflows = 0          # times the buffer was dumped for lagging
+        self.rejects = Counter()    # reason -> count, for diagnostics
         self.responses_bad_crc = 0
         self._responses = deque()
         self._resp_lock = threading.Lock()
@@ -220,6 +218,11 @@ class HessSerialPort(Serial):
     # ------------------------------------------------------------------
     # framing
     # ------------------------------------------------------------------
+    def _drop(self, reason):
+        """Count one rejected packet, by reason."""
+        self.frames_dropped += 1
+        self.rejects[reason] += 1
+
     def _parse(self, buf, accept_keys, quiet=False):
         packets = []
         n = len(buf)
@@ -230,27 +233,18 @@ class HessSerialPort(Serial):
                 continue
             key, length = buf[i + 1] >> 4, buf[i + 1] & 0x0F
             if length < 2 or length % 2:        # payload is whole 16-bit words
-                self.frames_dropped += 1
-                _motivo = "longitud invalida"
-                self.rejects[_motivo] = self.rejects.get(_motivo, 0) + 1
+                self._drop("invalid length")
                 i += 1
                 continue
             if i + 2 + length > n:              # rest of the packet not here yet
                 break
-            payload = bytes(buf[i + 2:i + 2 + length])
-            motivo = self._reject_reason(key, payload, accept_keys)
-            if motivo:
-                self.frames_dropped += 1
-                self.rejects[motivo] = self.rejects.get(motivo, 0) + 1
+            if accept_keys is not None and key not in accept_keys:
+                self._drop(f"unexpected key {key}")
                 i += 1                          # false sync: keep looking
                 continue
-            # Comprobacion de continuidad: los paquetes van pegados, asi que
-            # el byte siguiente tiene que ser el de sincronismo. Si no lo es,
-            # se perdieron bytes dentro de este paquete y sus palabras estan
-            # desplazadas, aunque cada una sea un numero de 12 bits valido.
-            # Se descarta y se resincroniza, en vez de entregar datos malos.
-            fin = i + 2 + length
-            if fin >= n:
+            payload = bytes(buf[i + 2:i + 2 + length])
+            end = i + 2 + length
+            if end >= n:
                 # Nothing follows yet. Normally that means the next packet is
                 # still arriving, so the packet waits. But the last packet of a
                 # burst has nothing coming after it, and a reply sent with the
@@ -258,30 +252,18 @@ class HessSerialPort(Serial):
                 # been quiet long enough, release it.
                 if quiet:
                     packets.append((key, payload))
-                    i = fin
+                    i = end
                 break
-            if buf[fin] != SYNC:
-                self.frames_dropped += 1
-                _m = "paquete sin continuidad (bytes perdidos)"
-                self.rejects[_m] = self.rejects.get(_m, 0) + 1
+            # Packets are back to back, so the next byte has to be the sync
+            # byte. If it is not, bytes were lost inside this packet and its
+            # words are shifted even though each one is a valid 12-bit number.
+            if buf[end] != SYNC:
+                self._drop("packet not contiguous (bytes lost)")
                 i += 1
                 continue
             packets.append((key, payload))
-            i = fin
+            i = end
         return packets, i
-
-    @staticmethod
-    def _reject_reason(key, payload, accept_keys):
-        """Devuelve el motivo de rechazo, o None si el paquete es aceptable.
-
-        Ya no se mira el contenido. Un pedazo de fila lleva valores de anchos
-        distintos segun la seleccion vigente, que este nivel no conoce; el
-        control de rango de las cuentas del ADC lo hace RowAssembler, que si la
-        conoce.
-        """
-        if accept_keys is not None and key not in accept_keys:
-            return f"clave inesperada {key}"
-        return None
 
     @staticmethod
     def words(payload):

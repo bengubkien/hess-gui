@@ -1,23 +1,16 @@
 """Talking to the load, in whichever of its two languages it answers.
 
-ITECH shipped this frame under two command sets. The IT8500 generation takes
-the fixed 26-byte binary frame in :mod:`gui.eload.framing`; units with the
-newer firmware take SCPI text, the same as every other bench instrument made
-this decade. Which one a given IT8514B on a given bench speaks is a question
-about its firmware, not about its model number, so this asks instead of
-assuming: :func:`negotiate` says hello in SCPI, and falls back to the binary
-greeting if nothing readable comes back.
+ITECH shipped this frame under two command sets: the IT8500 generation takes
+the fixed 26-byte binary frame in :mod:`gui.eload.framing`, newer firmware
+takes SCPI text. Which one a given IT8514B speaks is a question about its
+firmware, not its model number, so :func:`negotiate` asks -- SCPI first, the
+binary greeting as the fallback. That costs one timeout at worst and removes
+the failure mode where the instrument is addressed all session in a language it
+does not read, acknowledges nothing, and appears broken.
 
-Asking costs one timeout in the worst case and removes the failure mode where
-the instrument is addressed all session in a language it does not read,
-acknowledges nothing, and appears to be broken.
-
-Everything here is synchronous and runs on the GUI thread, like the board's own
-register transactions. A command is six bytes to twenty-six, and the reply
-follows within a frame time; at the 9600 baud the load leaves the factory on
-that is about 55 ms for a round trip, which is a hitch and not a freeze. The
-measurement poll is what keeps it honest -- it is on a timer at 2 Hz, not in a
-loop.
+Everything here is synchronous and runs on the GUI thread. A round trip at the
+9600 baud the load leaves the factory on is about 55 ms, which is a hitch and
+not a freeze; the measurement poll is on a 2 Hz timer, not in a loop.
 """
 import time
 
@@ -31,20 +24,16 @@ from gui.eload.commands import IT8514B, LoadMode, Rating
 BAUD_RATES = ("4800", "9600", "19200", "38400", "57600", "115200")
 DEFAULT_BAUD = "9600"
 
-#: How long to wait for a reply before calling the instrument absent.
-#:
-#: Generous next to the 55 ms a round trip actually takes, because the wire is
-#: USB-over-IP: the link crosses a network before it reaches a USB stack, and a
-#: timeout tight enough to be snappy on a local cable is a timeout that drops
-#: commands over a congested one.
+#: How long to wait for a reply before calling the instrument absent. Generous
+#: next to the 55 ms a round trip takes, because the wire is USB-over-IP: it
+#: crosses a network first, and a timeout tight enough to be snappy on a local
+#: cable drops commands over a congested one.
 TIMEOUT_S = 1.0
 
-#: Gap between a command and the next one.
-#:
-#: The instrument's own parser needs a breath between frames; back-to-back
-#: writes are the one way to make it miss a setpoint it would otherwise take.
-#: This is short enough that applying a mode and a value still reads as one
-#: press of LOAD.
+#: Gap between a command and the next one. The instrument's parser needs a
+#: breath between frames -- back-to-back writes are the one way to make it miss
+#: a setpoint it would otherwise take -- and this is short enough that applying
+#: a mode and a value still reads as one press of LOAD.
 GAP_S = 0.03
 
 
@@ -55,23 +44,20 @@ class LoadError(Exception):
 class ScpiDialect:
     """Text commands, one per line, the way a modern bench instrument reads.
 
-    The mnemonics live in one table at the top rather than being spelled out at
-    each call site, because they are the part most likely to need correcting
-    against a particular firmware: ITECH accepts several spellings for the same
-    thing, and a unit that wants ``:INPut`` where this sends ``:SOURce:INPut``
-    should be fixed in one place.
+    The mnemonics are in one table because they are the part most likely to
+    need correcting against a particular firmware: ITECH accepts several
+    spellings, and a unit that wants ``:INPut`` where this sends
+    ``:SOURce:INPut`` should be fixed in one place.
     """
 
     name = "SCPI"
 
     #: Ask the instrument what went wrong. SCPI keeps a queue of faults and
-    #: answers ``0,"No error"`` when it is empty; anything else is a complaint
-    #: about a command that has already been accepted onto the wire.
+    #: answers ``0,"No error"`` when it is empty.
     #:
-    #: This is the whole of SCPI's acknowledgement. Unlike the binary dialect,
-    #: where every frame comes back with a status byte, a text command is
-    #: answered with silence whether it worked or not -- so a setpoint the
-    #: instrument refused looks exactly like one it took, unless it is asked.
+    #: This is the whole of SCPI's acknowledgement: unlike the binary dialect,
+    #: a text command is answered with silence whether it worked or not, so a
+    #: refused setpoint looks exactly like one that was taken unless asked.
     ERROR_QUERY = ":SYST:ERR?"
 
     #: How many stale faults to clear at connect before giving up on emptying
@@ -90,9 +76,9 @@ class ScpiDialect:
     SETPOINT = ":SOUR:{} {:.4f}"
     #: Arm and open the input.
     INPUT = ":SOUR:INP {}"
-    #: What the input is doing, asked for one quantity at a time. Three
-    #: questions rather than one: not every firmware implements the combined
-    #: :meth:`MEAS:ARR?` form, and three short round trips at 2 Hz is nothing.
+    #: What the input is doing, one quantity at a time: not every firmware
+    #: implements the combined ``MEAS:ARR?`` form, and three short round trips
+    #: at 2 Hz is nothing.
     MEASURE = {"voltage": ":MEAS:VOLT?", "current": ":MEAS:CURR?",
                "power": ":MEAS:POW?"}
     IDENTIFY = "*IDN?"
@@ -106,19 +92,17 @@ class ScpiDialect:
     def _write(self, port, line: str):
         """Send a command, and find out whether the instrument objected.
 
-        The check is the point. A SCPI write is answered with silence, so
-        without asking, "the load took the setpoint" and "the load rejected the
-        setpoint" are the same event as far as this GUI can see -- and the GUI
-        would report the success.
+        The check is the point: a SCPI write is answered with silence, so
+        without asking, a setpoint taken and a setpoint rejected are the same
+        event -- and the GUI would report the success.
         """
         port.write((line + "\n").encode("ascii"))
         if self.checks_errors:
-            # No fixed delay when the instrument is going to be asked anyway.
-            # The gap exists to stop a second command landing before the first
-            # was parsed, and waiting for an answer proves that far better than
-            # guessing at 30 ms does -- the instrument will not reply to the
-            # error query until it has worked through the command in front of
-            # it. The sleep is what this replaces, not something it joins.
+            # No fixed delay when the instrument is going to be asked
+            # anyway. The gap exists to stop a second command landing before
+            # the first was parsed, and waiting for an answer proves that
+            # better than guessing: the instrument will not reply to the error
+            # query until it has worked through the command in front of it.
             self._raise_on_error(port, line)
         else:
             time.sleep(GAP_S)
@@ -126,10 +110,9 @@ class ScpiDialect:
     def _ask(self, port, line: str) -> str:
         """Send a question and read the line that comes back.
 
-        The input buffer is cleared first. A reply that was never collected --
-        from a question that timed out, or from an instrument that volunteered
-        an error -- would otherwise be handed back as the answer to this one,
-        and every reading after it would be one question stale.
+        The input buffer is cleared first: an uncollected reply -- from a
+        question that timed out, or an instrument that volunteered an error --
+        would otherwise answer this one, leaving every reading after it stale.
         """
         port.reset_input_buffer()
         port.write((line + "\n").encode("ascii"))
@@ -153,12 +136,11 @@ class ScpiDialect:
     def _drain_errors(self, port) -> bool:
         """Empty the queue, and report whether the instrument has one.
 
-        Run once, at connect, for two reasons. It decides whether checking is
+        Run once at connect, for two reasons. It decides whether checking is
         possible at all -- a firmware with no error queue answers nothing, and
         holding every later command against a question it cannot answer would
-        fail all of them. And it clears whatever was already in there, so the
-        first thing this GUI sends is not blamed for a fault left behind by
-        whoever used the instrument before it.
+        fail all of them. And it clears stale faults, so the first thing this
+        GUI sends is not blamed for what the previous user left behind.
         """
         for _ in range(self.ERROR_DRAIN):
             reply = self._ask(port, self.ERROR_QUERY)
@@ -193,11 +175,10 @@ class ScpiDialect:
     def greet(self, port):
         """The instrument's identity, or None if it did not answer in text.
 
-        "Did not answer in text" covers both silences and noise: a binary-only
-        unit typically says nothing, but one that echoes or half-parses can
-        return bytes that are not a name. Requiring a comma is what separates
-        the two -- ``*IDN?`` is defined to return four comma-separated fields,
-        so a reply without one is not an identification whatever else it is.
+        That covers silence and noise alike: a binary-only unit usually says
+        nothing, but one that echoes or half-parses returns bytes that are not
+        a name. ``*IDN?`` is defined to return four comma-separated fields, so
+        requiring a comma separates the two.
         """
         reply = self._ask(port, self.IDENTIFY)
         if not reply or "," not in reply:
@@ -221,20 +202,13 @@ class ScpiDialect:
     def measure(self, port) -> dict:
         """Volts, amps and watts, as three questions.
 
-        Two failures, told apart, because they mean opposite things.
-
-        An answer that will not parse is a fumble: the instrument is there and
-        said something unusable, so that one quantity comes back as None and
-        the card blanks one cell. No answer at all is silence, and silence is
-        the link going away -- the read did not return early, it sat for the
-        whole port timeout. That raises, so it reaches the caller by the same
-        route a refused binary frame does.
-
-        This distinction is the whole of the link-loss detection on this
-        dialect. Swallowing the silence, as an earlier version of this method
-        did, left :class:`~gui.eload.controller.LoadController` counting zero
-        failures forever and the card lit up over an instrument that had been
-        unplugged.
+        Two failures, told apart, because they mean opposite things. An answer
+        that will not parse is a fumble -- the instrument is there and said
+        something unusable -- so that quantity comes back as None and the card
+        blanks one cell. No answer at all is the link going away: the read sat
+        for the whole port timeout, and that must raise, or
+        :class:`~gui.eload.controller.LoadController` counts zero failures
+        forever and the card stays lit over an unplugged instrument.
         """
         readings = {}
         for name, query in self.MEASURE.items():
@@ -252,8 +226,8 @@ class BinaryDialect:
     """The fixed 26-byte frame of the IT8500 generation.
 
     Every command is acknowledged, so unlike SCPI there is something to check
-    after a write -- and it is checked. A setpoint the instrument refused is
-    the one thing an operator must not be left believing was applied.
+    after a write -- and it is checked. A setpoint the instrument refused must
+    not be left looking applied.
     """
 
     name = "binary"
@@ -265,9 +239,9 @@ class BinaryDialect:
         """Send one frame, read the 26 bytes that answer it.
 
         Raises :class:`LoadError` on silence, on a malformed reply and on an
-        acknowledgement that says no -- three different failures with three
-        different sentences, because "the load did not take the setpoint" and
-        "the load is not there" call for different things from the operator.
+        acknowledgement that says no -- three sentences, because "the load did
+        not take the setpoint" and "the load is not there" call for different
+        things from the operator.
         """
         port.reset_input_buffer()
         port.write(framing.frame(command, data, self.address))
@@ -314,15 +288,13 @@ class BinaryDialect:
 def negotiate(port):
     """Find out which language the instrument reads. Returns (dialect, name).
 
-    SCPI is tried first because its failure is the cheap one. A binary-only
-    unit ignores ``*IDN?`` and costs one timeout; a SCPI unit sent a binary
-    frame instead would answer with a parser error that this code would then
-    have to tell apart from a real reply, and would carry that error in its
-    queue for the rest of the session.
+    SCPI first, because its failure is the cheap one: a binary-only unit
+    ignores ``*IDN?`` and costs one timeout, while a SCPI unit sent a binary
+    frame answers with a parser error that has to be told apart from a real
+    reply and then sits in its queue for the rest of the session.
 
-    Raises :class:`LoadError` if neither greeting is answered, which is the
-    honest outcome: something is on the port, but it is not a load this GUI
-    knows how to drive.
+    Raises :class:`LoadError` if neither greeting is answered -- something is on
+    the port, but not a load this GUI knows how to drive.
     """
     for dialect in (ScpiDialect(), BinaryDialect()):
         try:
@@ -337,10 +309,9 @@ def negotiate(port):
 class ElectronicLoad:
     """An open link to one load, in whichever dialect it turned out to speak.
 
-    Holds what it has been told -- the mode, the setpoint, whether the input is
-    armed -- because those are things this GUI decided and the instrument has
-    no separate opinion about. What the instrument measures is asked for every
-    time; see :meth:`measure`.
+    Holds what it has been told -- mode, setpoint, whether the input is armed --
+    because the GUI decided those and the instrument has no separate opinion.
+    What the instrument measures is asked for every time; see :meth:`measure`.
     """
 
     def __init__(self, port, dialect, identity: str, label: str,
@@ -360,9 +331,8 @@ class ElectronicLoad:
         """Wrap a port that is already open, negotiate, and take remote.
 
         Separate from :meth:`open` so the synthetic load in
-        :mod:`gui.eload.virtual_load` goes through exactly this path. What the
-        tests exercise is then the real negotiation and the real dialect, with
-        only the wire replaced.
+        :mod:`gui.eload.virtual_load` goes through this same path: tests then
+        exercise the real negotiation and dialect with only the wire replaced.
         """
         dialect, identity = negotiate(port)
         load = cls(port, dialect, identity, label, rating)
@@ -380,9 +350,9 @@ class ElectronicLoad:
         try:
             return cls.attach(port, port_name, rating)
         except Exception:
-            # A port opened for an instrument that turned out not to be there
-            # is a port nothing will ever close. The failure is re-raised
-            # unchanged; this only makes sure it does not leak a handle.
+            # A port opened for an instrument that is not there is a port
+            # nothing will ever close. The failure is re-raised unchanged;
+            # this only stops it leaking a handle.
             try:
                 port.close()
             except Exception:
@@ -396,12 +366,10 @@ class ElectronicLoad:
     def close(self):
         """Open the input, hand the panel back, and let the port go.
 
-        The input is opened first and deliberately. Disconnecting is giving up
+        The input is opened first and always: disconnecting is giving up
         control, and a load left sinking 200 A with nothing watching it is the
-        one state this card must never walk away from. If the instrument has
-        already stopped answering there is nothing to be done about it, which
-        is why the failure is swallowed rather than raised -- close() is called
-        from a teardown path that has no use for an exception.
+        one state this card must never walk away from. Failures are swallowed
+        because this is a teardown path with no use for an exception.
         """
         for step in (lambda: self.set_input(False),
                      lambda: self.dialect.set_remote(self._port, False),
@@ -415,9 +383,9 @@ class ElectronicLoad:
     def apply(self, mode: LoadMode, value: float):
         """Select a mode and write its setpoint, in that order.
 
-        The order matters on both dialects: a setpoint is written into the
-        register of the mode named alongside it, so writing the value first
-        puts it in whichever mode the load was still in.
+        The order matters on both dialects: a setpoint lands in the register of
+        the mode named alongside it, so writing the value first puts it in
+        whichever mode the load was still in.
         """
         low, high = mode.span(self.rating)
         if not low <= value <= high:
@@ -435,8 +403,8 @@ class ElectronicLoad:
     def measure(self) -> dict:
         """What the input is doing now: volts, amps, watts.
 
-        Asked every time rather than cached. This is the one number in the card
-        that is the instrument's and not the GUI's, and a stale copy of it
-        would be indistinguishable from a live one.
+        Asked every time rather than cached: this is the one number in the card
+        that is the instrument's and not the GUI's, and a stale copy would be
+        indistinguishable from a live one.
         """
         return self.dialect.measure(self._port)

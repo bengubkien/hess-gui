@@ -107,20 +107,17 @@ class Register(IntEnum):
     """The board's register map.
 
     Adding a tunable later means picking an unused address here and in the
-    firmware's matching table. It costs no opcodes, which is the whole point of
-    the rework: the old protocol had exhausted its 0-15 command space, which is
-    what forced the ``0x1F`` configuration escape hatch to exist beside it.
+    firmware's matching table -- it costs no new opcodes.
 
     0x20-0x2F are reserved for the super-twisting gains and 0x30-0x3F for the
-    PI gains, so that reconnecting those controllers does not touch the wire
+    PI gains, so reconnecting those controllers does not touch the wire
     format again.
     """
 
     #: Control configuration word. Only the low 16 bits exist; the board masks
     #: the rest and reports back what it kept. See :data:`CONFIG_MASK`.
     CONFIG = 0x00
-    #: Telemetry: 0 stops, 1 runs. It used to select one of eight fixed
-    #: packets; those are gone, and what to send now comes from :attr:`TELEM_SEL`.
+    #: Telemetry: 0 stops, 1 runs. What to send comes from :attr:`TELEM_SEL`.
     STREAM = 0x01
 
     #: Which signals to send, as the thirteen-bit mask defined by
@@ -153,9 +150,7 @@ class Register(IntEnum):
     V_BUS_REF = 0x13
 
     #: Super-twisting gains, converter 1 then converter 2, in Q20.12 (see
-    #: :data:`GAIN_SCALE`). They were compile-time parameters of
-    #: ``control_subsystem`` until the board gained these registers, which meant
-    #: every value cost a full rebuild.
+    #: :data:`GAIN_SCALE`).
     #:
     #: The board refuses a negative gain with ``RANGE``. Both are positive by
     #: construction in the super-twisting law, and a sign error does not give a
@@ -168,13 +163,12 @@ class Register(IntEnum):
     ALPHA_BAT = 0x23
 
     #: The gains the controller is *actually using*, same format and order,
-    #: read-only. Two blocks of addresses because they are two different
-    #: things: 0x20 is what was asked for, 0x24 is what is happening.
+    #: read-only. Two blocks of addresses: 0x20 is what was asked for, 0x24
+    #: is what is happening.
     #:
-    #: With the adaptive law off they agree. With it on, the law drives lambda
-    #: and alpha and the setpoints sit there without effect -- so this is the
-    #: only way to see the gain evolve, which is the one thing about the law
-    #: that can be observed from outside at all.
+    #: With the adaptive law off they agree. With it on, the law drives
+    #: lambda and alpha and the setpoints sit there without effect, so this
+    #: is the only way to see the gain evolve.
     LAMBDA_SC_LIVE = 0x24
     ALPHA_SC_LIVE = 0x25
     LAMBDA_BAT_LIVE = 0x26
@@ -189,18 +183,13 @@ class Register(IntEnum):
     #: are exactly the ones that step the duty cycle.
     #:
     #: It is also what the interface greets the board with. There is no
-    #: identification register: the board used to answer a protocol version
-    #: here, a capability word at 0x72 and a build number at 0x71, and all
-    #: three are gone. The build number went last, because it was set by hand
-    #: and nobody kept it current -- a stale number misleads worse than a
-    #: missing register informs.
-    #:
-    #: What the interface needs at connect is not which version is on the other
-    #: end but whether anything there understands these frames, and any read
-    #: coming back OK settles that: it means the board found the sync byte,
-    #: checked the CRC and answered the address asked for, which no older
-    #: bitstream does by accident. Which features exist is assumed rather than
-    #: asked -- see :data:`ADAPTIVE_LAW_BUILT`.
+    #: identification register: what the interface needs at connect is not
+    #: which version is on the other end but whether anything there
+    #: understands these frames, and any read coming back OK settles that --
+    #: it means the board found the sync byte, checked the CRC and answered
+    #: the address asked for, which no older bitstream does by accident.
+    #: Which features exist is assumed rather than asked -- see
+    #: :data:`ADAPTIVE_LAW_BUILT`.
     STATUS = 0x70
 
 
@@ -208,27 +197,15 @@ class Register(IntEnum):
 #: masked away and the reply reports the masked value, so a word that does not
 #: fit comes home visibly changed rather than silently truncated.
 #:
-#: Bits 8-15 are free. The register was widened before the first of them was
-#: needed, deliberately: changing the width later, with 8-bit bitstreams
-#: already in the field, would force this interface to tell the two apart.
+#: Bits 8-15 are free: the register was widened before they were needed, so
+#: an 8-bit-vs-16-bit split never has to be told apart here.
 CONFIG_MASK = 0xFFFF
 
 
-#: Whether the firmware instantiates ``adaptive_law``. False today: the module
-#: is in the project and compiles, but nothing instantiates it, so the two
-#: adaptive bits of the configuration word would reach a board that does not
-#: read them.
-#:
-#: The interface greys those two boxes out while this is False. That is a
-#: decision taken here and not a question put to the board -- the board accepts
-#: and acknowledges the write either way, so the answer has to be known rather
-#: than discovered.
-#:
-#: True since the law was rewritten and instantiated. The module HDL Coder
-#: produced was in the project but did not work: it compared the signed sliding
-#: variable against the detector tube instead of its magnitude, so the gain
-#: fell when the surface ran away on the negative side, and its integrator step
-#: truncated to zero so the gain could never rise at all.
+#: Whether the firmware instantiates ``adaptive_law``. Kept in step with the
+#: firmware by hand: the board accepts and acknowledges the two adaptive bits
+#: either way, so this cannot be discovered by asking. While False the
+#: interface greys both boxes out.
 ADAPTIVE_LAW_BUILT = True
 
 
@@ -414,7 +391,7 @@ def response_packet(op: int, status: int, address: int, value: int) -> bytes:
 
 
 def parse_response(payload: bytes) -> Optional[Response]:
-    """Decode a key-8 payload. ``None`` if the length or the CRC is wrong.
+    """Decode a reply payload. ``None`` if the length or the CRC is wrong.
 
     The CRC covers the KLV header too, so it is reconstructed here rather than
     carried in: those two bytes are fixed for this key and length, and a packet

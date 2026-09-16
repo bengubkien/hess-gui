@@ -9,10 +9,9 @@ the real receive pipeline.
 It also models the register file the way the firmware does, statuses included:
 an unknown address is refused rather than ignored, a write to a read-only
 register comes back as such, the configuration word is masked to sixteen bits
-and reported back masked, and a stream mode above 7 is rejected without
-changing anything. A GUI that handles the synthetic board's replies correctly
-handles the real one's. That includes the addresses the board no longer has --
-0x70 and 0x72 -- which are refused here for the same reason they are there.
+and reported back masked, and a stream value other than 0 or 1 is rejected
+without changing anything. A GUI that handles the synthetic board's replies
+correctly handles the real one's.
 
 The waveforms are scaled the way the plant is: currents of a few amps against
 a bus of tens of volts. Drawn on one axis the currents flatten into a line at
@@ -32,7 +31,7 @@ from gui.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
                                          Register, Status, from_fixed,
                                          parse_frame, response_packet,
                                          to_fixed)
-from gui.serial_protocol.protocol import HessSerialPort, SYNC
+from gui.serial_protocol.protocol import HessSerialPort
 
 #: Sentinel stored as the port combo userData for the test device.
 VIRTUAL_PORT_ID = "__virtual__"

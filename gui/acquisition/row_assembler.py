@@ -1,9 +1,9 @@
 """Reassemble telemetry rows from the chunks they arrive in.
 
-One row is one instant of the converter, and it may be spread across up to four
-KLV packets. There is no sample number on the wire -- deliberately, it would
-cost bytes on every packet -- so the only thing that says which chunk is which
-is the packet key: chunk *k* of a row travels on key *k*.
+One row is one instant of the converter, spread across up to four KLV packets.
+There is no sample number on the wire -- it would cost bytes on every packet --
+so the only thing that says which chunk is which is the packet key: chunk *k*
+of a row travels on key *k*.
 
 That makes reassembly a matter of expecting the right key next:
 
@@ -15,17 +15,16 @@ That makes reassembly a matter of expecting the right key next:
 What this cannot detect
 -----------------------
 If an entire row goes missing -- every one of its chunks -- nothing here
-notices, because what arrives next is a clean key 0 and looks like the row
-that should follow. The time axis then has a gap that reads as continuous.
+notices: what arrives next is a clean key 0 and looks like the row that should
+follow, so the time axis has a gap that reads as continuous.
 
-That is accepted rather than solved: detecting it would need a counter on every
-packet, and the board is sized so it does not happen. What guards it instead is
-the board's own dropped-row counter (register 0x04), which the workers read at
-the end of a capture, plus a sampling divider chosen with about 35% of the line
-left spare.
+Accepted rather than solved, because detecting it would need a counter on every
+packet. What guards it instead is the board's own dropped-row counter (register
+0x04), which the workers read at the end of a capture, plus a sampling divider
+chosen with about 35% of the line left spare.
 
-No Qt and no serial imports here, so the whole thing is testable without a
-display or a board.
+No Qt and no serial imports here, so this is testable without a display or a
+board.
 """
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
@@ -49,8 +48,8 @@ class Sample(NamedTuple):
 class RowAssembler:
     """Feed it ``(key, payload)`` pairs, get finished rows of raw integers.
 
-    Stateful and not thread safe: one assembler belongs to one capture, on the
-    thread that reads the port.
+    Stateful and not thread safe: one assembler per capture, on the thread that
+    reads the port.
     """
 
     def __init__(self, mask: int):
@@ -99,9 +98,8 @@ class RowAssembler:
 
         Each result is a :class:`Sample`: the physical slot it occupied and
         ``{signal name: raw integer}`` covering the whole selection. Decoding to
-        engineering units is :func:`telemetry.decode_row`; it is kept separate
-        so a caller that only needs some of the columns does not pay for the
-        rest.
+        engineering units is :func:`telemetry.decode_row`, kept separate so a
+        caller that needs only some columns does not pay for the rest.
         """
         finished = []
         for key, payload in packets:
@@ -169,11 +167,10 @@ class RowAssembler:
     def _discard(self) -> None:
         """Abandon the row in progress, and count it once.
 
-        Two shapes of the same fault. Either chunks had already been collected
-        -- the row lost something in the middle -- or none had and a chunk
-        arrived that is not a row start, which means the row lost its *first*
+        Two shapes of the same fault: chunks already collected means the row
+        lost something in the middle, none collected means it lost its *first*
         chunk and everything until the next key 0 is an orphan. Both are one
-        lost row; the ``_orphaned`` latch is what stops the second shape being
+        lost row, and the ``_orphaned`` latch stops the second shape being
         counted once per leftover chunk.
         """
         if self._next_index or not self._orphaned:

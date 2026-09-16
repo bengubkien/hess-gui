@@ -8,11 +8,6 @@ def title_for(signal_names, index: int) -> str:
     """A short window title describing what the window shows."""
     if len(signal_names) == 1:
         return signal_names[0]
-    if signal_names:
-        if all("current" in n.lower() for n in signal_names):
-            return "Currents"
-        if all("voltage" in n.lower() for n in signal_names):
-            return "Voltages"
     return f"Plot {index}"
 
 

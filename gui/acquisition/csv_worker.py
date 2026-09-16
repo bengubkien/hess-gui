@@ -78,10 +78,9 @@ class CsvAcquisitionWorker(QThread):
             # The first row that reaches the file is t = 0, whether that is
             # the first row of the capture or the one that crossed the trigger.
             # Rows consumed while waiting for a trigger are not part of the
-            # capture and must not push the origin forward: doing so started
-            # the CSV at a nonzero time, and once the wait outlasted the
-            # requested duration it ended the export before a single row was
-            # written.
+            # capture and must not push the origin forward -- that would start
+            # the CSV at a nonzero time and, once the wait outlasted the
+            # requested duration, end the export before a row was written.
             origin = None
             pending = []
             if self.trigger_config.get('enabled', False):
@@ -111,14 +110,12 @@ class CsvAcquisitionWorker(QThread):
                         if origin is None:
                             origin = sample.slot
                         # The board's sampling slot, not the number of rows
-                        # written. A row the board sent and we could not use
+                        # written: a row the board sent and we could not use
                         # still consumed a tick, and that gap belongs in the
-                        # time column -- closing it up would slide every later
-                        # sample earlier and compress the transient.
-                        #
-                        # Nothing here uses when the host saw the bytes: the
-                        # adapter delivers them in batches and holds each one
-                        # for milliseconds.
+                        # time column. Closing it up would slide every later
+                        # sample earlier and compress the transient. When the
+                        # host saw the bytes is not used -- the adapter
+                        # delivers them in batches, milliseconds at a time.
                         stamp = (sample.slot - origin) * self.period
                         if stamp > self.duration:
                             stop_now = True
@@ -155,10 +152,9 @@ class CsvAcquisitionWorker(QThread):
     def _write_metadata(self, csv_path, columns, rows, dropped_rows):
         """Everything needed to reproduce the conversion, beside the CSV.
 
-        A sidecar rather than comment lines in the CSV itself: the file stays
-        something any tool can open without being told to skip a preamble, and
-        the metadata stays structured instead of being prose that has to be
-        parsed back.
+        A sidecar rather than comment lines in the CSV itself, so the file
+        stays something any tool can open without skipping a preamble and the
+        metadata stays structured.
         """
         meta = {
             "protocol_version": telemetry.PROTOCOL_VERSION,
@@ -207,8 +203,8 @@ class CsvAcquisitionWorker(QThread):
         note = f" ({', '.join(health)})" if health else ""
         self.status_msg.emit(f"Captured {rows} samples{note}.", "success")
 
-        # Kept separate and phrased as a warning, because it is the one fault
-        # that corrupts the time axis rather than just costing samples: with no
+        # Separate and phrased as a warning: it is the one fault that
+        # corrupts the time axis rather than just costing samples. With no
         # counter on the wire, a row the board never sent shifts every later
         # timestamp and leaves no other trace.
         if dropped_rows:

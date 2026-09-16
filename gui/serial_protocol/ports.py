@@ -26,12 +26,10 @@ FRIENDLY_NAMES = {
 def is_placeholder(port_name: str) -> bool:
     """True for the legacy /dev/ttyS* nodes Linux exposes unconditionally.
 
-    A stock kernel offers ttyS0 through ttyS31 whether or not there is a UART
-    behind any of them, which buries the one port that matters. USB adapters
-    enumerate as ttyUSB* or ttyACM*, so nothing real is lost.
-
-    A genuine motherboard RS-232 header would also be a ttyS and would be
-    hidden here; drop this filter if such a machine ever needs supporting.
+    A stock kernel offers ttyS0 through ttyS31 whether or not a UART is behind
+    any of them, which buries the one port that matters. USB adapters
+    enumerate as ttyUSB* or ttyACM*, so nothing real is lost -- except a
+    genuine motherboard RS-232 header, which would also be hidden.
     """
     if platform.system() != 'Linux':
         return False
@@ -54,11 +52,8 @@ def label_for(info: QSerialPortInfo) -> str:
 def real_ports() -> list:
     """``(label, port_name)`` for every device actually attached.
 
-    No test device appended. Two cards now offer a port list -- the board's and
-    the electronic load's -- and each ends it with its own synthetic device, so
-    the part they share is the real hardware and nothing else. The load reaches
-    this machine the same way the board does, over USB-over-IP, so it is the
-    same list.
+    No synthetic device appended: both port lists -- the board's and the
+    load's -- end with their own, so what they share is the real hardware.
     """
     return [(label_for(info), info.portName())
             for info in QSerialPortInfo.availablePorts()
@@ -69,7 +64,7 @@ def available_ports() -> list:
     """``(label, port_name)`` for every selectable port, test device last.
 
     The label is what the user sees; the port name is what gets opened, so
-    renaming a board in the UI can never change which device is addressed.
+    renaming a board in the UI cannot change which device is addressed.
     """
     return real_ports() + [(VIRTUAL_PORT_LABEL, VIRTUAL_PORT_ID)]
 

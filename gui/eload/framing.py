@@ -8,15 +8,13 @@ little-endian. The instrument answers every frame with another 26-byte frame:
 either the data that was asked for, or command 0x12 carrying a status byte.
 
 Everything is in integer units of a thousandth, except current, which is in
-ten-thousandths -- 0.1 mA. That is not a typo in this file: an IT8514B sinks
-240 A and a milliamp step across that range would be four and a half digits,
-so ITECH gave current one more than the rest. :func:`encode` and :func:`decode`
-are the only two places that know it.
+ten-thousandths -- 0.1 mA. Not a typo: an IT8514B sinks 240 A, and a milliamp
+step across that range would be four and a half digits. :func:`encode` and
+:func:`decode` are the only two places that know it.
 
-This is the older of the two dialects. Units with newer firmware answer SCPI
-text instead, and :mod:`gui.eload.protocol` picks between them by asking; see
-its ``negotiate``. Nothing here is specific to the IT8514B, so an IT8511+ or an
-IT8512+ on the same bench speaks it too.
+The older of the two dialects; :mod:`gui.eload.protocol` picks between them by
+asking. Nothing here is specific to the IT8514B, so an IT8511+ or IT8512+ on
+the same bench speaks it too.
 """
 import struct
 
@@ -30,8 +28,7 @@ FRAME_LEN = 26
 DATA_LEN = FRAME_LEN - 4
 
 #: The address the load answers on. Settable from its front panel; zero is the
-#: factory value and the only one this GUI offers, because a bench with two
-#: loads on one link is not the bench this was written for.
+#: factory value and the only one this GUI offers.
 DEFAULT_ADDRESS = 0x00
 
 
@@ -65,12 +62,11 @@ class Command:
     ACK = 0x12
 
 
-#: Status byte in an :attr:`Command.ACK` reply -> what it means.
-#:
-#: 0x80 is the only one that means the instrument did the thing. The other four
-#: are worth telling apart: a checksum error is a wire problem, an out-of-range
+#: Status byte in an :attr:`Command.ACK` reply -> what it means. 0x80 is the
+#: only one that means the instrument did the thing; the others are worth
+#: telling apart, since a checksum error is a wire problem, an out-of-range
 #: parameter is this GUI's problem, and an unsupported command means the load
-#: on the bench is not the one this dialect was written for.
+#: is not the one this dialect was written for.
 STATUS_TEXT = {
     0x80: "OK",
     0x90: "checksum error",
@@ -106,9 +102,8 @@ def checksum(body: bytes) -> int:
 def frame(command: int, data: bytes = b"", address: int = DEFAULT_ADDRESS) -> bytes:
     """One 26-byte frame, zero-padded and checksummed.
 
-    ``data`` is whatever the command carries, shorter than the 22-byte field in
-    every case this GUI uses; the rest is zeros, which is what the instrument
-    expects rather than something it tolerates.
+    ``data`` is shorter than the 22-byte field in every case this GUI uses; the
+    rest is zeros, which the instrument expects rather than merely tolerates.
     """
     if len(data) > DATA_LEN:
         raise ValueError(f"{len(data)} bytes of data will not fit in a frame")
@@ -120,10 +115,9 @@ def frame(command: int, data: bytes = b"", address: int = DEFAULT_ADDRESS) -> by
 def encode(value: float, scale: int) -> bytes:
     """One setpoint as the four little-endian bytes the frame carries.
 
-    Rounded rather than truncated. Truncation turns 1.0 A into 0.9999 A once
-    the float that arrived from a spin box lands a count low, and a load that
-    reports back what it was given would then have to be described as
-    disagreeing with the GUI over the last digit.
+    Rounded rather than truncated: truncation turns 1.0 A into 0.9999 A when
+    the float from a spin box lands a count low, and the load would then report
+    back a value that disagrees with the GUI over the last digit.
     """
     counts = int(round(value * scale))
     if not 0 <= counts <= 0xFFFFFFFF:
@@ -153,9 +147,8 @@ class LoadReply:
     def ok(self) -> bool:
         """True unless this is an acknowledgement that says no.
 
-        A data reply is not an acknowledgement and has no status byte, so it is
-        not "not OK": it is the answer to a question, and the answer arriving
-        is the success.
+        A data reply has no status byte and is not "not OK": it is the answer
+        to a question, and the answer arriving is the success.
         """
         return self.status in (None, STATUS_OK)
 
@@ -173,10 +166,9 @@ class LoadReply:
 def parse(raw: bytes) -> LoadReply:
     """Unpack a reply frame, raising :class:`ValueError` on a bad one.
 
-    Length, sync byte and checksum, in that order -- each one is cheaper than
-    the next and rules out a different failure. Length catches a short read,
-    sync catches a stream that has lost its place, and the checksum catches the
-    corruption neither of those can see.
+    Length, sync byte and checksum, in that order: each is cheaper than the
+    next and rules out a different failure -- a short read, a stream that has
+    lost its place, and corruption neither of those can see.
     """
     if len(raw) != FRAME_LEN:
         raise ValueError(f"reply is {len(raw)} bytes, not {FRAME_LEN}")
@@ -190,10 +182,10 @@ def parse(raw: bytes) -> LoadReply:
 def measurement(reply: LoadReply) -> dict:
     """Volts, amps and watts out of a :attr:`Command.READ_INPUT` reply.
 
-    The three live in the first twelve bytes of the payload; what follows is
-    the state word, which this GUI does not use -- the input's on/off state is
-    something it set and therefore already knows, and the protection bits are
-    better read off the instrument's own display than paraphrased here.
+    The three live in the first twelve bytes of the payload. What follows is
+    the state word, which this GUI does not use: it set the input's on/off
+    state itself, and the protection bits read better off the instrument's own
+    display than paraphrased here.
     """
     return {
         "voltage": decode(reply.data[0:4], SCALE_VOLT),
@@ -205,10 +197,9 @@ def measurement(reply: LoadReply) -> dict:
 def product(reply: LoadReply) -> str:
     """Model out of a :attr:`Command.READ_PRODUCT` reply.
 
-    The model is five ASCII bytes, the two after it are the firmware version,
-    and the serial number follows. Only the model is shown: it is the part that
-    answers "is this the instrument I think it is", which is the whole reason
-    the greeting is sent at all.
+    Five ASCII bytes, then the firmware version, then the serial number. Only
+    the model is shown: it answers "is this the instrument I think it is",
+    which is why the greeting is sent at all.
     """
     model = reply.data[0:5].decode("ascii", "replace").strip("\x00 ")
     return model or "unknown"

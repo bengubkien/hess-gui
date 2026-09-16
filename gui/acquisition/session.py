@@ -1,23 +1,20 @@
 """Starting and stopping a telemetry capture, the same way for both workers.
 
-The handshake is short but every step of it matters, and getting one wrong
-produces data that looks fine and is not:
+Order matters -- get a step wrong and the result looks fine but is not:
 
-1. **Stop first.** The board refuses a change of selection while telemetry is
-   running (``Status.BUSY``), because changing the plan mid-capture would put
-   rows of two different shapes on the wire with nothing to tell them apart.
-2. **Send the selection and check what came back.** The board reports the mask
-   it actually kept. A mask that came home changed means the two sides disagree
-   about the signal table, and every row after that would be misread.
-3. **Ask for the divider.** The board decides the sampling period, not the PC.
-   Whatever it answers is what the time axis is built from -- the value this
-   side predicts is only used to notice a disagreement.
+1. **Stop first.** The board refuses a selection change while telemetry is
+   running (``Status.BUSY``), since two row shapes on the wire at once would
+   be indistinguishable.
+2. **Send the selection, check the reply.** The board echoes the mask it
+   kept; a changed mask means firmware and interface disagree about the
+   signal table, and every later row would be misread.
+3. **Ask for the divider.** The board sets the sampling period, not the PC --
+   the reply is what the time axis is built from.
 4. **Start, and confirm.** An unacknowledged start leaves the window saying
-   "capturing" over a plot that will never move.
+   "capturing" over a plot that never moves.
 
-On the way out, the board's dropped-row counter is read. It is the only thing
-that can tell you the time axis is wrong, because a row that never arrived
-leaves no other trace.
+On the way out, read the board's dropped-row counter: it is the only sign
+that the time axis is wrong, since a row that never arrived leaves no trace.
 """
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.framing import Register
@@ -63,8 +60,7 @@ def start(port, mask: int, timeout: float = 0.25):
         raise TelemetryError(f"the board reported a nonsensical divider "
                              f"({divider})")
 
-    # The board's number governs. Ours only exists so that a disagreement is
-    # visible instead of silently producing a wrong time axis.
+    # The board's number governs; ours exists only to flag a disagreement.
     warning = None
     predicted = telemetry.divider(mask)
     if divider != predicted:

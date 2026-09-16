@@ -1,15 +1,13 @@
 """What the load can be asked for: its four modes, and what it is rated at.
 
-One table per thing that has to be said twice. A mode is a name in the pill, a
-unit on the spin box, a keyword in a SCPI line, a code in a binary frame and a
-setpoint register -- five spellings of one idea, and keeping them in a single
-row is what stops the pill saying CP while the wire says constant voltage.
+A mode is a name in the pill, a unit on the spin box, a keyword in a SCPI line,
+a code in a binary frame and a setpoint register -- five spellings of one idea,
+kept in one row so the pill cannot say CP while the wire says constant voltage.
 
-The ratings are the plate on the front of the instrument, not a guess taken
-from the value the GUI happens to allow. They bound the spin box, so a number
-the load would refuse cannot be typed in the first place: there is no reply to
-a refused setpoint worth showing an operator that "240 A max" would not have
-said first.
+The ratings are the plate on the front of the instrument, not a guess at what
+the GUI happens to allow. They bound the spin box, so a number the load would
+refuse cannot be typed: no reply to a refused setpoint tells an operator
+anything "240 A max" would not have said first.
 """
 from dataclasses import dataclass
 from enum import Enum
@@ -97,14 +95,13 @@ class _Mode:
 
 #: Mode -> everything about it that is not its SCPI keyword.
 #:
-#: ``code`` is ITECH's own numbering and is not alphabetical or otherwise
-#: derivable: constant power is 2 and constant resistance is 3, with the two
-#: current-and-voltage modes below them. The order the pill shows is a separate
-#: decision, made in :data:`MODE_ORDER`.
+#: ``code`` is ITECH's own numbering and is not derivable: constant power is 2
+#: and constant resistance is 3, with the current and voltage modes below them.
+#: The order the pill shows is a separate decision, in :data:`MODE_ORDER`.
 #:
-#: The decimals are what the front panel shows, so a value typed here and a
-#: value read off the instrument are the same number of digits. Milliamp
-#: resolution on a 240 A part would be three digits of noise.
+#: The decimals match the front panel, so a value typed here and one read off
+#: the instrument have the same number of digits. Milliamp resolution on a
+#: 240 A part would be three digits of noise.
 _MODES = {
     LoadMode.CC: _Mode("CC", "A", 0, "current", 3),
     LoadMode.CV: _Mode("CV", "V", 1, "voltage", 3),

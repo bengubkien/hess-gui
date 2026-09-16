@@ -14,7 +14,7 @@ slides right onto the sun in light mode, so the glyph under the knob is always
 the mode currently in force.
 """
 
-from PyQt6.QtCore import (QPointF, QPropertyAnimation, QRectF, QSize, Qt,
+from PyQt6.QtCore import (QPropertyAnimation, QRectF, QSize, Qt,
                           pyqtProperty)
 from PyQt6.QtGui import QColor, QPainter
 from PyQt6.QtWidgets import QAbstractButton

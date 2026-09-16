@@ -3,12 +3,11 @@ import platform
 
 from PyQt6 import uic
 from PyQt6.QtCore import (QEasingCurve, QEvent, QParallelAnimationGroup, QSize,
-                          Qt, QVariantAnimation)
+                          Qt, QTimer, QVariantAnimation)
 from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox,
                              QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout,
                              QLabel, QMainWindow, QPushButton, QScrollArea,
                              QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
-from PyQt6.QtCore import pyqtSignal, QTimer
 
 from gui.serial_protocol.protocol import HessSerialPort
 from gui.serial_protocol.ports import available_ports
@@ -25,45 +24,29 @@ from gui.eload.panel import LoadLinkPanel, LoadPanel
 from gui.acquisition.csv_worker import CsvAcquisitionWorker
 from gui.acquisition.streaming_worker import StreamingWorker
 from gui.plotting.plot_manager import PlotManager
-from gui import styles
+from gui import cards, styles
 from gui.icons import transport_icon, ICON_PX
 from gui.pill_selector import PillSelector
-from gui.segmented_switch import SegmentedSwitch, SLIDE_MS
+from gui.segmented_switch import SegmentedSwitch
+from gui.sliding_track import SLIDE_MS
 from gui.theme import DARK, ThemeManager
 from gui.theme_switch import ThemeSwitch
 
 
-#: Short label for each signal, used wherever the full name does not fit: the
-#: trigger channel combo and the live readouts in the status bar.
-#:
-#: The canonical name *is* the short label now: the signal table already spells
-#: every signal the way the control panel and the firmware do (`v_bus`, `s_1`),
-#: so there is one spelling across the whole window and no second table to keep
-#: in step.
-_SIGNAL_LABELS = {s.name: s.name for s in telemetry.CANONICAL}
-
-#: Which signals a readout strip shows. The five physical measurements only:
-#: the strip is a glance at the converter, and it has room for five.
+#: What the status-bar readout strip shows: the five physical measurements.
 _READOUT_SIGNALS = telemetry.DISPLAY_ORDER[telemetry.HESS]
 
 #: The control configuration bits, grouped by the converter they act on.
 #:
-#: The board's two converters are not interchangeable and the bits are not
-#: symmetric -- gain scheduling exists on converter 1 only -- so the panel says
-#: which is which instead of presenting four unrelated switches. Converter 1 is
-#: the supercapacitor side: its inner loop drives i_sc and its outer loop
-#: regulates the bus. Converter 2 is the battery side: i_bat inside, the
-#: supercapacitor voltage outside. See boost-fw control_subsystem.v.
+#: The two converters are not interchangeable and the bits are not symmetric --
+#: gain scheduling exists on converter 1 only. Converter 1 is the
+#: supercapacitor side: i_sc inside, the bus outside. Converter 2 is the
+#: battery side: i_bat inside, v_sc outside. See boost-fw control_subsystem.v.
 #:
-#: Each entry is (caption, signal path, rows, extras), and each row is
-#: (attribute, flag, checkbox text, status-bar chip, tooltip). An empty signal
-#: path leaves the caption on its own. ``extras`` names a block of controls
-#: that are not checkboxes, and is None for every group but the shared one;
-#: see :meth:`MainWindow._build_control_group`.
-#:
-#: Both cascade bits carry the same label: inside a sub-card that already names
-#: its converter, "Outer voltage loop" says everything the longer name did. The
-#: chips have to stand alone in the status bar, so those keep the number.
+#: Each entry is (caption, signal path, rows, extras); each row is (attribute,
+#: flag, checkbox text, status-bar chip, tooltip). ``extras`` names a block of
+#: non-checkbox controls and is None for every group but the shared one; see
+#: :meth:`MainWindow._build_control_group`.
 _PI_GROUPS = (
     ("Converter 1 · Supercapacitor", "v_bus → i_sc", (
         ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
@@ -83,18 +66,12 @@ _PI_GROUPS = (
     ), None),
 )
 
-#: The same two converters under the super-twisting architecture.
-#:
-#: The captions are deliberately identical to the PI ones so that flipping the
-#: switch swaps the contents of two sub-cards rather than rebuilding the panel:
-#: the converters do not change, only the law driving them.
-#:
-#: The hints change, though, and they say the real difference. There is no
-#: cascade here -- the surface is built from the measurements and the external
-#: references directly and goes straight to a duty cycle -- so the arrow points
-#: at d_1 and d_2 instead of at an inner loop's reference. It says "s" and not
-#: a particular surface because which one it is depends on the first switch in
-#: the card.
+#: The same two converters under the super-twisting architecture. The captions
+#: match the PI ones so a flip swaps two sub-cards' contents rather than
+#: rebuilding the panel; the signal paths differ because there is no cascade
+#: here -- the surface goes straight to a duty cycle. The path says "s" rather
+#: than naming a surface, since which one it is depends on the cross-surface
+#: bit.
 _STC_GROUPS = (
     ("Converter 1 · Supercapacitor", "s → d_1", (
         ("check_cross_sc", ControlFlag.CROSS_SURFACE_SC,
@@ -118,22 +95,13 @@ _STC_GROUPS = (
     ), None),
 )
 
-#: The super-twisting bits that act on both converters at once rather than on
-#: one of them.
-#:
-#: The decoupling inverts a single 2x2 input matrix, so it belongs to neither
-#: converter's card, and the gains are gathered beside it because which set is
-#: right depends on it. That used to buy it a third sub-card headed "Both
-#: converters" -- directly above the shared sub-card of the same name, which
-#: said the two were different things when they are not. So these rows go
-#: *into* that shared card instead, joining the column of checkboxes it already
-#: had, and are revealed and folded away with the architecture. The gains they
-#: decide the values of go in a box of their own at the foot of the same card;
-#: see :meth:`MainWindow._build_stc_switches` and
+#: Super-twisting bits that act on both converters at once. The decoupling
+#: inverts a single 2x2 input matrix, so it belongs to neither converter's
+#: card; it joins the shared sub-card and is revealed and folded away with the
+#: architecture. Same row shape as a group's rows, so the chips and the flag
+#: bookkeeping read them like any other. See
+#: :meth:`MainWindow._build_stc_switches` and
 #: :meth:`MainWindow._build_stc_gains`.
-#:
-#: Same row shape as a group's rows, so the chips and the flag bookkeeping read
-#: them exactly as they read any other row.
 _STC_SHARED_ROWS = (
     ("check_decoupling", ControlFlag.DECOUPLING,
      "Diffeomorphic decoupling", "DEC",
@@ -143,14 +111,12 @@ _STC_SHARED_ROWS = (
      "Needs both cross-coupled surfaces."),
 )
 
-#: Bits that survive the architecture switch, in a sub-card of their own below
-#: it. Feedforward is summed into the duty cycle *after* the PI/STC mux
-#: (duty_cycle_calculator), so it belongs to neither law and would be a lie on
-#: either page.
+#: Bits that survive the architecture switch, in a sub-card below it.
+#: Feedforward is summed into the duty cycle *after* the PI/STC mux
+#: (duty_cycle_calculator), so it belongs to neither law.
 #:
-#: ``extras`` marks this as the card the super-twisting pieces fold out of, so
-#: everything that acts on both converters is in one place under one heading:
-#: the checkboxes above this row, the boxed gains below it.
+#: ``extras`` marks this as the card the super-twisting pieces fold out of:
+#: their checkboxes above this row, their gains boxed below it.
 _SHARED_GROUPS = (
     ("Both converters", "w → u", (
         ("check_feedforward", ControlFlag.FEEDFORWARD,
@@ -160,13 +126,10 @@ _SHARED_GROUPS = (
     ), "stc"),
 )
 
-#: The architectures the switch chooses between, in track order: index 0 is the
-#: left-hand label, index 1 the right-hand one. Each entry is
-#: (label, flag contributed to the configuration word, groups, tooltip, rows
-#: contributed to the shared sub-card).
-#:
-#: Two, and the widget that selects them holds two. A third law is not another
-#: position on that slider -- see gui.segmented_switch.
+#: The architectures the switch chooses between, in track order: index 0 is
+#: the left-hand label. Each entry is (label, flag contributed to the
+#: configuration word, groups, tooltip, rows contributed to the shared
+#: sub-card).
 _ARCHITECTURES = (
     ("PI", ControlFlag(0), _PI_GROUPS,
      "an outer voltage loop sets each inner current loop's reference.",
@@ -180,48 +143,31 @@ _ARCHITECTURES = (
 
 #: Configuration bits an operator must not change while a power stage is
 #: switching, because the duty cycle steps when they do. See
-#: :meth:`MainWindow._apply_capabilities`.
+#: :meth:`MainWindow._apply_capabilities`. The architecture selector belongs to
+#: the same set and is handled beside these; it is not a checkbox.
 #:
-#: The architecture selector belongs to the same set and is handled beside
-#: these; it is not a checkbox, so it is not in the tuple.
-#:
-#: Deliberately short. Feedforward and the two cascade bits step the duty cycle
-#: as well, and adding either here is one line -- but they have always been
-#: changed live on this bench, and locking a control an operator relies on is
-#: its own kind of hazard.
-#:
-#: The two cross-coupled surfaces used to be here too and are not any more.
-#: Bringing the pair up is a staged job -- close the bus loop on converter 1,
-#: see it hold, then hand converter 2 its own surface -- and requiring both
-#: power stages to be open for it meant the staging could not be done at all.
-#: What replaces the lock is :data:`_LIVE_ONE_WAY`: they can be switched on
-#: with the stage running, and not off. See :meth:`MainWindow._cross_enabled`.
+#: Short on purpose. Feedforward and the two cascade bits step the duty cycle
+#: as well, but they are changed live on this bench as a matter of course, and
+#: locking a control an operator relies on is its own kind of hazard.
 _LIVE_LOCKED = (ControlFlag.DECOUPLING,)
 
 #: Switched on while a converter is switching, but not off again.
 #:
-#: Turning one of these on steps the duty cycle by 4094 * lambda * sqrt(|s|),
-#: and s is the bus error the instant it is ticked -- a couple of hundred
-#: counts if the bus is near its reference, over a thousand if it is volts
-#: away. The integrator is not touched, so there is no wind-up to unload and
-#: the loop re-converges; the step is the whole cost.
+#: On steps the duty cycle by 4094 * lambda * sqrt(|s|), with s the bus error
+#: at that instant -- a couple of hundred counts near the reference, over a
+#: thousand volts away. The integrator is untouched, so the loop re-converges
+#: and the step is the whole cost. Bringing the pair up is a staged job, so
+#: this direction has to stay open with a stage running.
 #:
-#: Off is the direction that is refused. Dropping converter 1's surface takes
-#: converter 2 and the decoupling with it, so one click would step both duty
-#: cycles at once, and the surface it falls back to is the one whose integrator
-#: state is now meaningless. There is no bench procedure that needs it: an
-#: operator backing out of a cross-coupled run opens a switch first.
+#: Off is refused: dropping converter 1's surface takes converter 2 and the
+#: decoupling with it, stepping both duty cycles at once and falling back to a
+#: surface whose integrator state is now meaningless. An operator backing out
+#: of a cross-coupled run opens a PWM switch first.
 _LIVE_ONE_WAY = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
 
-#: The four gain registers, converter 1 then converter 2: the
-#: attribute each spin box is reachable under, and the label beside it.
-#:
-#: The label names the gain the way the register does and the way the rest of
-#: this window names a signal -- symbol, then which converter it belongs to.
-#: The boxes used to be a matrix with the symbols along the top and the
-#: converters down the side, which meant a card headed "both converters"
-#: carried a third spelling of a split its two neighbours already state in
-#: full. A label against its own box says the same thing once.
+#: The four gain registers, converter 1 then converter 2: the attribute each
+#: spin box is reachable under, and the label beside it. The label spells the
+#: gain the way the register does -- symbol, then converter.
 _GAIN_FIELDS = (
     (Register.LAMBDA_SC, 'spin_lambda_sc', "λ_sc"),
     (Register.ALPHA_SC, 'spin_alpha_sc', "α_sc"),
@@ -239,91 +185,68 @@ _GAIN_OWNER = {
     Register.ALPHA_BAT: (ControlFlag.ADAPTIVE_BAT, Register.ALPHA_BAT_LIVE),
 }
 
-#: The smallest the window may be dragged. Below this the status bar starts
-#: dropping its readings (see _update_status_density) and the scroll area is
-#: carrying almost the whole layout, which is usable but not pleasant. Chosen
-#: to sit under a 1366 x 768 panel's usable height with room to spare.
+#: The smallest the window may be dragged. Below this the status bar drops its
+#: readings (see _update_status_density) and the scroll area carries almost the
+#: whole layout. Chosen to sit under a 1366 x 768 panel with room to spare.
 _MIN_WINDOW = (900, 520)
 
 #: Qt's own "no maximum", spelled out. Handing setMaximumHeight this is how a
 #: cap put on for an animation is taken off again.
 _UNBOUNDED = 16777215
 
-#: Lo que dice una caja de ganancia cuando el operador la maneja. Vive
-#: aca porque _apply_gain_ownership lo vuelve a poner cuando la ley
-#: adaptiva suelta la caja, y dos copias del mismo texto se separan.
+#: What a gain box says while the operator owns it. Here rather than at the
+#: call site because _apply_gain_ownership puts it back when the adaptive law
+#: releases the box, and two copies of one string drift apart.
 _GAIN_TOOLTIP = ("%s \u2014 converter %d super-twisting gain.\nType it here, "
                  "then press LOAD to write all four to the board.")
 
-#: What a gain box will accept. The lower bound is zero because the board
-#: refuses negatives; the upper one is a long way above anything sensible and
-#: exists only so the box cannot be made to overflow the register. A gain far
-#: too large saturates the duty cycle, which is visible in a second and breaks
-#: nothing, so there is no case for a tighter limit invented here.
+#: The most a gain box will accept. Zero is the floor because the board refuses
+#: negatives; the ceiling only stops the register overflowing. A gain far too
+#: large saturates the duty cycle, which is visible at once and breaks nothing,
+#: so a tighter limit invented here would buy nothing.
 _GAIN_MAX = 9999.0
 
-#: How often to ask the board for its switch positions, in milliseconds.
-#:
-#: The thing being watched is a finger on a toggle, so twice a second is
-#: already far faster than the event. The cost is nine bytes out and twelve
-#: back, which next to a telemetry stream running at 50 packets a second is
-#: nothing.
+#: How often to ask the board for its switch positions, in milliseconds. What
+#: is being watched is a finger on a toggle, so twice a second is already far
+#: faster than the event, and it costs nine bytes out and twelve back.
 STATUS_POLL_MS = 500
 
-#: The interval after the board has stopped answering.
-#:
-#: HessSerialPort.transact blocks its caller until the reply arrives or the
-#: timeout expires, and this one is called from the GUI thread. A board that
-#: went quiet would otherwise have the interface spending a fixed slice of
-#: every tick waiting for a reply that is not coming, which reads as the window
-#: going sluggish for no visible reason. Backing off costs nothing: there is
-#: nothing to learn from a board that is not talking.
+#: The interval after the board has stopped answering. ``transact`` blocks its
+#: caller until the reply or the timeout, and this one runs on the GUI thread,
+#: so polling a silent board at the full rate spends a fixed slice of every
+#: tick waiting -- which reads as the window going sluggish for no reason.
 STATUS_POLL_QUIET_MS = 1000
 
 #: The interval while a live stream is running.
 #:
 #: A poll costs a telemetry row: a reply outranks telemetry in the packer, and
-#: twelve bytes is about 130 us against a sampling period as short as 80 us.
-#: An export cannot afford that -- every row it drops is a hole in a CSV -- so
-#: there the poll comes off the wire altogether. Streaming writes nothing, so
-#: the same row is a pixel nobody misses, and paying it is what buys an
-#: interlock that reports the board instead of one that holds the control
-#: panel closed for as long as the plots are running.
-#:
-#: Slower than the idle rate all the same: half the ticks for half the rows,
-#: and a finger on a toggle is still far slower than one second.
+#: twelve bytes is about 130 us against a sampling period as short as 80 us. An
+#: export cannot afford that -- a lost row is a hole in the CSV -- so there the
+#: poll stops altogether. Streaming writes nothing, so the row is a pixel
+#: nobody misses and the control panel stays usable. Half the idle rate all the
+#: same, for half the rows.
 STATUS_POLL_STREAM_MS = 1000
 
 #: How long to wait for the status reply, in seconds.
 #:
-#: The reply itself is 21 bytes, about 230 us on the wire. What sets this is
-#: not the wire: the USB serial adapter holds each transaction between 1 and 16
-#: ms (see BYTE_TIMEOUT in uart_rx_decoder.v), so a round trip can legitimately
-#: take some 32 ms with nothing wrong. 50 ms looked generous against the wire
-#: time and was in fact under two adapter buffers of margin -- three slow round
-#: trips in a row would have locked the panel against a board that was
-#: answering perfectly.
-#:
-#: Still much shorter than the default transact timeout, because this runs on
-#: the GUI thread and every millisecond of it is one the window is not
-#: repainting.
+#: Not set by the wire -- the reply is 21 bytes, about 230 us. The USB serial
+#: adapter holds each transaction between 1 and 16 ms (see BYTE_TIMEOUT in
+#: uart_rx_decoder.v), so a healthy round trip can take some 32 ms and anything
+#: near that is under two adapter buffers of margin. Still far shorter than the
+#: default transact timeout, because this runs on the GUI thread and every
+#: millisecond is one the window is not repainting.
 STATUS_POLL_TIMEOUT = 0.15
 
-#: How wide the tooltip panel is allowed to be, in pixels.
-#:
-#: It takes a third of the window between these two. The lower bound is a
-#: readable measure for the two-paragraph tooltips this panel exists for; the
-#: upper one keeps a line short enough that the eye finds the next one, which
-#: is the whole reason a column of text is not simply as wide as it can be.
+#: How wide the tooltip panel may be, in pixels: a third of the window, held
+#: between a readable measure for a two-paragraph tooltip and a line short
+#: enough that the eye finds the next one.
 HINT_MIN_WIDTH = 300
 HINT_MAX_WIDTH = 460
 
-#: Consecutive failed polls before the switch positions are called unknown --
-#: which locks the controls again, the same as a board that never answered.
-#:
-#: Not one: a single dropped reply is a dropped reply, and greying half the
-#: panel every time one goes missing would teach an operator to ignore the
-#: interlock. Two and a half seconds of silence is a link that is gone.
+#: Consecutive failed polls before the switch positions are called unknown,
+#: which locks the controls again. Not one: greying half the panel over a
+#: single dropped reply teaches an operator to ignore the interlock. Two and a
+#: half seconds of silence is a link that is gone.
 STATUS_POLL_FAILURES = 3
 
 
@@ -336,8 +259,8 @@ def _flags_of(groups) -> tuple:
 def _architecture_tooltip() -> str:
     """One tooltip naming both architectures, for the switch and its chip.
 
-    Both halves rather than only the selected one: the question a tooltip on a
-    two-position switch answers is what the other position would do.
+    Both halves, because what a tooltip on a two-position switch has to answer
+    is what the other position would do.
     """
     return "Control architecture.\n" + "\n".join(
         f"{name}: {tip}" for name, _flag, _groups, tip, _x in _ARCHITECTURES)
@@ -346,27 +269,14 @@ def _architecture_tooltip() -> str:
 def _unit_of(signal_name: str) -> str:
     """Engineering unit of a signal, or "" for a dimensionless one.
 
-    Straight out of the signal table. It used to be guessed from the display
-    name -- anything with "current" in it was amps -- which worked while every
-    signal was a voltage or a current and stopped working the moment sliding
-    surfaces, gains and duty cycles arrived.
+    Out of the signal table, not guessed from the name: a sliding surface, a
+    gain and a duty cycle are all dimensionless.
     """
     signal = telemetry.BY_NAME.get(signal_name)
     return signal.unit if signal else ""
 
 
 class MainWindow(QMainWindow):
-    enable_lectura_signal = pyqtSignal()
-    disable_lectura_signal = pyqtSignal()
-    enable_trigger_signal = pyqtSignal()
-    disable_trigger_signal = pyqtSignal()
-    enable_mode_signal = pyqtSignal()
-    disable_mode_signal = pyqtSignal()
-    enable_ref_signal = pyqtSignal()
-    disable_ref_signal = pyqtSignal()
-    enable_load_ref_signal = pyqtSignal()
-    disable_load_ref_signal = pyqtSignal()
-
     def __init__(self):
         super().__init__()
 
@@ -444,11 +354,11 @@ class MainWindow(QMainWindow):
         # Connect GUI Buttons
         self.btn_refresh_ports.clicked.connect(self.refresh_ports)
         self.btn_connect.clicked.connect(self.connect_serial)
-        self.btn_connect.clicked.connect(self.enable_mode_signal)
+        self.btn_connect.clicked.connect(self.mode_enable)
         self.btn_disconnect.clicked.connect(self.disconnect_serial)
-        self.btn_disconnect.clicked.connect(self.disable_lectura_signal)
-        self.btn_disconnect.clicked.connect(self.disable_mode_signal)
-        self.btn_disconnect.clicked.connect(self.disable_trigger_signal)
+        self.btn_disconnect.clicked.connect(self.lectura_disable)
+        self.btn_disconnect.clicked.connect(self.mode_disable)
+        self.btn_disconnect.clicked.connect(self.trigger_disable)
         self.btn_load_ref.clicked.connect(self.load_reference)
 
         self.btn_plot.clicked.connect(self.generate_plot)
@@ -468,18 +378,6 @@ class MainWindow(QMainWindow):
         self._board_refs = {}
         self.serial_object = None
 
-        # Link Thread / Worker Management signals
-        self.enable_ref_signal.connect(self.ref_enable)
-        self.disable_ref_signal.connect(self.ref_disable)
-        self.enable_lectura_signal.connect(self.lectura_enable)
-        self.disable_lectura_signal.connect(self.lectura_disable)
-        self.enable_trigger_signal.connect(self.trigger_enable)
-        self.disable_trigger_signal.connect(self.trigger_disable)
-        self.enable_mode_signal.connect(self.mode_enable)
-        self.disable_mode_signal.connect(self.mode_disable)
-        self.enable_load_ref_signal.connect(self.ref_load_enable)
-        self.disable_load_ref_signal.connect(self.ref_load_disable)
-
         # Connect references checkboxes to load enable
         for radio in (self.radio_ref_isc, self.radio_ref_ibat,
                       self.radio_ref_vbus, self.radio_ref_vsc):
@@ -487,9 +385,9 @@ class MainWindow(QMainWindow):
             radio.clicked.connect(self._update_ref_range)
             radio.clicked.connect(self._show_board_reference)
 
-        # Two independent selections now: what to plot live, and what to
-        # record. They used to be one list, which meant you could not watch the
-        # bus while recording a surface.
+        # Two independent selections: what to plot live, and what to record.
+        # One list for both would mean not being able to watch the bus while
+        # recording a surface.
         for box in self.stream_checks.values():
             box.stateChanged.connect(self._on_stream_selection_changed)
         for box in self.export_checks.values():
@@ -505,9 +403,8 @@ class MainWindow(QMainWindow):
         # The box takes the spare width; LOAD keeps its natural size beside it.
         self.reference_value_layout.setStretch(0, 1)
 
-        # Everything past the connection card is dead until a board answers.
-        # Starting in the disabled look says so; the cards used to open with
-        # bright titles over controls that ignored every click.
+        # Everything past the connection card is dead until a board answers,
+        # and opens in the disabled look so that it says so.
         self.mode_disable()
         self.lectura_disable()
         self.trigger_disable()
@@ -531,29 +428,23 @@ class MainWindow(QMainWindow):
     def _size_to_content(self):
         """Open at a size that shows the whole window, and no larger.
 
-        Four columns of cards have one honest width -- the width they need --
-        and a number typed into Designer stops being that the first time a
-        label changes. So the size is asked for rather than remembered: the
-        layout's own hint, plus a little room so nothing sits against the
-        frame, clamped to what the screen actually offers.
+        The size is asked for rather than remembered: the layout's own hint,
+        plus a little room so nothing sits against the frame, clamped to what
+        the screen offers. A number typed into Designer stops being the honest
+        width the first time a label changes.
 
-        The clamp is not a formality. Four columns want some 1200 px between
-        them, which is most of a 1366-wide laptop panel and all of a smaller
-        one; unclamped, this would open a window whose right-hand column is off
-        the edge of the screen.
+        The clamp is not a formality -- four columns want some 1200 px, which
+        is most of a 1366-wide laptop panel.
         """
         # Small enough for any laptop panel, large enough that the status
         # bar still has room for a message beside the readings.
         self.setMinimumSize(*_MIN_WINDOW)
 
-        # The window's own hint no longer includes the cards: a scroll area
-        # reports what its viewport needs, not what is inside it, so asking the
-        # window would open it at the size of an empty frame.
-        #
-        # So what the cards want is asked of the holder directly, and what the
-        # scroll area would have contributed on its own is taken back out. The
-        # rest of the window -- header, status bar, spacings, margins -- still
-        # comes from Qt, so nothing here has to be kept in step by hand.
+        # A scroll area reports what its viewport needs, not what is inside
+        # it, so the window's own hint would open it at the size of an empty
+        # frame. What the cards want is asked of the holder directly, and what
+        # the scroll area would have contributed is taken back out. The rest --
+        # header, status bar, spacings, margins -- still comes from Qt.
         hint = self.sizeHint()
         holder = self.body_scroll.widget().sizeHint()
         spare = self.body_scroll.sizeHint()
@@ -568,11 +459,9 @@ class MainWindow(QMainWindow):
         if room is not None:
             width = min(width, room.width() - 40)
             height = min(height, room.height() - 60)
-        # No `max(..., minimumHeight())` here any more. That is what used to
-        # undo the clamp two lines above: the window inherited the content's
-        # minimum, which is larger than a laptop panel, so the clamp computed
-        # the right number and then handed back the wrong one. With the columns
-        # in a scroll area the window has no such floor and the clamp stands.
+        # No `max(..., minimumHeight())`: that would undo the clamp above.
+        # With the columns in a scroll area the window inherits no floor from
+        # its content, so the clamp stands.
         self.resize(width, height)
 
         # Centred on the screen it will open on, so a window sized to its
@@ -611,12 +500,9 @@ class MainWindow(QMainWindow):
             insert_at=self.verticalLayout_4.indexOf(self.label_signals_caption) + 1)
         self.export_pill, self.export_checks = self._build_signal_panel(
             self.frame_5, self.verticalLayout_5, "export")
-        # The Streaming card opens on the five physical measurements, which is
-        # what the board used to send unconditionally. Pressing Play without
-        # touching anything still shows the converter.
-        #
-        # Export opens empty on purpose: it writes a file, and which columns go
-        # in it is a decision, not a default.
+        # Streaming opens on the five physical measurements, so Play shows the
+        # converter without anything being ticked first. Export opens empty: it
+        # writes a file, and which columns go in it is a decision.
         for name in telemetry.DISPLAY_ORDER[telemetry.HESS]:
             self.stream_checks[name].setChecked(True)
 
@@ -648,25 +534,17 @@ class MainWindow(QMainWindow):
         the same kind of object -- a thing you configure -- instead of one
         being a bare list of checkboxes.
 
-        Every checkbox is built once and kept for the life of the window. The
-        pill only sets ``setVisible``, so switching groups cannot lose a tick --
-        which matters because an export selection is routinely assembled across
-        all three groups: the bus voltage under HESS, a surface under STC, a
-        duty cycle under DC-DC.
+        Every checkbox is built once and kept for the life of the window; the
+        pill only sets ``setVisible``, so switching groups cannot lose a tick.
+        An export selection is routinely assembled across all three.
 
-        The boxes for every group live in one column with all but the current
-        group hidden, rather than in a QStackedWidget: a stack is as tall as
-        its tallest page, which is exactly the block of dead space under the
-        two-row DC-DC group that this is meant to avoid.
+        One column with all but the current group hidden, rather than a
+        QStackedWidget: a stack is as tall as its tallest page, which is the
+        dead space under the two-row DC-DC group that this avoids.
         """
         checks = {}
 
-        group_card = QFrame(card)
-        group_card.setProperty("subcard", True)
-        group_card.setFrameShape(QFrame.Shape.StyledPanel)
-        card_layout = QVBoxLayout(group_card)
-        card_layout.setContentsMargins(10, 8, 10, 8)
-        card_layout.setSpacing(6)
+        group_card, card_layout = cards.subcard(card)
 
         pill = PillSelector(telemetry.GROUPS, DARK, group_card)
         pill.setToolTip(
@@ -675,12 +553,7 @@ class MainWindow(QMainWindow):
         pill.selected.connect(
             lambda _index, k=kind: self._apply_signal_group(k, animate=True))
 
-        pill_row = QHBoxLayout()
-        pill_row.setContentsMargins(0, 0, 0, 0)
-        pill_row.addStretch(1)
-        pill_row.addWidget(pill)
-        pill_row.addStretch(1)
-        card_layout.addLayout(pill_row)
+        card_layout.addLayout(cards.centred(pill, bottom=0))
 
         # The rows live inside a shutter, the same two-frame trick the control
         # panel uses: the outer frame's height is what gets animated and clips
@@ -803,19 +676,10 @@ class MainWindow(QMainWindow):
         self.right_column_layout.setContentsMargins(0, 0, 0, 0)
         self.right_column_layout.setSpacing(10)
 
-        card = QFrame(self.right_column)
+        card, card_layout = cards.card(self.right_column, spacing=8)
         card.setObjectName("frame_control")
-        # Dynamic property the global stylesheet keys off to paint a surface
-        # (see gui.theme); plain frames stay transparent.
-        card.setProperty("card", True)
-        card.setFrameShape(QFrame.Shape.StyledPanel)
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 10, 12, 12)
-        card_layout.setSpacing(8)
 
-        self.label_control = QLabel("Control", card)
-        self.label_control.setProperty("role", "title")
-        self.label_control.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label_control = cards.title(card, "Control")
         card_layout.addWidget(self.label_control)
 
         self._control_checks = {}
@@ -842,23 +706,16 @@ class MainWindow(QMainWindow):
         self.arch_switch.setAccessibleName("Control architecture")
         self.arch_switch.setToolTip(_architecture_tooltip())
         self.arch_switch.setEnabled(False)
-        switch_row = QHBoxLayout()
-        switch_row.setContentsMargins(0, 0, 0, 2)
-        switch_row.addStretch(1)
-        switch_row.addWidget(self.arch_switch)
-        switch_row.addStretch(1)
-        card_layout.addLayout(switch_row)
+        card_layout.addLayout(cards.centred(self.arch_switch))
 
-        # One page per architecture, with the same captions on both so that
-        # flipping the switch swaps the contents of two sub-cards instead of
-        # rebuilding the panel.
+        # One page per architecture, with the same captions on both so a flip
+        # swaps two sub-cards' contents instead of rebuilding the panel.
         #
-        # The pages are not padded to a common height any more. A stacked
-        # layout wants to be as tall as its tallest page, and the difference
-        # used to be shared out among the sub-cards as blank room inside them,
-        # which left the PI page holding two boxes with a hole under each. The
-        # stack is given an explicit height instead -- the current page's own --
-        # and _animate_architecture_swap runs it between the two on a flip.
+        # The pages are not padded to a common height: a stacked layout wants
+        # to be as tall as its tallest page, and sharing that difference out
+        # among the sub-cards leaves the shorter page holding a hole under each
+        # box. The stack is given the current page's own height instead, and
+        # _animate_architecture_swap runs it between the two on a flip.
         self.arch_pages = QStackedWidget(card)
         self._arch_flags = []
         self._arch_groups = []
@@ -906,19 +763,11 @@ class MainWindow(QMainWindow):
         self.right_column_layout.addWidget(card)
         self.right_column_layout.addStretch(1)
 
-        # The board is only told what to do once the operator actually asks for
+        # The board is told what to do only once the operator asks for
         # something. Pushing this panel's defaults the moment a second copy of
-        # the interface connects would open both cascades on a board that is
-        # already running.
-        #
-        # This used to be re-sent once a second, forever, to paper over the
-        # fact that a board reset silently returned the configuration to zero
-        # while the panel still showed whatever was last ticked. That was 3600
-        # unchecked six-byte writes an hour down a link with no integrity
-        # checking, and a single bit flip in the leading byte was enough to
-        # stop the telemetry or drive a reference to zero. The configuration is
-        # now read back instead, so the gap it covered is closed by knowing
-        # rather than by repeating.
+        # the interface connects would open both cascades on a running board.
+        # Nothing is re-sent on a timer either: the configuration is read back,
+        # so a board that reset is noticed rather than written over.
         self._board_config = None      # last word the board confirmed
         # PWM switch positions, or None while no board has ever answered. None
         # is not the same as zero: zero means both stages are open, None means
@@ -928,16 +777,10 @@ class MainWindow(QMainWindow):
         # What the board confirmed each gain register holds, by register. Empty
         # until it answers, like _board_config.
         self._board_gains = {}
-        # Which gain set the boxes are meant to be holding, tracked so that a
-        # change of the decoupling switch can be told apart from any other
-        # click in the panel. False is the board's power-up state.
         # What each gain box was last *shown*, after the box rounded it to the
-        # decimals it displays. A register holds 1/4096 steps and the box shows
-        # three decimals, so the two do not round-trip: 8100 counts displays as
-        # 1.978, and reading 1.978 back gives 8102. Comparing against what was
-        # displayed rather than against the register is what stops merely
-        # tabbing through a box from walking the gain a couple of counts every
-        # time.
+        # decimals it displays. Comparing against that rather than against the
+        # register is what stops merely tabbing through a box from walking the
+        # gain by a count.
         self._gain_shown = {}
         self._worker_error = None      # why the last capture stopped, if it failed
 
@@ -947,12 +790,10 @@ class MainWindow(QMainWindow):
         Every measurement here is taken once the stylesheet is up, because the
         padding it depends on comes from the QSS.
 
-        Nothing is padded to a common size any more. The sub-cards are as tall
-        as the rows they hold, the stack is as tall as the page on show, and
-        the super-twisting block is as tall as it needs to be or is not there
-        at all. What the flip used to hide by making everything the same size,
-        it now shows: :meth:`_animate_architecture_swap` runs the two heights
-        from what they are to what they become.
+        Nothing is padded to a common size: each sub-card is as tall as its
+        rows, the stack as tall as the page on show, and the super-twisting
+        block as tall as it needs to be or absent.
+        :meth:`_animate_architecture_swap` runs the two heights on a flip.
         """
         self._pin_arch_page_height()
         if not self._stc_selected():
@@ -973,16 +814,14 @@ class MainWindow(QMainWindow):
     def _reserve_control_growth(self):
         """Keep the room the control panel's tallest state will need.
 
-        The panel is not the same height on both architectures any more -- that
-        is the point of the flip -- and a column that grew by the height of the
-        super-twisting block would otherwise be asking the window to grow with
-        it, or be clipped by a window that would not.
+        The panel is not the same height on both architectures, so a column
+        that grew by the height of the super-twisting block would ask the
+        window to grow with it, or be clipped by a window that would not.
 
-        So the column is given a floor that already includes the growth. The
-        card still sits at its own height at the top of it; what is reserved is
-        empty space underneath, which is invisible until the block unfolds into
-        it. The window then opens tall enough for either architecture and never
-        resizes when the knob moves.
+        The column is given a floor that already includes the growth: empty
+        space under the card, invisible until the block unfolds into it. The
+        window then opens tall enough for either architecture and never resizes
+        when the knob moves.
         """
         tallest = max(self._page_height(page)
                       for page in range(self.arch_pages.count()))
@@ -1051,18 +890,13 @@ class MainWindow(QMainWindow):
         cascade in the firmware's own notation, so a switch can be traced back
         to the loop it opens without opening the tooltip.
         """
-        group = QFrame(parent)
-        group.setProperty("subcard", True)
-        group.setFrameShape(QFrame.Shape.StyledPanel)
-        group_layout = QVBoxLayout(group)
-        group_layout.setContentsMargins(10, 7, 10, 8)
-        group_layout.setSpacing(2)
+        group, group_layout = cards.subcard(parent, margins=(10, 7, 10, 8),
+                                           spacing=2)
 
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 2)
         head.setSpacing(10)
-        title = QLabel(caption.upper(), group)
-        title.setProperty("role", "caption")
+        title = cards.caption(group, caption.upper())
         title.setEnabled(False)
         self._control_captions.append(title)
         head.addWidget(title)
@@ -1114,22 +948,18 @@ class MainWindow(QMainWindow):
     def _new_stc_shutter(self, parent, top_margin=0):
         """One collapsible piece of the shared sub-card. Returns its body.
 
-        Two nested frames, and the split is what makes the reveal read as a
-        reveal:
+        Two nested frames, and the split is what makes the reveal read as one:
 
-          the shutter  its height is what gets animated, and a child is clipped
-                       to its parent, so this is what turns a height into how
-                       much of the piece is on screen.
+          the shutter  its height is animated, and a child is clipped to its
+                       parent, so the height becomes how much is on screen.
           the body     the contents, pinned to their natural height. Left to
                        the layout they would be *squeezed* into whatever the
-                       shutter currently is -- at half travel the button became
-                       a two-pixel line -- which looks like the panel being
+                       shutter currently is, which looks like the panel being
                        crushed rather than a drawer opening.
 
-        Registered in ``_stc_shutters``, which is what the architecture flip
-        animates: the pieces sit at opposite ends of the sub-card with a row
-        that outlives the architecture between them, so there is more than one
-        of them and they have to open together.
+        Registered in ``_stc_shutters``, which the architecture flip animates:
+        the pieces sit at opposite ends of the sub-card with a row that
+        outlives the architecture between them, so they have to open together.
         """
         # QFrames, not bare QWidgets: the stylesheet paints every plain QWidget
         # with the window colour and leaves only frames transparent, so a
@@ -1161,14 +991,10 @@ class MainWindow(QMainWindow):
     def _build_stc_gains(self, parent, layout):
         """The gains, boxed, at the foot of the shared sub-card.
 
-        A box rather than a caption alone. The four fields are the only numbers
-        in a card of switches, and the caption naming them would otherwise
-        carry the same weight as the card's own heading -- so the thing that
-        says they are a group is an outline, and the heading stays the heading.
-
-        The margin above it is the air the outline needs: butted against the
-        last checkbox at the layout's own two pixels, the two borders read as
-        one crowded rule.
+        An outline rather than a caption alone: these are the only numbers in a
+        card of switches, and a caption naming them would carry the same weight
+        as the card's own heading. The margin above it is what keeps the
+        outline from reading as one crowded rule with the last checkbox.
         """
         shutter, body_layout, body = self._new_stc_shutter(parent, top_margin=6)
 
@@ -1198,24 +1024,16 @@ class MainWindow(QMainWindow):
         return heights
 
     def _build_gain_controls(self, parent, layout):
-        """The four super-twisting gains, and the button that fills them in.
+        """The four super-twisting gains, and the LOAD button that writes them.
 
-        They live in the same card as the decoupling switch rather than in each
-        converter's own, because which set of numbers is right is decided by
-        that switch, and a tuning split across two cards would hide that.
+        In the same card as the decoupling switch rather than in each
+        converter's own, because that switch decides which set of numbers is
+        right and a tuning split across two cards would hide it.
 
-        Written on editingFinished rather than behind a button of their own:
-        four values would mean four buttons or one that writes all four, and
-        the board echoes what it stored, so the box shows the truth either way.
-
-        Laid out as four labelled fields in two rows, which is the same shape
-        the Export settings card two columns over uses. A label sits against
-        the box it names, so nothing has to be read off a header a row away,
-        and the pairing the law actually cares about -- lambda with alpha on
-        one converter -- is a row rather than a diagonal.
+        Four labelled fields in two rows, so the pairing the law cares about --
+        lambda with alpha on one converter -- is a row rather than a diagonal.
         """
-        title = QLabel("GAINS", parent)
-        title.setProperty("role", "caption")
+        title = cards.caption(parent, "GAINS")
         title.setEnabled(False)
         self._control_captions.append(title)
         layout.addWidget(title)
@@ -1244,12 +1062,11 @@ class MainWindow(QMainWindow):
 
             box = QDoubleSpinBox(parent)
             box.setObjectName(attr)
-            # Cuatro decimales y no tres, para que apretar LOAD sin haber
-            # tocado nada no pueda cambiar una ganancia. El registro es Q20.12
-            # y su paso es 1/4096 = 0.000244: con tres decimales una palabra
-            # como 0x1FA4 (1.97754) se muestra 1.978 y se devolveria como
-            # 0x1FA6, o sea que el boton caminaria la sintonia un par de
-            # cuentas cada vez que se lo aprieta.
+            # Four decimals, not three, so that pressing LOAD without having
+            # touched anything cannot change a gain. The register is Q20.12
+            # and steps by 1/4096 = 0.000244: at three decimals 0x1FA4
+            # (1.97754) shows as 1.978 and goes back as 0x1FA6, so the button
+            # would walk the tuning a couple of counts every press.
             box.setDecimals(4)
             box.setRange(0.0, _GAIN_MAX)
             box.setSingleStep(0.1)
@@ -1257,10 +1074,9 @@ class MainWindow(QMainWindow):
             self._gain_tooltips[register] = _GAIN_TOOLTIP % (label, converter)
             box.setToolTip(self._gain_tooltips[register])
             box.setEnabled(False)
-            # valueChanged y no editingFinished: aca ya no se escribe nada
-            # hasta que se apriete LOAD, asi que lo unico que hay que hacer es
-            # marcar que la caja tiene algo que la placa no tiene, y eso es
-            # cierto desde la primera tecla.
+            # valueChanged rather than editingFinished: nothing is written
+            # until LOAD, so all there is to do is mark that the box holds
+            # something the board does not -- true from the first keystroke.
             box.valueChanged.connect(
                 lambda _value, reg=register: self._mark_gain_pending(reg))
             grid.addWidget(box, row, column + 1)
@@ -1269,23 +1085,19 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(grid)
 
-        # "LOAD", igual que el boton de la tarjeta de referencias: escribe en
-        # la placa los numeros que tiene al lado.
-        #
-        # Antes hacia lo contrario -- llenaba las cajas con un juego
-        # recomendado y descartaba lo que hubiera escrito el operador -- y eso
-        # se leia como que las ganancias se reseteaban solas, porque para el
-        # modo sin desacoplar ese juego es ademas el de encendido de la placa.
-        # Los juegos recomendados siguen anotados en RECOMMENDED_GAINS, que es
-        # documentacion; la interfaz ya no los ofrece.
+        # LOAD, like the Reference card's button: it writes the numbers
+        # beside it to the board. The tuned sets stay documented in
+        # RECOMMENDED_GAINS; the interface does not offer to fill them in,
+        # because a button that overwrote what the operator typed would read
+        # as the gains resetting themselves.
         self.btn_gain_load = QPushButton("LOAD", parent)
         self.btn_gain_load.setToolTip(
             "Write the four gains above to the board.\nThe boxes stay "
             "marked until you do; afterwards they show what the board "
             "stored.")
         self.btn_gain_load.setEnabled(False)
-        # Por lambda y no conectado directo: clicked emite un bool y PyQt se lo
-        # pasaria al primer parametro opcional del slot.
+        # Through a lambda: clicked emits a bool, which PyQt would hand to the
+        # slot's first optional parameter.
         self.btn_gain_load.clicked.connect(lambda: self._load_gains())
         layout.addWidget(self.btn_gain_load)
 
@@ -1295,11 +1107,10 @@ class MainWindow(QMainWindow):
     def _compose_status_bar(self):
         """Fill the bottom strip: message, live readings, control-loop state.
 
-        The strip used to carry nothing but the last message. The two things an
-        operator otherwise has to go looking for -- what the board is measuring
-        right now, and which loops are closed -- are the two things that belong
-        somewhere always visible, so they live here rather than in a panel that
-        competes with the settings for space.
+        What the board is measuring and which loops are closed are the two
+        things an operator would otherwise go looking for, so they live
+        somewhere always visible rather than in a panel competing with the
+        settings for space.
         """
         # The message takes whatever room the readings leave, and is clipped
         # rather than pushing them off the end of a narrow window.
@@ -1321,7 +1132,7 @@ class MainWindow(QMainWindow):
             cell.setContentsMargins(0, 0, 0, 0)
             cell.setSpacing(5)
 
-            title = QLabel(_SIGNAL_LABELS.get(name, name), self.readout_strip)
+            title = QLabel(name, self.readout_strip)
             title.setProperty("role", "readoutName")
             value = QLabel("--", self.readout_strip)
             value.setProperty("role", "readoutValue")
@@ -1438,18 +1249,15 @@ class MainWindow(QMainWindow):
     def _compose_hint_panel(self):
         """One place where every tooltip in this window is read.
 
-        The tooltips here are not labels. Several are two paragraphs saying
-        what a bit does closed and what it does open, and a floating box that
-        follows the cursor is the wrong shape for that: it covers the control
-        it is describing, it is dismissed by the mouse moving to read it, and
-        it lands wherever the pointer happened to be. So they are all shown in
-        one fixed panel instead, low on the left, where a long one can be read
-        without hiding anything the operator is reaching for.
+        Several of these tooltips are two paragraphs saying what a bit does
+        closed and what it does open, and a box that follows the cursor is the
+        wrong shape for that: it covers the control it describes and is
+        dismissed by the mouse moving to read it. So they are all shown in one
+        fixed panel, low on the left.
 
-        It is a child of the central widget with its geometry set by hand
-        rather than an item in a layout: a panel that took part in the layout
-        would resize the whole window every time the mouse rested on a
-        checkbox.
+        A child of the central widget with its geometry set by hand rather than
+        an item in a layout, which would resize the whole window every time the
+        mouse rested on a checkbox.
         """
         self.hint_panel = QFrame(self.centralwidget)
         self.hint_panel.setObjectName("hint_panel")
@@ -1605,10 +1413,10 @@ class MainWindow(QMainWindow):
     def _update_control_chips(self, connected=None):
         """Show what the *board* reports, next to what the panel asked for.
 
-        The checkboxes are the request; these chips are the confirmation. They
-        used to read the checkboxes, which meant a chip was filled because
-        somebody ticked a box, not because anything reached the board -- a
-        write that was lost or refused left the strip confidently wrong.
+        The checkboxes are the request; these chips are the confirmation, and
+        they are painted from the board's reply rather than from the box. A
+        chip that followed the tick would be confidently wrong whenever a write
+        was lost or refused.
 
         Four states, and each says something the others do not:
 
@@ -1956,13 +1764,13 @@ class MainWindow(QMainWindow):
 
     def _set_control_config_enabled(self, enabled: bool):
         for box in self._control_checks.values():
-            styles.set_checkable_style(box, enabled)
+            box.setEnabled(enabled)
         for box in self._gain_boxes.values():
-            styles.set_checkable_style(box, enabled)
-        styles.set_button_style(self.btn_gain_load, enabled)
+            box.setEnabled(enabled)
+        self.btn_gain_load.setEnabled(enabled)
         for label in self._control_captions:
-            styles.set_label_style(label, enabled)
-        styles.set_label_style(self.label_control, enabled, is_title=True)
+            label.setEnabled(enabled)
+        self.label_control.setEnabled(enabled)
         # The architecture switch is not enabled by connecting: it also needs
         # the board to report that it contains the other architecture at all.
         # _apply_capabilities has the last word.
@@ -1976,19 +1784,13 @@ class MainWindow(QMainWindow):
         then the references those loops follow.
 
         The scroll area is what lets the window be smaller than the cards it
-        holds. Without it the window inherited the content's own minimum --
-        1715 x 820 px, measured -- and `_size_to_content` then clamped the size
-        to the screen and immediately lost the clamp to `minimumHeight()`. On a
-        1366 x 768 laptop panel that put the bottom 112 px of every column
-        under the edge of the screen, which is where the PLOT button lives: the
-        last widget of the tallest column. Nothing was wrong with the layout,
-        there was simply no way to reach the end of it.
+        holds. Without it the window inherits the content's own minimum --
+        1715 x 820 px, measured -- which on a 1366 x 768 laptop panel puts the
+        bottom of every column off the screen, PLOT included.
 
-        The columns still never wrap. A wrapping mode would stack a column the
-        window has no height for and clip the one beside it, which is the
-        problem this is fixing rather than a second way to solve it; scrolling
-        keeps the four-column reading and puts the part that does not fit one
-        gesture away instead of nowhere.
+        The columns never wrap. Wrapping would stack a column the window has no
+        height for and clip the one beside it; scrolling keeps the four-column
+        reading and puts what does not fit one gesture away.
         """
         holder = QWidget()
         holder.setObjectName("body_holder")
@@ -2035,14 +1837,12 @@ class MainWindow(QMainWindow):
     def _update_status_density(self):
         """Drop the live readings when the status bar runs out of room.
 
-        Five readings and the chips need around 800 px between them. Below
-        roughly 1100 px of window there is not enough left over for a message
-        anyone can read, and a status bar that cannot show its status is a
-        worse trade than one reading fewer.
+        Five readings and the chips need around 800 px between them, so below
+        roughly 1100 px of window there is nothing left for a readable message
+        -- and a status bar that cannot show its status is the worse trade.
 
-        A safety net rather than something the operator will see: four columns
-        of cards put the window's own minimum above this threshold, so it takes
-        a narrower body -- a card removed, a column merged -- to reach it.
+        A safety net: four columns of cards put the window's own minimum above
+        this, so it takes a narrower body to reach it.
         """
         mode = "wide" if self.width() >= 1100 else "compact"
         if mode == self._responsive_layout_mode:
@@ -2098,9 +1898,8 @@ class MainWindow(QMainWindow):
     def generate_plot(self):
         """Open a window showing the ticked signals.
 
-        Windows are never edited after creation: to change what one shows, close
-        it and generate another. That keeps the plots a plain reflection of the
-        checkboxes with no hidden per-window state.
+        Windows are never edited after creation: to change what one shows,
+        close it and generate another. No hidden per-window state.
         """
         names = self._checked_signals()
         if not names:
@@ -2154,8 +1953,8 @@ class MainWindow(QMainWindow):
     def _update_transport(self):
         """Make play/pause show what is actually running."""
         running = self._is_acquiring()
-        styles.set_button_style(self.btn_play, self._connected() and not running)
-        styles.set_button_style(self.btn_pause, running)
+        self.btn_play.setEnabled(self._connected() and not running)
+        self.btn_pause.setEnabled(running)
 
     def play(self):
         """Start, or resume after a pause, whichever mode is selected."""
@@ -2206,8 +2005,8 @@ class MainWindow(QMainWindow):
         if self._is_acquiring():
             self.stop_acquisition()      # leaving streaming: quiet the board
         self._paused = False
-        self.enable_trigger_signal.emit()
-        self.enable_lectura_signal.emit()
+        self.trigger_enable()
+        self.lectura_enable()
         self._on_export_selection_changed()
 
     def switch_to_streaming(self):
@@ -2219,8 +2018,8 @@ class MainWindow(QMainWindow):
         """
         if not self.radio_streaming.isChecked():
             return
-        self.disable_trigger_signal.emit()
-        self.enable_lectura_signal.emit()
+        self.trigger_disable()
+        self.lectura_enable()
         self._paused = False
         if self._connected():
             self.start_streaming(fresh=True)
@@ -2237,7 +2036,7 @@ class MainWindow(QMainWindow):
         self.combo_baudrates.setCurrentText(self.baudrates[-1])
 
         styles.set_status_text(self.label_status, "Ports refreshed", "info")
-        styles.set_button_style(self.btn_connect, True)
+        self.btn_connect.setEnabled(True)
 
     def connect_serial(self):
         selected = self.combo_ports.currentData()
@@ -2254,29 +2053,32 @@ class MainWindow(QMainWindow):
             else:
                 self.port = "/dev/" + selected if platform.system() == 'Linux' else selected
                 self.serial_object = HessSerialPort(self.port, self.baud, bytesize=8, stopbits=1, timeout=1.0)
-                settle_ms = 2000     # Arduino bootloader reset
+                # Inherited from an Arduino-era bootloader reset. Never
+                # re-measured against the DE10-Lite; it may be far longer than
+                # the FTDI adapter actually needs.
+                settle_ms = 2000
             styles.set_status_text(self.label_status, f"Connecting to: {self.port}...", "info")
 
             # Disable buttons during connection initialization
-            styles.set_button_style(self.btn_connect, False)
-            styles.set_button_style(self.btn_refresh_ports, False)
+            self.btn_connect.setEnabled(False)
+            self.btn_refresh_ports.setEnabled(False)
 
             QTimer.singleShot(settle_ms, self._on_serial_connected)
         except Exception as e:
             styles.set_status_text(self.label_status, f"Connection failed: {str(e)}", "error")
             print(f"Error opening serial port: {e}")
-            styles.set_button_style(self.btn_connect, True)
-            styles.set_button_style(self.btn_refresh_ports, True)
+            self.btn_connect.setEnabled(True)
+            self.btn_refresh_ports.setEnabled(True)
 
     def _on_serial_connected(self):
         if self.serial_object is None or not self.serial_object.is_open:
             styles.set_status_text(self.label_status, "Connection lost during initialization", "error")
-            styles.set_button_style(self.btn_connect, True)
-            styles.set_button_style(self.btn_refresh_ports, True)
+            self.btn_connect.setEnabled(True)
+            self.btn_refresh_ports.setEnabled(True)
             return
 
         styles.set_status_text(self.label_status, f"Connected to: {self.port}", "success")
-        self.enable_ref_signal.emit()
+        self.ref_enable()
 
         # Establish that there is something on the other end that understands
         # these frames, before believing anything else it says. If it does not
@@ -2286,8 +2088,8 @@ class MainWindow(QMainWindow):
             self._status_timer.stop()
             self._set_control_config_enabled(False)
             self._update_control_chips()
-            styles.set_button_style(self.btn_disconnect, True)
-            styles.set_button_style(self.btn_connect, False)
+            self.btn_disconnect.setEnabled(True)
+            self.btn_connect.setEnabled(False)
             return
 
         # Make the board hand over what it is already holding, so neither the
@@ -2311,9 +2113,9 @@ class MainWindow(QMainWindow):
         self._apply_capabilities()
         self._update_control_chips()
 
-        styles.set_button_style(self.btn_disconnect, True)
-        styles.set_button_style(self.btn_refresh_ports, False)
-        styles.set_button_style(self.btn_connect, False)
+        self.btn_disconnect.setEnabled(True)
+        self.btn_refresh_ports.setEnabled(False)
+        self.btn_connect.setEnabled(False)
 
         if self.radio_export.isChecked():
             self.switch_to_export()
@@ -2328,8 +2130,8 @@ class MainWindow(QMainWindow):
                 self.serial_object.close()
             except Exception:
                 pass
-        self.disable_ref_signal.emit()
-        self.disable_load_ref_signal.emit()
+        self.ref_disable()
+        self.ref_load_disable()
         self._board_refs.clear()
         # Nothing is known about any board any more, which is a different thing
         # from knowing a bit is clear -- the chips have a state for each.
@@ -2343,38 +2145,38 @@ class MainWindow(QMainWindow):
         self._set_control_config_enabled(False)
         styles.set_status_text(self.label_status, f"Disconnected from: {self.port}", "error")
 
-        styles.set_button_style(self.btn_connect, True)
-        styles.set_button_style(self.btn_refresh_ports, True)
-        styles.set_button_style(self.btn_disconnect, False)
+        self.btn_connect.setEnabled(True)
+        self.btn_refresh_ports.setEnabled(True)
+        self.btn_disconnect.setEnabled(False)
         self._update_transport()
 
     def lectura_enable(self):
-        styles.set_label_style(self.label_signals, True, is_title=True)
-        styles.set_label_style(self.label_signals_caption, True)
-        styles.set_button_style(self.btn_plot, True)
+        self.label_signals.setEnabled(True)
+        self.label_signals_caption.setEnabled(True)
+        self.btn_plot.setEnabled(True)
         for box in self.stream_checks.values():
-            styles.set_checkable_style(box, True)
+            box.setEnabled(True)
         self._update_transport()
 
     def lectura_disable(self):
-        styles.set_label_style(self.label_signals, False, is_title=True)
-        styles.set_label_style(self.label_signals_caption, False)
-        styles.set_button_style(self.btn_plot, False)
-        styles.set_button_style(self.btn_play, False)
-        styles.set_button_style(self.btn_pause, False)
+        self.label_signals.setEnabled(False)
+        self.label_signals_caption.setEnabled(False)
+        self.btn_plot.setEnabled(False)
+        self.btn_play.setEnabled(False)
+        self.btn_pause.setEnabled(False)
         for box in self.stream_checks.values():
-            styles.set_checkable_style(box, False)
+            box.setEnabled(False)
 
     def trigger_enable(self):
-        styles.set_label_style(self.label_export_settings, True, is_title=True)
-        styles.set_label_style(self.label_duration, True)
-        styles.set_label_style(self.label_trigger_edge, True)
-        styles.set_label_style(self.label_rate, True)
-        styles.set_label_style(self.label_rate_value, True)
-        styles.set_checkable_style(self.spin_export_duration, True)
-        styles.set_checkable_style(self.combo_trigger_edge, True)
+        self.label_export_settings.setEnabled(True)
+        self.label_duration.setEnabled(True)
+        self.label_trigger_edge.setEnabled(True)
+        self.label_rate.setEnabled(True)
+        self.label_rate_value.setEnabled(True)
+        self.spin_export_duration.setEnabled(True)
+        self.combo_trigger_edge.setEnabled(True)
         for box in self.export_checks.values():
-            styles.set_checkable_style(box, True)
+            box.setEnabled(True)
         self._update_trigger_controls()
 
     def trigger_disable(self):
@@ -2382,21 +2184,21 @@ class MainWindow(QMainWindow):
                       self.label_trigger_level, self.label_trigger_channel,
                       self.label_trigger_edge, self.label_rate,
                       self.label_rate_value):
-            styles.set_label_style(label, False, is_title=label is self.label_export_settings)
+            label.setEnabled(False)
         for widget in (self.spin_export_duration, self.spin_trigger_level,
                        self.combo_trigger_channel, self.combo_trigger_edge):
-            styles.set_checkable_style(widget, False)
+            widget.setEnabled(False)
         for box in self.export_checks.values():
-            styles.set_checkable_style(box, False)
+            box.setEnabled(False)
 
     def _update_trigger_controls(self):
         """Enable channel/level only when a threshold edge is selected."""
         active = (self.combo_trigger_edge.isEnabled() and
                   self.combo_trigger_edge.currentData() is not None)
-        styles.set_label_style(self.label_trigger_level, active)
-        styles.set_label_style(self.label_trigger_channel, active)
-        styles.set_checkable_style(self.spin_trigger_level, active)
-        styles.set_checkable_style(self.combo_trigger_channel, active)
+        self.label_trigger_level.setEnabled(active)
+        self.label_trigger_channel.setEnabled(active)
+        self.spin_trigger_level.setEnabled(active)
+        self.combo_trigger_channel.setEnabled(active)
 
     def _channel_span(self, channel) -> tuple:
         """The calibrated span of one channel, from the ADC's two endpoints.
@@ -2429,7 +2231,7 @@ class MainWindow(QMainWindow):
         self.combo_trigger_channel.blockSignals(True)
         self.combo_trigger_channel.clear()
         for name in keep:
-            self.combo_trigger_channel.addItem(_SIGNAL_LABELS.get(name, name), name)
+            self.combo_trigger_channel.addItem(name, name)
         if previous in keep:
             self.combo_trigger_channel.setCurrentIndex(keep.index(previous))
         self.combo_trigger_channel.blockSignals(False)
@@ -2480,22 +2282,22 @@ class MainWindow(QMainWindow):
         self.spinbox_ref_value.setSuffix(f" {_unit_of(channel)}")
 
     def mode_enable(self):
-        styles.set_label_style(self.label_mode, True, is_title=True)
-        styles.set_checkable_style(self.radio_export, True)
-        styles.set_checkable_style(self.radio_streaming, True)
+        self.label_mode.setEnabled(True)
+        self.radio_export.setEnabled(True)
+        self.radio_streaming.setEnabled(True)
 
     def mode_disable(self):
-        styles.set_label_style(self.label_mode, False, is_title=True)
-        styles.set_checkable_style(self.radio_export, False)
-        styles.set_checkable_style(self.radio_streaming, False)
+        self.label_mode.setEnabled(False)
+        self.radio_export.setEnabled(False)
+        self.radio_streaming.setEnabled(False)
 
     def _set_reference_enabled(self, enabled: bool):
-        styles.set_label_style(self.label_reference, enabled, is_title=True)
-        styles.set_label_style(self.label_ref_channel, enabled)
-        styles.set_label_style(self.label_ref_value, enabled)
+        self.label_reference.setEnabled(enabled)
+        self.label_ref_channel.setEnabled(enabled)
+        self.label_ref_value.setEnabled(enabled)
         for radio in (self.radio_ref_isc, self.radio_ref_ibat,
                       self.radio_ref_vbus, self.radio_ref_vsc):
-            styles.set_checkable_style(radio, enabled)
+            radio.setEnabled(enabled)
 
     def ref_enable(self):
         self._set_reference_enabled(True)
@@ -2504,12 +2306,12 @@ class MainWindow(QMainWindow):
         self._set_reference_enabled(False)
 
     def ref_load_enable(self):
-        styles.set_checkable_style(self.spinbox_ref_value, True)
-        styles.set_button_style(self.btn_load_ref, True)
+        self.spinbox_ref_value.setEnabled(True)
+        self.btn_load_ref.setEnabled(True)
 
     def ref_load_disable(self):
-        styles.set_checkable_style(self.spinbox_ref_value, False)
-        styles.set_button_style(self.btn_load_ref, False)
+        self.spinbox_ref_value.setEnabled(False)
+        self.btn_load_ref.setEnabled(False)
 
     def load_reference(self):
         if self.serial_object is None or not self.serial_object.is_open:
@@ -2523,9 +2325,9 @@ class MainWindow(QMainWindow):
 
         wanted = to_fixed(self.spinbox_ref_value.value())
 
-        # Toda la trama sale en UNA escritura. Repartirla en transacciones USB
-        # distintas mete la latencia del adaptador entre medio (1 a 16 ms) y el
-        # decodificador de la placa abandona la trama a los 100 ms.
+        # The whole frame goes out in ONE write. Split across USB
+        # transactions the adapter inserts 1-16 ms between them, and the
+        # board's decoder abandons an unfinished frame after 100 ms.
         response = self._register(Op.WRITE, register, wanted & 0xFFFFFFFF)
 
         if response is None:
@@ -2570,16 +2372,12 @@ class MainWindow(QMainWindow):
     def sync_board_references(self):
         """Read the four references the board is holding, right after connect.
 
-        This used to be the REFRESH button: one channel at a time, whenever
-        the operator remembered to press it, so the value box could sit on a
-        number the board had never confirmed. Asking once at connect covers
-        every channel before any of them can be shown.
+        Asked once at connect rather than on demand, so the value box can never
+        sit on a number the board has not confirmed.
 
-        One transaction per register, each with its own deadline. They used to
-        go out together and be collected under a single one, which was faster
-        when nothing answered -- but a reply now carries the address it belongs
-        to, so there is nothing to be gained by having several in flight and a
-        good deal of ambiguity to be avoided.
+        One transaction per register, each with its own deadline. A reply
+        carries the address it belongs to, so nothing is gained by having
+        several in flight and there is ambiguity to be avoided.
         """
         self._board_refs.clear()
         if not self._connected():
@@ -2612,14 +2410,13 @@ class MainWindow(QMainWindow):
 
         What matters is not the value but that a reply comes back OK: it means
         the board found the sync byte, checked the CRC and answered the address
-        asked for, which no older bitstream does by accident. There used to be
-        a dedicated identification register for this; it held a build number
-        set by hand that nobody kept current, and a stale number misleads worse
-        than a missing register informs.
+        asked for, which no older bitstream does by accident. There is no
+        identification register to ask instead -- a build number set by hand
+        misleads worse than a missing one informs.
 
-        The status word does the job and is needed anyway, so the greeting and
-        the first read of the switch positions are one transaction rather than
-        two -- and the full timeout applies here, unlike the polling read.
+        The status word is needed anyway, so the greeting and the first read of
+        the switch positions are one transaction. The full timeout applies
+        here, unlike the polling read.
         """
         self._board_status = None
         if not self._connected():
@@ -2757,24 +2554,18 @@ class MainWindow(QMainWindow):
     def _suspend_status_poll(self):
         """Take the interlock poll off the wire for the length of an export.
 
-        Every poll is a register read, and a reply outranks telemetry in the
-        packer: twelve bytes is about 130 us on the wire while the fastest
-        sampling period is 80 us, so one poll reliably costs a row -- more when
-        the adaptive law adds four live-gain reads on top. An export is being
-        written to a file and the row it loses is a hole in it, so the poll
-        stops rather than pays.
+        A reply outranks telemetry in the packer: twelve bytes is about 130 us
+        against a sampling period as short as 80 us, so one poll reliably costs
+        a row -- more when the adaptive law adds four live-gain reads. An
+        export writes that row to a file, so the poll stops rather than pays.
 
         The switch positions then go *unknown* rather than stale, which is the
         safe direction: :meth:`_stages_live` reads unknown as live, so the
-        controls that step the duty cycle lock themselves for the duration
-        instead of acting on an answer from before the capture started.
-        Reconfiguring the controller in the middle of a recording is not
-        something to offer anyway.
+        controls that step the duty cycle lock for the duration instead of
+        acting on an answer from before the capture started.
 
-        Streaming is the other case and does not come here. It writes nothing,
-        so it keeps polling at :data:`STATUS_POLL_STREAM_MS` and keeps the
-        panel usable -- watching a change take effect on the live plots is what
-        the mode is for.
+        Streaming does not come here. It writes nothing, so it keeps polling at
+        :data:`STATUS_POLL_STREAM_MS` and keeps the panel usable.
         """
         self._status_timer.stop()
         self._board_status = None
@@ -2867,32 +2658,28 @@ class MainWindow(QMainWindow):
     def _apply_capabilities(self):
         """Grey out what the firmware does not contain, and what is unsafe now.
 
-        Two different reasons, both ending in a disabled control, so they share
-        a method: what the bitstream lacks, and what must not change while the
-        converters are switching.
+        Two reasons, both ending in a disabled control, so they share a method.
 
-        The first is a constant and not a question put to the board. An
-        operator can tick a law that no instantiated module reads, and the
-        board acknowledges the write exactly as if it had worked -- the bit
-        reaches logic that was never elaborated. There is nothing to ask, so
-        :data:`ADAPTIVE_LAW_BUILT` follows the firmware by hand, and the
-        architecture selector is offered on the same assumption.
+        What the bitstream lacks is a constant, not a question put to the
+        board: a bit for a module that was never elaborated is acknowledged
+        exactly as if it had worked, so :data:`ADAPTIVE_LAW_BUILT` follows the
+        firmware by hand and the architecture selector is offered on the same
+        assumption.
 
-        The second is the interlock, and it is the opposite: the answer is only
-        ever the board's. The PWM enables are physical switches, so :meth:`
-        _poll_board_status` keeps asking, and the architecture selector and the
-        surface bits in :data:`_LIVE_LOCKED` are dead whenever a stage is live.
-        Those controls step the duty cycle when they change -- an integrator
-        released from zero, a surface that jumps in value -- and doing that to
-        an energised converter is how a bench gets damaged.
+        The interlock is the opposite -- only the board can answer it. The PWM
+        enables are physical switches, so :meth:`_poll_board_status` keeps
+        asking, and the architecture selector and the bits in
+        :data:`_LIVE_LOCKED` are dead whenever a stage is live. Changing one
+        steps the duty cycle, and doing that to an energised converter is how a
+        bench gets damaged.
 
-        Nothing on the board enforces this. That is deliberate: a board that
-        refused writes according to its own switches would be one more way to
-        strand hardware in a state it cannot be talked out of, and it has to
-        stay operable from a plain terminal.
+        Nothing on the board enforces this, on purpose: a board that refused
+        writes according to its own switches would be one more way to strand
+        hardware in a state it cannot be talked out of, and it has to stay
+        operable from a plain terminal.
 
-        Runs after :meth:`_set_control_config_enabled`, which enables the whole
-        panel; this has the last word on the controls it owns.
+        Runs after :meth:`_set_control_config_enabled`, and has the last word
+        on the controls it owns.
         """
         connected = self._connected()
         live = self._stages_live()
@@ -2910,8 +2697,7 @@ class MainWindow(QMainWindow):
             # one worth naming: an operator who has not selected the surfaces
             # yet is not waiting on a switch they need to open.
             needs_surfaces = not self._decoupling_allowed()
-            styles.set_checkable_style(
-                box, connected and not live and not needs_surfaces)
+            box.setEnabled(connected and not live and not needs_surfaces)
             if needs_surfaces and connected:
                 box.setToolTip(
                     "Select the cross-coupled surface on both converters "
@@ -2922,7 +2708,7 @@ class MainWindow(QMainWindow):
 
         for flag in _LIVE_ONE_WAY:
             box = self._control_checks[flag]
-            styles.set_checkable_style(box, self._cross_enabled(flag))
+            box.setEnabled(self._cross_enabled(flag))
             if not connected:
                 box.setToolTip(self._control_tooltips[flag])
             elif flag == ControlFlag.CROSS_SURFACE_BAT \
@@ -2950,9 +2736,8 @@ class MainWindow(QMainWindow):
         needs_decoupling = not self._adaptive_allowed()
         for flag in (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT):
             box = self._control_checks[flag]
-            styles.set_checkable_style(
-                box, connected and ADAPTIVE_LAW_BUILT and not live
-                and not needs_decoupling)
+            box.setEnabled(connected and ADAPTIVE_LAW_BUILT and not live
+                           and not needs_decoupling)
             if not ADAPTIVE_LAW_BUILT:
                 box.setToolTip(
                     "This firmware has no adaptive_law: the gains stay at the "
@@ -2983,7 +2768,7 @@ class MainWindow(QMainWindow):
             adapting = (self._connected()
                         and self._control_checks[flag].isChecked())
             box.setReadOnly(adapting)
-            styles.set_checkable_style(box, self._connected() and not adapting)
+            box.setEnabled(self._connected() and not adapting)
             if adapting:
                 box.setToolTip(
                     "The adaptive law is driving this gain. Read-only: the "
@@ -3020,11 +2805,11 @@ class MainWindow(QMainWindow):
     def _on_stream_selection_changed(self):
         """A live selection change restarts the stream on the new signals.
 
-        The board is sending a fixed set of chunks and cannot be reconfigured
-        without stopping, so the honest thing is to stop and start again --
-        which takes a few milliseconds and is invisible next to a plot updating
-        at 50 Hz. Doing anything else would leave the plots labelled with
-        signals the board is no longer sending.
+        The board holds one selection for a whole capture and cannot be
+        reconfigured without stopping, so the honest thing is to stop and start
+        again -- a few milliseconds, invisible next to a plot updating at
+        50 Hz. Anything else leaves the plots labelled with signals that are
+        not on the wire.
         """
         if self.streaming_worker_running() and not self._paused:
             self.stop_acquisition()
@@ -3100,24 +2885,22 @@ class MainWindow(QMainWindow):
 
         The board refuses the change anyway -- register 0x02 answers BUSY once
         telemetry starts -- but a box that ticks and does nothing is worse than
-        one that cannot be ticked. Stopping is the way to reconfigure, and the
-        controls should say so rather than accept a click and ignore it.
+        one that cannot be ticked.
 
-        The Streaming card is deliberately left alone: changing what you are
-        watching restarts the stream, which costs a few milliseconds and no
-        data, because nothing is being written.
+        The Streaming card is left alone: changing what you are watching
+        restarts the stream, which costs a few milliseconds and no data.
         """
         held = ("Stop the export before changing what it records: the board "
                 "holds one selection for the whole capture.")
         for name, box in self.export_checks.items():
-            styles.set_checkable_style(box, not locked)
+            box.setEnabled(not locked)
             box.setToolTip(held if locked
                            else self._signal_tooltip(telemetry.BY_NAME[name]))
 
         # The pill stays live: scrolling to another group is only looking.
         for widget in (self.spin_export_duration, self.combo_trigger_edge,
                        self.combo_trigger_channel, self.spin_trigger_level):
-            styles.set_checkable_style(widget, not locked)
+            widget.setEnabled(not locked)
 
     def start_export_acquisition(self):
         if not self._connected() or self._is_acquiring():
@@ -3159,7 +2942,7 @@ class MainWindow(QMainWindow):
         self._update_transport()
 
     def export_acquisition_finished(self, filename):
-        self.enable_lectura_signal.emit()
+        self.lectura_enable()
         self._resume_status_poll()
         self._lock_export_selection(False)
         self._update_trigger_controls()
@@ -3172,11 +2955,9 @@ class MainWindow(QMainWindow):
     def start_streaming(self, fresh=True):
         """Stream the ticked signals.
 
-        Exactly what is ticked, no more. The board used to send all five
-        channels regardless and the checkboxes only chose what to *plot*, which
-        was affordable when telemetry was five ADC counts. It is not any more:
-        the six controller quantities are 32 bits each, and sending unwanted
-        ones would cost sampling rate on the ones that are wanted.
+        Exactly what is ticked, no more: the six controller quantities are 32
+        bits each, so sending unwanted ones costs sampling rate on the ones
+        that are wanted.
 
         The price is that a plot window can only show signals in the running
         selection; :meth:`generate_plot` says so when it cannot.
@@ -3221,7 +3002,7 @@ class MainWindow(QMainWindow):
         styles.set_status_text(self.label_status, "Streaming", "success")
 
     def streaming_finished(self):
-        self.enable_lectura_signal.emit()
+        self.lectura_enable()
         # Cleared first: it is what _poll_interval reads, and this is the
         # moment the stream stops paying for its own slower cadence.
         self.stream_started = False
@@ -3233,10 +3014,9 @@ class MainWindow(QMainWindow):
         self._finish_status("Paused" if self._paused else "Streaming stopped")
 
     def handle_worker_status(self, msg, msg_type):
-        # An error is remembered as well as shown. A worker that fails emits
-        # its reason and then finishes, and the finish handler used to write
-        # "Streaming stopped" straight over it -- which is the one case where
-        # the message was the only way to learn the board had refused.
+        # Remembered as well as shown: a worker that fails emits its reason
+        # and then finishes, and the finish handler would otherwise write
+        # "Streaming stopped" straight over the only account of why.
         if msg_type == "error":
             self._worker_error = msg
         styles.set_status_text(self.label_status, msg, msg_type)
@@ -3280,5 +3060,5 @@ class MainWindow(QMainWindow):
 
         # The checkboxes are deliberately left as they are. They choose what to
         # plot, not what to acquire, so a pause must not wipe the selection.
-        self.enable_lectura_signal.emit()
+        self.lectura_enable()
         self._update_transport()

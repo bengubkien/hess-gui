@@ -25,11 +25,6 @@ def unit_label(signal_names) -> str:
     if len(units) == 1:
         unit = units.pop()
         return {"A": "Current (A)", "V": "Voltage (V)"}.get(unit, "Value")
-    if signal_names:
-        if all("current" in n.lower() for n in signal_names):
-            return "Current (A)"
-        if all("voltage" in n.lower() for n in signal_names):
-            return "Voltage (V)"
     return "Signals"
 
 

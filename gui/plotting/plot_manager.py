@@ -8,13 +8,8 @@ class PlotManager(QObject):
 
     Acquisition workers know nothing about windows: they emit one sample per
     tick and this object routes it to every open window, each of which keeps
-    only the signals it subscribed to. Windows can therefore be opened, closed
-    or re-populated without touching the workers.
-
-    Splitting signals across windows is purely a host-side concern -- it has to
-    be, since the board's command set has no "both currents" combination (see
-    serial_protocol/commands.py). Getting currents and voltages apart means
-    streaming ALL and separating them here.
+    only the signals it subscribed to. Windows can be opened, closed or
+    re-populated without touching the workers.
 
     Windows are views onto a running stream, not the reason it runs: opening
     and closing them never disturbs the acquisition, which is started and
@@ -84,9 +79,8 @@ class PlotManager(QObject):
         """Start a fresh run: drop stale traces and restart the time axis.
 
         ``open_default`` opens a window showing everything when none are up. A
-        one-shot CSV capture wants that -- miss it and the data is gone -- while
-        streaming does not: it runs continuously, so a window generated later
-        fills in from the live stream just the same.
+        one-shot CSV capture wants that; streaming does not, since it runs
+        continuously and a window generated later fills in from the stream.
         """
         if open_default and not self._windows:
             self.new_window(signal_names)

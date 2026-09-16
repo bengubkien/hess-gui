@@ -7,17 +7,8 @@ and how it puts it on the wire. Its counterparts in the firmware are
 other by the named cases in ``tb_telemetry_planner.v`` and by the tests in
 ``tests/test_telemetry.py``, which assert the same divisors and chunk layouts.
 
-What replaced what
-------------------
-Telemetry used to be a fixed packet per combination of signals: KLV key 1 was
-i_sc alone, key 5 was the pair i_sc+v_bus, key 7 was "all five". Seven keys,
-seven ``case`` branches in the packer, and no way to ask for anything that was
-not already one of them.
-
-Now the interface writes a thirteen-bit selection mask to register 0x02 and the
-board packs whatever was asked for. Every one of the old fixed packets is
-reachable as a selection, so nothing was lost and the key space came back:
-telemetry now uses 0-3, the reply uses 4, and 5-15 are unused.
+The interface writes a thirteen-bit selection mask to register 0x02 and the
+board packs whatever was asked for.
 
 The wire format
 ---------------
@@ -57,11 +48,10 @@ from gui.serial_protocol.framing import FIXED_SCALE, GAIN_SCALE
 #: makes an older interface misread a newer board, or the reverse. Recorded in
 #: every export's metadata so a capture can be decoded years later.
 #:
-#: The board does not report a version. It deliberately has no such register --
-#: the one it used to have was set by hand, nobody kept it current, and a stale
-#: number misleads worse than a missing one informs. What identifies a capture
-#: is this constant plus the selection and divider that were in force, all of
-#: which the metadata carries.
+#: The board reports no version of its own -- a build number set by hand
+#: misleads worse than a missing one informs. What identifies a capture is this
+#: constant plus the selection and divider in force, all of which the metadata
+#: carries.
 PROTOCOL_VERSION = 2
 
 #: Control-loop frequency, in hertz. The PLL divides the 50 MHz board clock by
@@ -107,10 +97,9 @@ class Signal(NamedTuple):
 
     #: Identifier used on the wire table, in the mask, and as the CSV column.
     name: str
-    #: What the interface shows a human. The five measurements are named for
-    #: the thing they measure; the controller signals are named for the role
-    #: they play in the law, because "alpha_1" tells an operator nothing about
-    #: what moving it would do.
+    #: What the interface shows a human. The controller signals are named for
+    #: the role they play in the law, because "alpha_1" tells an operator
+    #: nothing about what moving it would do.
     label: str
     #: Which pill the checkbox lives under: HESS, STC or DC-DC.
     group: str
@@ -123,8 +112,8 @@ class Signal(NamedTuple):
     #: How the fixed point is scaled, for the export metadata. Free text
     #: because the three families genuinely differ.
     scale: str
-    #: Where the value comes from in the firmware, for anyone reading a capture
-    #: a year later and asking what exactly was measured.
+    #: Where the value comes from in the firmware, for anyone reading a
+    #: capture later and asking what exactly was measured.
     source: str
     decode: Callable[[int], float]
     encode: Callable[[float], int]
@@ -182,23 +171,20 @@ STC = "STC"
 DCDC = "DC-DC"
 
 
-#: Every signal, **in the order it travels on the wire**.
-#:
-#: This is not the order the interface shows them in and not the order of the
-#: CSV columns; see :data:`DISPLAY_ORDER` for that. It is chosen so that greedy
-#: packing wastes nothing.
+#: Every signal, **in the order it travels on the wire**. Not the order the
+#: interface shows them in, nor the CSV column order -- see
+#: :data:`DISPLAY_ORDER` -- but the one that makes greedy packing waste
+#: nothing.
 #:
 #: Why it looks shuffled: a packet holds five 16-bit words, the six controller
-#: quantities take two words each and the seven others take one. Grouped by
-#: family -- five one-word signals, then six two-word ones, then two one-word
-#: ones -- greedy packing leaves a one-word hole in three consecutive packets
-#: and a full selection needs five. Interleaving the narrow signals between the
-#: wide ones fills those holes and brings it to four, which is the arithmetic
-#: minimum (19 words at 5 per packet). Four packets is also what makes keys
-#: 0-3 sufficient.
+#: quantities take two each and the seven others one. Grouped by family, greedy
+#: packing leaves a one-word hole in three consecutive packets and a full
+#: selection needs five. Interleaving the narrow signals between the wide ones
+#: fills those holes and brings it to four -- the arithmetic minimum (19 words
+#: at 5 per packet), and what makes keys 0-3 sufficient.
 #:
-#: ``tb_telemetry_planner`` and :func:`test_no_selection_needs_a_fifth_chunk` both
-#: check that bound exhaustively, so this order cannot be changed casually.
+#: ``tb_telemetry_planner`` and :func:`test_no_selection_needs_a_fifth_chunk`
+#: both check that bound exhaustively, so this order cannot change casually.
 CANONICAL: Tuple[Signal, ...] = (
     Signal("s_1", "First sliding surface", STC, 2, True, "", "raw / 2**20",
            "control_subsystem g_stc.w_s2 (s_sc), sfix32_En20",
@@ -267,9 +253,8 @@ DISPLAY_ORDER: Dict[str, Tuple[str, ...]] = {
 GROUPS: Tuple[str, ...] = (HESS, STC, DCDC)
 
 #: Signals whose raw word is a 12-bit ADC count. A larger value means the
-#: reader lost alignment, which is the one sanity check the old per-key range
-#: test used to provide. It survives the move to chunks: the interface knows
-#: the mask, so it knows which words in a chunk are ADC counts.
+#: reader lost alignment. The interface knows the mask, so it knows which words
+#: in a chunk are ADC counts.
 ADC_SIGNALS = frozenset(
     s.name for s in CANONICAL if s.source.startswith("adc_channel"))
 
@@ -377,14 +362,14 @@ def divider(mask: int) -> int:
     Export button; the value the board reports in register 0x03 is the one that
     actually governs, and the workers check the two agree.
 
-    The budget: 921600 baud, 8N1, is about 92,600 bytes/s, and a packet costs
-    roughly one extra byte-time between packets while the packer notices the
-    transmitter went idle. Charging that as one unit per chunk and running at
-    about 65% of the line gives 31/8 loop cycles per unit.
+    The budget: 921600 baud, 8N1, is about 92,600 bytes/s, and each packet
+    costs roughly one extra byte-time while the packer notices the transmitter
+    went idle. Charging that as one unit per chunk and running at about 65% of
+    the line gives 31/8 loop cycles per unit.
 
-    The margin is not politeness. Without it a row's last packet would still be
-    going out when the next sample tick arrives; the board drops that row, and
-    the host's time axis -- which assumes consecutive rows -- silently shifts.
+    The margin is not politeness. Without it a row's last packet is still going
+    out when the next sample tick arrives; the board drops that row, and the
+    host's time axis -- which assumes consecutive rows -- silently shifts.
     """
     chunks = plan(mask)
     words = sum(c.words for c in chunks)
@@ -433,9 +418,7 @@ def unpack_chunk(chunk: Chunk, payload: bytes) -> Dict[str, int]:
 def raw_looks_valid(raw: Dict[str, int]) -> bool:
     """Whether the ADC counts in a row are inside the converter's 12 bits.
 
-    The only cheap check there is against a misframed row, and the reason the
-    old per-key range test is not missed: the mask says which words are ADC
-    counts, so the same guard applies without being tied to a packet key.
+    The only cheap check there is against a misframed row.
     """
     return all(raw[name] <= MAX_ADC_COUNT
                for name in raw if name in ADC_SIGNALS)
