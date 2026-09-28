@@ -1,5 +1,4 @@
 import os
-import platform
 
 from PyQt6 import uic
 from PyQt6.QtCore import (QEasingCurve, QEvent, QParallelAnimationGroup, QSize,
@@ -10,7 +9,7 @@ from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox,
                              QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
 from gui.serial_protocol.protocol import HessSerialPort
-from gui.serial_protocol.ports import available_ports
+from gui.serial_protocol.ports import available_ports, device_path
 from gui.serial_protocol.virtual_port import (VirtualHessPort, VIRTUAL_PORT_ID,
                                               VIRTUAL_PORT_LABEL)
 from gui.serial_protocol.commands import (STATUS_MASK,
@@ -2051,7 +2050,7 @@ class MainWindow(QMainWindow):
                 self.serial_object = VirtualHessPort()
                 settle_ms = 0        # nothing to reset, nothing to wait for
             else:
-                self.port = "/dev/" + selected if platform.system() == 'Linux' else selected
+                self.port = device_path(selected)
                 self.serial_object = HessSerialPort(self.port, self.baud, bytesize=8, stopbits=1, timeout=1.0)
                 # Inherited from an Arduino-era bootloader reset. Never
                 # re-measured against the DE10-Lite; it may be far longer than

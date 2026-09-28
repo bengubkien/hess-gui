@@ -49,6 +49,21 @@ def label_for(info: QSerialPortInfo) -> str:
     return name
 
 
+def device_path(port_name: str) -> str:
+    """What to hand to pyserial for a name taken from the port list.
+
+    Qt lists ports by bare name -- ``ttyUSB0``, ``COM3`` -- and on Windows the
+    bare name is what gets opened. On Linux it is not: pyserial takes the name
+    as a path, so a bare ``ttyUSB0`` is looked for in the working directory and
+    fails with "No such file or directory". Both cards open ports through here,
+    so the two cannot disagree about it again -- the load's card once did, and
+    worked on Windows while failing on every Linux machine.
+    """
+    if platform.system() == 'Linux' and not port_name.startswith('/'):
+        return '/dev/' + port_name
+    return port_name
+
+
 def real_ports() -> list:
     """``(label, port_name)`` for every device actually attached.
 

@@ -16,6 +16,7 @@ from serial import SerialException
 from gui.eload.commands import LoadMode
 from gui.eload.protocol import ElectronicLoad, LoadError
 from gui.eload.virtual_load import VIRTUAL_LOAD_ID, VirtualLoadPort
+from gui.serial_protocol.ports import device_path
 
 #: How often the card asks the load what it is measuring. Twice a second: fast
 #: enough to see a preset step land, slow enough that at 9600 baud the poll
@@ -87,7 +88,8 @@ class LoadController(QObject):
                 self.load = ElectronicLoad.attach(VirtualLoadPort(),
                                                   "Virtual load")
             else:
-                self.load = ElectronicLoad.open(port_name, baudrate)
+                self.load = ElectronicLoad.open(device_path(port_name),
+                                                baudrate)
         except (LoadError, SerialException, OSError, ValueError) as exc:
             self.load = None
             self.status.emit(f"Electronic load: {exc}", "error")

@@ -813,3 +813,34 @@ def test_a_fumbled_reading_blanks_one_cell_but_keeps_the_link():
     assert reading["power"] is None
     assert reading["voltage"] is not None
     assert reading["current"] is not None
+
+
+# ----------------------------------------------------------------------
+# opening a real port by the name the list shows
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize("system,listed,opened", [
+    ("Linux", "ttyUSB0", "/dev/ttyUSB0"),
+    ("Linux", "/dev/ttyUSB0", "/dev/ttyUSB0"),
+    ("Windows", "COM3", "COM3"),
+])
+def test_the_load_opens_the_device_path_not_the_bare_name(qtbot, monkeypatch,
+                                                          system, listed,
+                                                          opened):
+    """The list says ``ttyUSB0``; pyserial on Linux needs ``/dev/ttyUSB0``.
+
+    Handing it the bare name makes it look for a file called ttyUSB0 in the
+    working directory, which fails with "[Errno 2] could not open port". The
+    board's card always added the prefix and the load's did not, so the load
+    connected on Windows and on no Linux machine at all.
+    """
+    monkeypatch.setattr("gui.serial_protocol.ports.platform.system",
+                        lambda: system)
+    seen = []
+
+    def fake_open(path, baudrate, rating=IT8514B):
+        seen.append(path)
+        raise LoadError("stop here")
+
+    monkeypatch.setattr(ElectronicLoad, "open", staticmethod(fake_open))
+    LoadController().connect_to(listed, "9600")
+    assert seen == [opened]
