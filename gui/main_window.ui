@@ -260,7 +260,7 @@
         </layout>
        </widget>
       </item>
-      <!-- Acquisition column: mode, then the settings for whichever mode. -->
+      <!-- Acquisition column: mode, settings, then shared acquisition controls. -->
       <item row="0" column="1">
        <widget class="QWidget" name="center_column">
         <layout class="QVBoxLayout" name="verticalLayout_2">
@@ -588,74 +588,120 @@
              </spacer>
             </item>
             <item>
-             <layout class="QHBoxLayout" name="transport_layout">
-              <property name="spacing">
-               <number>6</number>
+             <widget class="QPushButton" name="btn_plot">
+              <property name="enabled">
+               <bool>false</bool>
               </property>
-              <item>
-               <widget class="QPushButton" name="btn_plot">
-                <property name="enabled">
-                 <bool>false</bool>
-                </property>
-                <property name="primary" stdset="0">
-                 <bool>true</bool>
-                </property>
-                <property name="cursor">
-                 <cursorShape>PointingHandCursor</cursorShape>
-                </property>
-                <property name="text">
-                 <string>PLOT</string>
-                </property>
-                <property name="toolTip">
-                 <string>Open a plot window showing the ticked signals</string>
-                </property>
-               </widget>
-              </item>
-              <item>
-               <widget class="QPushButton" name="btn_play">
-                <property name="enabled">
-                 <bool>false</bool>
-                </property>
-                <property name="cursor">
-                 <cursorShape>PointingHandCursor</cursorShape>
-                </property>
-                <property name="text">
-                 <string/>
-                </property>
-                <property name="toolTip">
-                 <string>Start / resume acquisition</string>
-                </property>
-                <property name="maximumSize">
-                 <size>
-                  <width>52</width>
-                  <height>16777215</height>
-                 </size>
-                </property>
-               </widget>
-              </item>
-              <item>
-               <widget class="QPushButton" name="btn_pause">
-                <property name="enabled">
-                 <bool>false</bool>
-                </property>
-                <property name="cursor">
-                 <cursorShape>PointingHandCursor</cursorShape>
-                </property>
-                <property name="text">
-                 <string/>
-                </property>
-                <property name="toolTip">
-                 <string>Pause: stop the board, keep the traces on screen</string>
-                </property>
-                <property name="maximumSize">
-                 <size>
-                  <width>52</width>
-                  <height>16777215</height>
-                 </size>
-                </property>
-               </widget>
-              </item>
-             </layout>
+              <property name="primary" stdset="0">
+               <bool>true</bool>
+              </property>
+              <property name="cursor">
+               <cursorShape>PointingHandCursor</cursorShape>
+              </property>
+              <property name="text">
+               <string>PLOT</string>
+              </property>
+              <property name="toolTip">
+               <string>Open a plot window showing the ticked signals</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </widget>
+         </item>
+         <item>
+          <widget class="QFrame" name="acquisition_controls">
+           <property name="card" stdset="0">
+            <bool>true</bool>
+           </property>
+           <property name="frameShape">
+            <enum>QFrame::StyledPanel</enum>
+           </property>
+           <layout class="QHBoxLayout" name="transport_layout">
+            <property name="leftMargin">
+             <number>12</number>
+            </property>
+            <property name="topMargin">
+             <number>10</number>
+            </property>
+            <property name="rightMargin">
+             <number>12</number>
+            </property>
+            <property name="bottomMargin">
+             <number>10</number>
+            </property>
+            <property name="spacing">
+             <number>6</number>
+            </property>
+            <item>
+             <widget class="QLabel" name="label_acquisition">
+              <property name="role" stdset="0">
+               <string>caption</string>
+              </property>
+              <property name="text">
+               <string>ACQUISITION</string>
+              </property>
+              <property name="toolTip">
+               <string>Play and pause apply to the mode selected above</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <spacer name="transport_spacer">
+              <property name="orientation">
+               <enum>Qt::Horizontal</enum>
+              </property>
+              <property name="sizeHint" stdset="0">
+               <size>
+                <width>20</width>
+                <height>20</height>
+               </size>
+              </property>
+             </spacer>
+            </item>
+            <item>
+             <widget class="QPushButton" name="btn_play">
+              <property name="enabled">
+               <bool>false</bool>
+              </property>
+              <property name="cursor">
+               <cursorShape>PointingHandCursor</cursorShape>
+              </property>
+              <property name="text">
+               <string/>
+              </property>
+              <property name="toolTip">
+               <string>Start / resume acquisition in the selected mode</string>
+              </property>
+              <property name="maximumSize">
+               <size>
+                <width>52</width>
+                <height>16777215</height>
+               </size>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="btn_pause">
+              <property name="enabled">
+               <bool>false</bool>
+              </property>
+              <property name="cursor">
+               <cursorShape>PointingHandCursor</cursorShape>
+              </property>
+              <property name="text">
+               <string/>
+              </property>
+              <property name="toolTip">
+               <string>Pause: stop the board, keep the traces on screen</string>
+              </property>
+              <property name="maximumSize">
+               <size>
+                <width>52</width>
+                <height>16777215</height>
+               </size>
+              </property>
+             </widget>
             </item>
            </layout>
           </widget>
