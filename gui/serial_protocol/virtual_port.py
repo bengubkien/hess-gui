@@ -26,7 +26,7 @@ from serial import Serial
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.commands import (RECOMMENDED_GAINS,
                                           STATUS_MASK, BoardStatus)
-from gui.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN,
+from gui.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN, PROTOCOL_VERSION,
                                          REFERENCE_REGISTERS, Op,
                                          Register, Status, from_fixed,
                                          parse_frame, response_packet,
@@ -243,6 +243,8 @@ class VirtualHessPort(HessSerialPort):
     def _apply(self, op, address, value):
         """Mirror of the firmware's dispatch. Returns (status, value stored)."""
         if op == Op.WRITE:
+            if address == Register.PROTOCOL:
+                return Status.READ_ONLY, PROTOCOL_VERSION
             if address == Register.STATUS:
                 # Read-only on the real board too: these are physical switches,
                 # and letting the host set them would let the interface unlock
@@ -283,6 +285,8 @@ class VirtualHessPort(HessSerialPort):
             return Status.BAD_ADDR, 0
 
         if op == Op.READ:
+            if address == Register.PROTOCOL:
+                return Status.OK, PROTOCOL_VERSION
             if address == Register.STATUS:
                 return Status.OK, int(self.pwm_enable) & STATUS_MASK
             if address in GAIN_REGISTERS:

@@ -46,11 +46,10 @@ def pump_responses(port, timeout=0.2):
 
 
 def test_normal_identity_and_initial_registers(virtual_port):
-    # The status register is what the interface greets a board with now: any
-    # read coming back OK is what says something on the other end understands
-    # these frames at all.
+    # The greeting checks both physical switch state and mapping version.
     hello = virtual_port.read_register(Register.STATUS)
     assert hello.ok
+    assert virtual_port.read_register(Register.PROTOCOL).value == 3
     assert virtual_port.read_register(Register.CONFIG).value == 0
 
     for name, register in {
@@ -101,10 +100,10 @@ def test_status_register_reports_the_pwm_switches(virtual_port):
     assert virtual_port.read_register(Register.STATUS).value == 0
 
     virtual_port.pwm_enable = BoardStatus.PWM_SC
-    assert virtual_port.read_register(Register.STATUS).value == 1
+    assert virtual_port.read_register(Register.STATUS).value == 2
 
     virtual_port.pwm_enable = BoardStatus.PWM_BAT
-    assert virtual_port.read_register(Register.STATUS).value == 2
+    assert virtual_port.read_register(Register.STATUS).value == 1
 
     virtual_port.pwm_enable = BoardStatus.PWM_SC | BoardStatus.PWM_BAT
     status = virtual_port.read_register(Register.STATUS)
@@ -249,7 +248,7 @@ def test_corrupted_command_has_no_ack_and_changes_no_state(virtual_port):
     [
         (Op.READ, 0x69, 0, Status.BAD_ADDR),
         (Op.WRITE, Register.STATUS, 9, Status.READ_ONLY),
-        (Op.READ, 0x71, 0, Status.BAD_ADDR),   # retired build identifier
+        (Op.WRITE, Register.PROTOCOL, 2, Status.READ_ONLY),
         (Op.WRITE, Register.STREAM, 8, Status.RANGE),
     ],
 )

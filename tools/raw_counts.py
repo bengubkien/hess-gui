@@ -19,6 +19,7 @@ import time
 from serial import SerialException
 from serial.tools import list_ports
 
+from gui.acquisition.session import verify_protocol
 from gui.acquisition.row_assembler import RowAssembler
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.framing import Op, Register
@@ -46,6 +47,7 @@ def _print_ports(stream=sys.stderr):
 
 def _start(sp, mask):
     """Stop, select, then start. The selection is frozen while telemetry runs."""
+    verify_protocol(sp)
     sp.reset_stream()
     sp.send_frame(Op.WRITE, Register.STREAM, 0)
     time.sleep(0.05)
@@ -125,7 +127,12 @@ def main():
                   "    sudo usermod -aG dialout $USER", file=sys.stderr)
         return 1
 
-    divider = _start(sp, mask)
+    try:
+        divider = _start(sp, mask)
+    except (IOError, SerialException) as exc:
+        sp.close()
+        print(str(exc), file=sys.stderr)
+        return 1
     try:
         rows, assembler = _capture(sp, mask, names, n)
     finally:

@@ -42,17 +42,12 @@ when a batch arrived says nothing about when its contents were measured.
 from typing import Callable, Dict, List, NamedTuple, Sequence, Tuple
 
 from gui import calibration
-from gui.serial_protocol.framing import FIXED_SCALE, GAIN_SCALE
+from gui.serial_protocol.framing import (FIXED_SCALE, GAIN_SCALE,
+                                         PROTOCOL_VERSION)
 
-#: Bumped whenever the wire format or the signal table changes in a way that
-#: makes an older interface misread a newer board, or the reverse. Recorded in
-#: every export's metadata so a capture can be decoded years later.
-#:
-#: The board reports no version of its own -- a build number set by hand
-#: misleads worse than a missing one informs. What identifies a capture is this
-#: constant plus the selection and divider in force, all of which the metadata
-#: carries.
-PROTOCOL_VERSION = 2
+#: PROTOCOL_VERSION comes from framing and is checked against register 0x71.
+#: Version 3 maps all numbered signals to hardware tags: battery 1, SC 2.
+#: Old version 2 exports keep their original SC 1 / battery 2 meaning.
 
 #: Control-loop frequency, in hertz. The PLL divides the 50 MHz board clock by
 #: 200 (``ip/clk_generator/clk_generator.v``), and the sampling divider counts
@@ -186,31 +181,31 @@ DCDC = "DC-DC"
 #: ``tb_telemetry_planner`` and :func:`test_no_selection_needs_a_fifth_chunk`
 #: both check that bound exhaustively, so this order cannot change casually.
 CANONICAL: Tuple[Signal, ...] = (
-    Signal("s_1", "First sliding surface", STC, 2, True, "", "raw / 2**20",
-           "control_subsystem g_stc.w_s2 (s_sc), sfix32_En20",
+    Signal("s_1", "Converter 1 battery sliding surface", STC, 2, True, "", "raw / 2**20",
+           "control_subsystem s_bat_selected (s_bat), sfix32_En20",
            _S_DECODE, _S_ENCODE),
-    Signal("s_2", "Second sliding surface", STC, 2, True, "", "raw / 2**20",
-           "control_subsystem g_stc.w_s1 (s_bat), sfix32_En20",
+    Signal("s_2", "Converter 2 supercapacitor sliding surface", STC, 2, True, "", "raw / 2**20",
+           "control_subsystem s_sc_selected (s_sc), sfix32_En20",
            _S_DECODE, _S_ENCODE),
     Signal("i_sc", "Supercapacitor current", HESS, 1, False, "A",
            "affine ADC calibration, see calibration.py",
            "adc_channel_1, 12-bit count",
            *_adc_pair(calibration.conv_isc)),
-    Signal("alpha_1", "First integral gain", STC, 2, True, "", "raw / 2**12",
-           "control_subsystem alpha_sc_live, sfix32_En12",
+    Signal("alpha_1", "Converter 1 battery integral gain", STC, 2, True, "", "raw / 2**12",
+           "control_subsystem alpha_bat_live, sfix32_En12",
            _G_DECODE, _G_ENCODE),
-    Signal("lambda_1", "First proportional gain", STC, 2, True, "", "raw / 2**12",
-           "control_subsystem lambda_sc_live, sfix32_En12",
+    Signal("lambda_1", "Converter 1 battery proportional gain", STC, 2, True, "", "raw / 2**12",
+           "control_subsystem lambda_bat_live, sfix32_En12",
            _G_DECODE, _G_ENCODE),
     Signal("i_bat", "Battery current", HESS, 1, False, "A",
            "affine ADC calibration, see calibration.py",
            "adc_channel_3, 12-bit count",
            *_adc_pair(calibration.conv_ibat)),
-    Signal("alpha_2", "Second integral gain", STC, 2, True, "", "raw / 2**12",
-           "control_subsystem alpha_bat_live, sfix32_En12",
+    Signal("alpha_2", "Converter 2 supercapacitor integral gain", STC, 2, True, "", "raw / 2**12",
+           "control_subsystem alpha_sc_live, sfix32_En12",
            _G_DECODE, _G_ENCODE),
-    Signal("lambda_2", "Second proportional gain", STC, 2, True, "", "raw / 2**12",
-           "control_subsystem lambda_bat_live, sfix32_En12",
+    Signal("lambda_2", "Converter 2 supercapacitor proportional gain", STC, 2, True, "", "raw / 2**12",
+           "control_subsystem lambda_sc_live, sfix32_En12",
            _G_DECODE, _G_ENCODE),
     Signal("v_bus", "Bus voltage", HESS, 1, False, "V",
            "affine ADC calibration, see calibration.py",
@@ -224,13 +219,13 @@ CANONICAL: Tuple[Signal, ...] = (
            "affine ADC calibration, see calibration.py",
            "adc_channel_5, 12-bit count",
            *_adc_pair(calibration.conv_vbat)),
-    Signal("d_1", "First control action", DCDC, 1, False, "",
+    Signal("d_1", "Converter 1 battery duty cycle", DCDC, 1, False, "",
            f"raw / {DUTY_FULL_SCALE}",
-           "control_subsystem d_1, ufix12",
+           "control_subsystem d_1 (battery), ufix12",
            _duty_decode, _duty_encode),
-    Signal("d_2", "Second control action", DCDC, 1, False, "",
+    Signal("d_2", "Converter 2 supercapacitor duty cycle", DCDC, 1, False, "",
            f"raw / {DUTY_FULL_SCALE}",
-           "control_subsystem d_2, ufix12",
+           "control_subsystem d_2 (supercapacitor), ufix12",
            _duty_decode, _duty_encode),
 )
 

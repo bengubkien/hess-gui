@@ -16,12 +16,12 @@ ADAPTIVE_FLAGS = (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
 LOCKED_FLAGS = (ControlFlag.DECOUPLING,)
 
 #: Allowed on with a stage switching, refused off. Bringing the cross-coupled
-#: pair up is staged -- converter 1 closes the bus loop, then converter 2 --
+#: pair up is staged -- converter 2 closes the bus loop, then converter 1 --
 #: and requiring both stages open made that impossible.
 ONE_WAY_FLAGS = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
 
 #: Gated on something else being selected first, not on connecting. Converter
-#: 2's surface needs converter 1's; the decoupling needs both cross surfaces;
+#: 1's surface needs converter 2's; the decoupling needs both cross surfaces;
 #: the adaptive law needs the decoupling.
 DEPENDENT_FLAGS = (ControlFlag.CROSS_SURFACE_BAT, ControlFlag.DECOUPLING,
                    ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
@@ -30,8 +30,8 @@ DEPENDENT_FLAGS = (ControlFlag.CROSS_SURFACE_BAT, ControlFlag.DECOUPLING,
 def select_cross_surfaces(window):
     """Tick both cross-surface boxes, which is what the decoupling needs.
 
-    In this order and not the other: converter 2's box stays disabled until
-    converter 1's is ticked, so clicking it first would do nothing.
+    In this order and not the other: converter 1's box stays disabled until
+    converter 2's is ticked, so clicking it first would do nothing.
     """
     for flag in (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT):
         window._control_checks[flag].click()
@@ -64,8 +64,8 @@ def test_normal_connect_synchronizes_identity_references_and_configuration(
     )
     # Every bit the firmware acts on and that is legal right now. The
     # adaptive pair is out because it needs the decoupling; the decoupling is
-    # out because it needs both cross surfaces; converter 2's surface is out
-    # because it needs converter 1's.
+    # out because it needs both cross surfaces; converter 1's surface is out
+    # because it needs converter 2's.
     assert enabled_flags(main_window) == (
         set(main_window._control_checks)
         - set(ADAPTIVE_FLAGS) - set(DEPENDENT_FLAGS))
@@ -233,7 +233,7 @@ def test_cross_surfaces_are_selectable_per_converter(main_window, qtbot):
         | ControlFlag.CROSS_SURFACE_BAT)
     assert main_window.serial_object.control_config == main_window._board_config
 
-    # And off again. Converter 2's surface leans on converter 1's, so
+    # And off again. Converter 1's surface leans on converter 2's, so
     # dropping 1 drops 2 with it rather than leaving a battery loop riding a
     # bus nothing is regulating.
     main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
@@ -449,8 +449,8 @@ def test_a_cross_surface_can_be_closed_on_a_running_converter(
 ):
     """The bus loop is closed on a converter that is already switching.
 
-    That is the whole point of bringing the pair up in stages: converter 1
-    takes the bus, it is watched, and only then does converter 2 get its own
+    That is the whole point of bringing the pair up in stages: converter 2
+    takes the bus, it is watched, and only then does converter 1 get its own
     surface. Requiring both power stages open made the staging impossible, so
     the direction that is refused is off, not on.
     """
@@ -463,13 +463,13 @@ def test_a_cross_surface_can_be_closed_on_a_running_converter(
         BoardStatus.PWM_SC | BoardStatus.PWM_BAT)
     qtbot.waitUntil(lambda: main_window._stages_live(), timeout=2000)
 
-    # Converter 2 waits for converter 1, live or not.
+    # Converter 1 waits for converter 2, live or not.
     assert cross_sc.isEnabled()
     assert not cross_bat.isEnabled()
 
     cross_sc.click()
     assert main_window._board_config & int(ControlFlag.CROSS_SURFACE_SC)
-    # Now converter 2 is offered, and converter 1 can no longer be withdrawn.
+    # Now converter 1 is offered, and converter 2 can no longer be withdrawn.
     assert cross_bat.isEnabled()
     assert not cross_sc.isEnabled()
 
@@ -488,10 +488,10 @@ def test_the_live_tooltip_says_which_direction_is_refused(main_window, qtbot):
     main_window.serial_object.pwm_enable = BoardStatus.PWM_SC
     qtbot.waitUntil(lambda: main_window._stages_live(), timeout=2000)
 
-    # Converter 2, still waiting on converter 1, names what to do about it.
-    assert "converter 1" in cross_bat.toolTip()
+    # Converter 1, still waiting on converter 2, names what to do about it.
+    assert "converter 2" in cross_bat.toolTip()
 
-    # Converter 1, off and live: says what ticking it will cost.
+    # Converter 2, off and live: says what ticking it will cost.
     assert "steps the duty cycle" in cross_sc.toolTip()
 
     cross_sc.click()
@@ -515,13 +515,13 @@ def test_the_lock_names_the_switch_that_has_to_be_opened(main_window, qtbot):
     qtbot.waitUntil(lambda: not box.isEnabled(), timeout=2000)
 
     tip = box.toolTip()
-    assert "converter 2 (battery)" in tip
-    assert "converter 1" not in tip
+    assert "converter 1 (battery)" in tip
+    assert "converter 2" not in tip
     assert "PWM enable" in tip
 
     main_window.serial_object.pwm_enable = (
         BoardStatus.PWM_SC | BoardStatus.PWM_BAT)
-    qtbot.waitUntil(lambda: "converter 1" in box.toolTip(), timeout=2000)
+    qtbot.waitUntil(lambda: "converter 2" in box.toolTip(), timeout=2000)
 
 
 def test_opening_the_switches_gives_the_controls_back(main_window, qtbot):
@@ -551,8 +551,8 @@ def test_a_board_that_will_not_answer_the_status_word_is_refused(
 
     This used to be a board that identified itself but would not report its
     switches, and the interface connected anyway with the dangerous controls
-    locked. There is no such board now: the greeting *is* the status read, so
-    refusing it refuses everything. That is the stronger outcome -- unlocking a
+    locked. The greeting requires status and a compatible mapping version, so
+    refusing either refuses the connection. That is the stronger outcome -- unlocking a
     control panel over a link that cannot carry one command was never useful.
     """
     from gui.serial_protocol.virtual_port import VirtualHessPort
@@ -686,8 +686,8 @@ def test_dropping_a_surface_takes_the_decoupling_with_it(main_window, qtbot):
     main_window._control_checks[ControlFlag.CROSS_SURFACE_SC].click()
 
     assert not main_window._control_checks[ControlFlag.DECOUPLING].isChecked()
-    # Converter 2's surface goes too, for its own reason: it leans on
-    # converter 1's.
+    # Converter 1's surface goes too, for its own reason: it leans on
+    # converter 2's.
     assert not main_window._control_checks[
         ControlFlag.CROSS_SURFACE_BAT].isChecked()
     assert not main_window._board_config & int(ControlFlag.DECOUPLING)

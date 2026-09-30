@@ -32,7 +32,7 @@ class ControlFlag(IntFlag):
     #: PWM enable is closed, which it learns from :class:`BoardStatus`.
     CONTROLLER_STC = 1 << 0
 
-    #: Converter 1: cascade closed, i.e. the bus voltage PI generates the
+    #: Converter 2: cascade closed, i.e. the bus voltage PI generates the
     #: supercapacitor current reference. Cleared, the current loop follows the
     #: reference written from here instead.
     #:
@@ -40,7 +40,7 @@ class ControlFlag(IntFlag):
     #: references directly and never pass through the cascade mux.
     CASCADE_VBUS = 1 << 1
 
-    #: Converter 2: same, for the supercapacitor voltage PI and the battery
+    #: Converter 1: same, for the supercapacitor voltage PI and the battery
     #: current loop. PI architecture only, for the same reason.
     CASCADE_VSC = 1 << 2
 
@@ -109,10 +109,10 @@ class BoardStatus(IntFlag):
     dangerous controls on the strength of a question that got no reply.
     """
 
-    #: Converter 1, the supercapacitor side. Firmware ``SW[0]``.
-    PWM_SC = 1 << 0
-    #: Converter 2, the battery side. Firmware ``SW[1]``.
-    PWM_BAT = 1 << 1
+    #: Converter 2, the supercapacitor side. Firmware ``SW[1]``.
+    PWM_SC = 1 << 1
+    #: Converter 1, the battery side. Firmware ``SW[0]``.
+    PWM_BAT = 1 << 0
 
 
 #: Bits of :attr:`Register.STATUS` that exist. The rest read back zero and are
@@ -122,7 +122,7 @@ STATUS_MASK = 0x0003
 
 
 #: Gain sets that are known to work, by whether the decoupling is engaged.
-#: Each is (lambda 1, alpha 1, lambda 2, alpha 2).
+#: Each is (lambda_sc, alpha_sc, lambda_bat, alpha_bat), in register order.
 #:
 #: Not interchangeable, and there is no single factor between them -- the ratio
 #: came out 0.71 on one channel and 1.35 on the other -- so the firmware cannot

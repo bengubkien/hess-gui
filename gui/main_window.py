@@ -38,8 +38,8 @@ _READOUT_SIGNALS = telemetry.DISPLAY_ORDER[telemetry.HESS]
 #: The control configuration bits, grouped by the converter they act on.
 #:
 #: The two converters are not interchangeable and the bits are not symmetric --
-#: gain scheduling exists on converter 1 only. Converter 1 is the
-#: supercapacitor side: i_sc inside, the bus outside. Converter 2 is the
+#: gain scheduling exists on converter 2 only. Converter 2 is the
+#: supercapacitor side: i_sc inside, the bus outside. Converter 1 is the
 #: battery side: i_bat inside, v_sc outside. See boost-fw control_subsystem.v.
 #:
 #: Each entry is (caption, signal path, rows, extras); each row is (attribute,
@@ -47,21 +47,21 @@ _READOUT_SIGNALS = telemetry.DISPLAY_ORDER[telemetry.HESS]
 #: non-checkbox controls and is None for every group but the shared one; see
 #: :meth:`MainWindow._build_control_group`.
 _PI_GROUPS = (
-    ("Converter 1 · Supercapacitor", "v_bus → i_sc", (
-        ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
+    ("Converter 1 · Battery", "v_sc → i_bat", (
+        ("check_cascade_vsc", ControlFlag.CASCADE_VSC,
          "Outer voltage loop", "PI_V-1",
+         "On: the supercapacitor voltage PI sets i_bat_ref.\n"
+         "Off: i_bat_ref comes from the Reference card."),
+    ), None),
+    ("Converter 2 · Supercapacitor", "v_bus → i_sc", (
+        ("check_cascade_vbus", ControlFlag.CASCADE_VBUS,
+         "Outer voltage loop", "PI_V-2",
          "On: the bus voltage PI sets i_sc_ref.\n"
          "Off: i_sc_ref comes from the Reference card."),
         ("check_gain_scheduling", ControlFlag.GAIN_SCHEDULING,
-         "Voltage gain scheduling", "GS-1",
+         "Voltage gain scheduling", "GS-2",
          "Bus voltage PI only: Kp and Ki follow the inductor current instead "
          "of staying fixed."),
-    ), None),
-    ("Converter 2 · Battery", "v_sc → i_bat", (
-        ("check_cascade_vsc", ControlFlag.CASCADE_VSC,
-         "Outer voltage loop", "PI_V-2",
-         "On: the supercapacitor voltage PI sets i_bat_ref.\n"
-         "Off: i_bat_ref comes from the Reference card."),
     ), None),
 )
 
@@ -72,22 +72,22 @@ _PI_GROUPS = (
 #: than naming a surface, since which one it is depends on the cross-surface
 #: bit.
 _STC_GROUPS = (
-    ("Converter 1 · Supercapacitor", "s → d_1", (
-        ("check_cross_sc", ControlFlag.CROSS_SURFACE_SC,
+    ("Converter 1 · Battery", "s → d_1", (
+        ("check_cross_bat", ControlFlag.CROSS_SURFACE_BAT,
          "Cross-coupled surface", "XS-1",
-         "On: s = (v_bus − v_bus_ref) + k_2·(i_sc − i_sc_ref). Regulates the "
-         "bus.\nOff: s = i_sc − i_sc_ref. Plain current."),
-        ("check_adaptive_sc", ControlFlag.ADAPTIVE_SC,
+         "On: s = (i_bat − i_bat_ref) + k_1·(v_sc − v_sc_ref). Also corrects "
+         "v_sc.\nOff: s = i_bat − i_bat_ref. Plain current."),
+        ("check_adaptive_bat", ControlFlag.ADAPTIVE_BAT,
          "Adaptive gain law", "ASTW-1",
          "On: λ climbs while |s| is outside the detector tube and falls "
          "inside it; α = ζ·λ.\nOff: both hold the values in the boxes below."),
     ), None),
-    ("Converter 2 · Battery", "s → d_2", (
-        ("check_cross_bat", ControlFlag.CROSS_SURFACE_BAT,
+    ("Converter 2 · Supercapacitor", "s → d_2", (
+        ("check_cross_sc", ControlFlag.CROSS_SURFACE_SC,
          "Cross-coupled surface", "XS-2",
-         "On: s = (i_bat − i_bat_ref) + k_1·(v_sc − v_sc_ref). Also corrects "
-         "v_sc.\nOff: s = i_bat − i_bat_ref. Plain current."),
-        ("check_adaptive_bat", ControlFlag.ADAPTIVE_BAT,
+         "On: s = (v_bus − v_bus_ref) + k_2·(i_sc − i_sc_ref). Regulates the "
+         "bus.\nOff: s = i_sc − i_sc_ref. Plain current."),
+        ("check_adaptive_sc", ControlFlag.ADAPTIVE_SC,
          "Adaptive gain law", "ASTW-2",
          "On: λ climbs while |s| is outside the detector tube and falls "
          "inside it; α = ζ·λ.\nOff: both hold the values in the boxes below."),
@@ -158,13 +158,13 @@ _LIVE_LOCKED = (ControlFlag.DECOUPLING,)
 #: and the step is the whole cost. Bringing the pair up is a staged job, so
 #: this direction has to stay open with a stage running.
 #:
-#: Off is refused: dropping converter 1's surface takes converter 2 and the
+#: Off is refused: dropping converter 2's surface takes converter 1 and the
 #: decoupling with it, stepping both duty cycles at once and falling back to a
 #: surface whose integrator state is now meaningless. An operator backing out
 #: of a cross-coupled run opens a PWM switch first.
 _LIVE_ONE_WAY = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
 
-#: The four gain registers, converter 1 then converter 2: the attribute each
+#: The four gain registers, supercapacitor then battery: the attribute each
 #: spin box is reachable under, and the label beside it. The label spells the
 #: gain the way the register does -- symbol, then converter.
 _GAIN_FIELDS = (
@@ -1051,7 +1051,8 @@ class MainWindow(QMainWindow):
         for index, (register, attr, label) in enumerate(_GAIN_FIELDS):
             # Two per converter, in register order: the first row is the
             # supercapacitor's pair, the second the battery's.
-            converter = 1 + index // 2
+            converter = 2 if register in (Register.LAMBDA_SC,
+                                         Register.ALPHA_SC) else 1
             row, column = index // 2, 2 * (index % 2)
 
             tag = QLabel(label, parent)
@@ -1666,7 +1667,7 @@ class MainWindow(QMainWindow):
             styles.set_status_text(
                 self.label_status,
                 "Switched off what no longer had what it needs: "
-                "converter 2's surface needs converter 1's, the decoupling "
+                "converter 1's surface needs converter 2's, the decoupling "
                 "needs both, and the adaptive law needs the decoupling",
                 "error")
 
@@ -1684,11 +1685,11 @@ class MainWindow(QMainWindow):
         return self._control_checks[ControlFlag.DECOUPLING].isChecked()
 
     def _cross_bat_allowed(self) -> bool:
-        """Whether converter 2's cross surface can be selected yet.
+        """Whether converter 1's cross surface can be selected yet.
 
-        Converter 1's first. Its surface is the one carrying the bus voltage
+        Converter 2's first. Its surface is the one carrying the bus voltage
         error, so it is the loop that makes the bus regulated at all; handing
-        converter 2 a surface built on the supercapacitor voltage while nothing
+        converter 1 a surface built on the supercapacitor voltage while nothing
         is holding the bus is a pair of loops fighting over an unregulated
         rail. Doing it in this order means each step is one loop closing
         against something that is already steady.
@@ -1734,7 +1735,7 @@ class MainWindow(QMainWindow):
         # off it. Dropping the decoupling has to take the law with it in the
         # same pass, or the word sent to the board would still carry a law
         # whose gains only make sense decoupled.
-        # Converter 2's surface leans on converter 1's, so it goes first:
+        # Converter 1's surface leans on converter 2's, so it goes first:
         # dropping it may be what leaves the decoupling without its pair, and
         # the decoupling is checked after.
         box = self._control_checks[ControlFlag.CROSS_SURFACE_BAT]
@@ -2077,20 +2078,25 @@ class MainWindow(QMainWindow):
             return
 
         styles.set_status_text(self.label_status, f"Connected to: {self.port}", "success")
-        self.ref_enable()
 
         # Establish that there is something on the other end that understands
         # these frames, before believing anything else it says. If it does not
         # answer this, nothing further will work and the failures downstream
         # would be harder to read than this one.
         if not self.sync_board_presence():
+            self.serial_object.close()
+            self.ref_disable()
+            self.ref_load_disable()
             self._status_timer.stop()
             self._set_control_config_enabled(False)
             self._update_control_chips()
-            self.btn_disconnect.setEnabled(True)
-            self.btn_connect.setEnabled(False)
+            self.btn_disconnect.setEnabled(False)
+            self.btn_connect.setEnabled(True)
+            self.btn_refresh_ports.setEnabled(True)
+            self._update_transport()
             return
 
+        self.ref_enable()
         # Make the board hand over what it is already holding, so neither the
         # value box nor the status chips ever show a number nobody confirmed.
         self.sync_board_references()
@@ -2099,9 +2105,7 @@ class MainWindow(QMainWindow):
             styles.set_status_text(
                 self.label_status,
                 "The board did not report its super-twisting gains", "error")
-        # The status word was already read by sync_board_presence, which is
-        # the same register: the greeting and the switch positions are one
-        # transaction, not two.
+        # The presence check already verified the mapping and read the switches.
         self._status_failures = 0
         self._status_timer.setInterval(STATUS_POLL_MS)
         self._status_timer.start()
@@ -2400,23 +2404,7 @@ class MainWindow(QMainWindow):
         self._show_board_reference()
 
     def sync_board_presence(self) -> bool:
-        """Check something on the other end speaks this protocol, and read it.
-
-        Without this the interface cannot tell a board running an old bitstream
-        from one that understands these frames: both answer a write the same
-        way, which is to say not at all. Failing here is worth stopping on,
-        because every later transaction would fail in a less legible way.
-
-        What matters is not the value but that a reply comes back OK: it means
-        the board found the sync byte, checked the CRC and answered the address
-        asked for, which no older bitstream does by accident. There is no
-        identification register to ask instead -- a build number set by hand
-        misleads worse than a missing one informs.
-
-        The status word is needed anyway, so the greeting and the first read of
-        the switch positions are one transaction. The full timeout applies
-        here, unlike the polling read.
-        """
+        """Read the PWM switches and verify converter mapping compatibility."""
         self._board_status = None
         if not self._connected():
             return False
@@ -2427,6 +2415,16 @@ class MainWindow(QMainWindow):
                 self.label_status,
                 "The board did not answer: it may be running an older "
                 "bitstream, or nothing that speaks this protocol", "error")
+            return False
+
+        version = self._register(Op.READ, Register.PROTOCOL)
+        if (version is None or not version.ok
+                or version.value != telemetry.PROTOCOL_VERSION):
+            styles.set_status_text(
+                self.label_status,
+                "Incompatible converter mapping: rebuild and load firmware "
+                f"for protocol {telemetry.PROTOCOL_VERSION} (battery 1, supercapacitor 2)",
+                "error")
             return False
 
         self._board_status = BoardStatus(response.value & STATUS_MASK)
@@ -2713,8 +2711,8 @@ class MainWindow(QMainWindow):
             elif flag == ControlFlag.CROSS_SURFACE_BAT \
                     and not self._cross_bat_allowed():
                 box.setToolTip(
-                    "Close converter 1's cross-coupled surface first: that is "
-                    "the loop that regulates the bus, and converter 2's "
+                    "Close converter 2's cross-coupled surface first: that is "
+                    "the loop that regulates the bus, and converter 1's "
                     "surface is built on a bus it assumes is already held.")
             elif live and box.isChecked():
                 box.setToolTip(
@@ -2787,9 +2785,9 @@ class MainWindow(QMainWindow):
                     "held closed: changing it steps the duty cycle.")
         names = []
         if self._board_status & BoardStatus.PWM_SC:
-            names.append("converter 1 (supercapacitor)")
+            names.append("converter 2 (supercapacitor)")
         if self._board_status & BoardStatus.PWM_BAT:
-            names.append("converter 2 (battery)")
+            names.append("converter 1 (battery)")
         return ("Changing this steps the duty cycle, and " + " and ".join(names)
                 + (" is" if len(names) == 1 else " are") + " switching.\n"
                 "Open the PWM enable on the board first.")

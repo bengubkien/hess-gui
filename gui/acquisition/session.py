@@ -2,6 +2,9 @@
 
 Order matters -- get a step wrong and the result looks fine but is not:
 
+First verify the mapping version (0x71); matching mask widths alone cannot
+detect exchanged converter identities.
+
 1. **Stop first.** The board refuses a selection change while telemetry is
    running (``Status.BUSY``), since two row shapes on the wire at once would
    be indistinguishable.
@@ -24,6 +27,16 @@ class TelemetryError(IOError):
     """The board would not start a capture on the terms it was asked for."""
 
 
+def verify_protocol(port, timeout: float = 0.25):
+    """Refuse telemetry whose numbered signals belong to an older mapping."""
+    answer = port.read_register(Register.PROTOCOL, timeout=timeout)
+    if (answer is None or not answer.ok
+            or answer.value != telemetry.PROTOCOL_VERSION):
+        raise TelemetryError(
+            "incompatible converter mapping: load firmware for protocol "
+            f"{telemetry.PROTOCOL_VERSION} (battery 1, supercapacitor 2)")
+
+
 def start(port, mask: int, timeout: float = 0.25):
     """Configure the board and start telemetry.
 
@@ -35,6 +48,8 @@ def start(port, mask: int, timeout: float = 0.25):
     """
     if not mask:
         raise TelemetryError("select at least one signal")
+
+    verify_protocol(port, timeout)
 
     # Idempotent: stopping something already stopped is a write of 0 over a 0.
     port.write_register(Register.STREAM, 0, timeout=timeout)

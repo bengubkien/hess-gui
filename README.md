@@ -51,3 +51,15 @@ that marker, so connecting test equipment is never an unattended side effect.
 The host-side protocol definitions in `gui/serial_protocol/framing.py` and
 `telemetry.py` are pinned against the firmware by shared test vectors; see the
 testbenches named in those modules.
+
+Converter numbers follow the hardware tags: **1 = battery, 2 = supercapacitor**.
+SW[0] enables converter 1; SW[1] enables converter 2. Numbered duties, surfaces
+and telemetry gains use that same mapping. The cross-coupled bus loop is closed
+on the supercapacitor (converter 2) before the battery loop (converter 1).
+
+This GUI requires firmware protocol **3**, reported by read-only register 0x71.
+It refuses older or unknown mappings before enabling controls or starting a
+capture. Rebuild and load the matching `boost-fw` firmware. ADC channel order,
+calibrations, physical PWM pins, semantic references, configuration bits and
+gain register addresses retain their existing meanings. Protocol 2 captures
+used SC = 1 / battery = 2; the CSV metadata records the protocol version.

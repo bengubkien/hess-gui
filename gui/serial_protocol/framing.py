@@ -149,7 +149,7 @@ class Register(IntEnum):
     V_SC_REF = 0x12
     V_BUS_REF = 0x13
 
-    #: Super-twisting gains, converter 1 then converter 2, in Q20.12 (see
+    #: Super-twisting gains, supercapacitor then battery, in Q20.12 (see
     #: :data:`GAIN_SCALE`).
     #:
     #: The board refuses a negative gain with ``RANGE``. Both are positive by
@@ -182,15 +182,16 @@ class Register(IntEnum):
     #: know, because the controls it must not let an operator change mid-flight
     #: are exactly the ones that step the duty cycle.
     #:
-    #: It is also what the interface greets the board with. There is no
-    #: identification register: what the interface needs at connect is not
-    #: which version is on the other end but whether anything there
-    #: understands these frames, and any read coming back OK settles that --
-    #: it means the board found the sync byte, checked the CRC and answered
-    #: the address asked for, which no older bitstream does by accident.
-    #: Which features exist is assumed rather than asked -- see
-    #: :data:`ADAPTIVE_LAW_BUILT`.
+    #: Read on connection alongside the mapping version.
     STATUS = 0x70
+
+    #: Wire-contract version. Version 3 numbers battery as 1 and SC as 2.
+    #: An older bitstream refuses this address; the GUI refuses that mapping.
+    PROTOCOL = 0x71
+
+
+#: Must match uart_rx_decoder.v. Also recorded in CSV metadata.
+PROTOCOL_VERSION = 3
 
 
 #: Bits of :attr:`Register.CONFIG` the board actually stores. The rest are
