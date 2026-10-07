@@ -264,9 +264,3 @@ class HessSerialPort(Serial):
             packets.append((key, payload))
             i = end
         return packets, i
-
-    @staticmethod
-    def words(payload):
-        """Split a payload into 16-bit big endian words."""
-        return [int.from_bytes(payload[i:i + 2], "big")
-                for i in range(0, len(payload), 2)]

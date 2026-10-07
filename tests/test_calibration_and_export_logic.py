@@ -1,7 +1,6 @@
 import pytest
 
-from gui.acquisition.export_logic import (ordered_signal_subset,
-                                          threshold_crossed)
+from gui.acquisition.capture import ordered_signal_subset, threshold_crossed
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.virtual_port import DEFAULT_REFS, waveforms
 
@@ -65,6 +64,6 @@ def test_host_arrival_times_are_no_longer_a_time_source():
     host happened to read them, which measured the USB adapter's buffering and
     not the converter. The time axis now comes from the board's divider.
     """
-    import gui.acquisition.export_logic as export_logic
+    import gui.acquisition.capture as capture
 
-    assert not hasattr(export_logic, "interpolated_timestamps")
+    assert not hasattr(capture, "interpolated_timestamps")

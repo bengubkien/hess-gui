@@ -1,0 +1,21 @@
+# HESS bench web interface. Adjust User and the paths below if yours differ
+# from the Raspberry Pi steps in README.md (user pi, code in /home/pi/hess-gui).
+[Unit]
+Description=HESS bench web interface
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+SupplementaryGroups=dialout
+WorkingDirectory=/home/pi/hess-gui
+ExecStart=/home/pi/hess-gui/.venv/bin/python -m gui --data /home/pi/hess
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

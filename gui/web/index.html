@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HESS GUI</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>HESS GUI</h1>
+  <span id="viewers" class="muted" hidden></span>
+  <span id="reconnect" class="error" hidden>reconnecting…</span>
+  <span class="grow"></span>
+  <button id="theme" type="button" title="Switch between dark and light" aria-label="Switch between dark and light"></button>
+  <form method="post" action="/logout"><button type="submit">LOG OUT</button></form>
+</header>
+
+<main>
+<div class="cols">
+
+  <!-- 1. connections: both cards are built from meta by app.js -->
+  <div class="col">
+    <section class="card" id="link-board" data-title="Connection"></section>
+    <section class="card" id="link-load" data-title="Electronic load"></section>
+  </div>
+
+  <!-- 2. acquisition -->
+  <div class="col">
+    <section class="card" id="acq">
+      <h2>Acquisition</h2>
+      <span class="cap">Mode</span>
+      <div class="seg" id="mode"></div>
+      <div class="row">
+        <button type="button" id="play" class="primary" title="Start / resume acquisition in the selected mode">▶ PLAY</button>
+        <button type="button" id="pause" title="Pause: stop the board, keep the traces on screen">❚❚ PAUSE</button>
+      </div>
+    </section>
+
+    <section class="card" id="stream">
+      <h2>Streaming</h2>
+      <div class="seg" id="stream-group"></div>
+      <fieldset id="stream-sigs"></fieldset>
+      <div class="row">
+        <button type="button" id="plot" title="Open a plot showing the ticked signals">PLOT</button>
+        <span id="plot-hint" class="hint"></span>
+      </div>
+    </section>
+
+    <section class="card" id="export">
+      <h2>Export</h2>
+      <div class="seg" id="export-group"></div>
+      <fieldset id="export-sigs"></fieldset>
+      <fieldset id="export-set">
+        <label class="f"><span class="cap">Duration</span>
+          <span class="field"><input id="duration" type="number" min="0.01" max="3600" step="0.1" required><span class="unit">s</span></span></label>
+        <div class="grid2">
+          <label class="f"><span class="cap">Trigger edge</span>
+            <select id="edge"><option value="">Skip</option><option value="rising">Rising</option><option value="falling">Falling</option></select></label>
+          <label class="f"><span class="cap">Channel</span><select id="channel"></select></label>
+        </div>
+        <label class="f"><span class="cap">Level</span>
+          <span class="field"><input id="level" type="number" step="0.05" required><span class="unit" id="level-unit"></span></span></label>
+      </fieldset>
+      <div class="row"><span class="cap">Rate</span><span id="rate" class="mono">--</span></div>
+      <span class="cap">Captures</span>
+      <ul class="files" id="files"></ul>
+    </section>
+  </div>
+
+  <!-- 3. control: architecture, groups and gains are built from meta -->
+  <div class="col">
+    <section class="card" id="ctrl">
+      <h2>Control</h2>
+      <div class="seg" id="arch"></div>
+    </section>
+  </div>
+
+  <!-- 4. references and load -->
+  <div class="col">
+    <section class="card" id="ref">
+      <h2>Reference</h2>
+      <span class="cap">Channel</span>
+      <fieldset id="ref-radios"></fieldset>
+      <span class="cap">Value</span>
+      <div class="row">
+        <span class="field grow"><input id="ref-val" type="number" step="0.005" required><span class="unit" id="ref-unit"></span></span>
+        <button type="button" id="ref-load" class="primary" title="Write the value beside it to the board">LOAD</button>
+      </div>
+    </section>
+
+    <section class="card" id="lc">
+      <h2>Load control</h2>
+      <fieldset id="lc-body">
+        <div class="seg" id="src" title="MANUAL: one mode and one value, written when LOAD is pressed.&#10;PRESET: a canned profile, played step by step until it ends or STOP is pressed."></div>
+        <div class="sub" id="pg-manual">
+          <div class="seg" id="lmode"></div>
+          <span class="cap">Setpoint</span>
+          <span class="field"><input id="sp" type="number" required><span class="unit" id="sp-unit"></span></span>
+        </div>
+        <div class="sub" id="pg-preset">
+          <span class="cap">Test</span>
+          <select id="preset"></select>
+          <p class="note" id="preset-note"></p>
+        </div>
+        <div class="row">
+          <button type="button" id="lc-go" class="primary">LOAD</button>
+          <button type="button" id="lc-in" title="Arm or open the load's input. Never armed by LOAD, by a preset, or by anything else: this button is the only thing that turns it on.">INPUT OFF</button>
+        </div>
+        <div class="sub" title="Measured at the load's own terminals, twice a second.">
+          <span class="cap">Measured</span>
+          <div class="meas">
+            <span><b>V</b><i id="m-voltage">--</i></span>
+            <span><b>A</b><i id="m-current">--</i></span>
+            <span><b>W</b><i id="m-power">--</i></span>
+          </div>
+        </div>
+      </fieldset>
+    </section>
+  </div>
+
+</div>
+<section id="plots-wrap" hidden><div class="plots" id="plots"></div></section>
+</main>
+
+<footer class="bar">
+  <div class="log" id="log" hidden></div>
+  <span class="msg" id="msg" role="status" title="Click to show or hide the message log">Ready</span>
+  <span class="readouts" id="readouts"></span>
+  <span class="chips" id="chips"></span>
+</footer>
+</body>
+</html>

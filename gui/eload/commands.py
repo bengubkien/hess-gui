@@ -128,9 +128,3 @@ MODE_HINTS = {
                  "bus at the set volts, which makes it a clamp rather than a "
                  "load.",
 }
-
-#: What a measurement carries, in the order the card shows it.
-MEASURED = ("voltage", "current", "power")
-
-#: Unit for each measured quantity.
-MEASURED_UNITS = {"voltage": "V", "current": "A", "power": "W"}

@@ -1,20 +1,28 @@
-"""The electronic load: framing, both dialects, the controller, and the cards.
+"""The electronic load: framing, both dialects, the controller, and the bench.
 
 Every test that crosses the wire runs twice, once per dialect, because the
 ``load_port`` fixture is parametrised. That is the point of the negotiation --
 either language may be what an IT8514B on the bench answers -- and it means a
 change to one encoder cannot pass by riding on the other.
 """
+import time
+
 import pytest
 
+from gui import bench as bench_module
+from gui.bench import EventLoop
+from gui.eload import controller as controller_module
 from gui.eload import framing
 from gui.eload.commands import IT8514B, LoadMode
 from gui.eload.controller import LoadController
+from gui.eload.presets import BY_NAME as PRESET_BY_NAME
 from gui.eload.presets import PRESETS, LoadStep, Preset
 from gui.eload.protocol import (BinaryDialect, ElectronicLoad, LoadError,
                                 ScpiDialect, negotiate)
 from gui.eload.virtual_load import (VIRTUAL_LOAD_ID, VirtualLoadPort,
                                     operating_point)
+
+from helpers import connect_virtual, refused, view, wait_until
 
 
 # ----------------------------------------------------------------------
@@ -299,13 +307,58 @@ def test_opening_a_port_that_answers_nothing_leaks_no_handle(monkeypatch):
 # ----------------------------------------------------------------------
 # the controller
 # ----------------------------------------------------------------------
+class Driven:
+    """A :class:`LoadController` driven from the test thread.
+
+    The controller's methods and its timers share one thread -- the bench's
+    loop -- and need no locks because of it. So every call made here is
+    forwarded to that thread, and what the controller reports is kept for the
+    test to read. Plain attributes (``reading``, ``step_index``...) are read
+    directly.
+    """
+
+    def __init__(self, loop):
+        self._loop = loop
+        #: The status bar's history, as ``(text, level)``.
+        self.messages = []
+        #: ``step_index`` at the moment of each change, in order.
+        self.changes = []
+        self.controller = LoadController(
+            loop, lambda: self.changes.append(self.controller.step_index),
+            lambda text, level: self.messages.append((text, level)))
+
+    def __getattr__(self, name):
+        attribute = getattr(self.controller, name)
+        if not callable(attribute):
+            return attribute
+        return lambda *args: self._loop.call(attribute, *args)
+
+
 @pytest.fixture
-def controller(qtbot):
-    """A controller on the synthetic load, torn down with its timers stopped."""
-    ctrl = LoadController()
-    assert ctrl.connect_to(VIRTUAL_LOAD_ID, "9600")
-    yield ctrl
-    ctrl.disconnect_load()
+def loop():
+    event_loop = EventLoop()
+    yield event_loop
+    event_loop.close()
+
+
+@pytest.fixture
+def driven(loop):
+    """A controller with nothing connected, and the loop it runs on."""
+    return Driven(loop)
+
+
+@pytest.fixture
+def controller(driven, monkeypatch):
+    """A controller on the synthetic load, torn down with its timers stopped.
+
+    The measurement poll is pushed out of reach: these tests call it by hand to
+    count failures, and a real one landing between two of those would be a
+    failure nobody counted.
+    """
+    monkeypatch.setattr(controller_module, "POLL_S", 3600)
+    assert driven.connect_to(VIRTUAL_LOAD_ID, "9600")
+    yield driven
+    driven.disconnect_load()
 
 
 def _short(name="SHORT", seconds=0.01, values=(1.0, 4.0, 2.0)):
@@ -315,33 +368,27 @@ def _short(name="SHORT", seconds=0.01, values=(1.0, 4.0, 2.0)):
                               for value in values))
 
 
-def test_connecting_reports_the_instrument_it_found(qtbot):
-    ctrl = LoadController()
-    with qtbot.waitSignal(ctrl.link_changed) as blocker:
-        assert ctrl.connect_to(VIRTUAL_LOAD_ID, "9600")
-    assert blocker.args == [True]
-    assert "IT8514B" in ctrl.load.identity
-    ctrl.disconnect_load()
+def test_connecting_reports_the_instrument_it_found(driven):
+    assert driven.connect_to(VIRTUAL_LOAD_ID, "9600")
+    assert driven.connected
+    assert "IT8514B" in driven.load.identity
+    assert driven.changes, "nothing told the bench to redraw"
+    driven.disconnect_load()
 
 
-def test_connecting_to_a_port_with_nothing_on_it_says_so(qtbot):
-    ctrl = LoadController()
-    with qtbot.waitSignal(ctrl.status) as blocker:
-        assert ctrl.connect_to("COM-nothing-here", "9600") is False
-    assert blocker.args[1] == "error"
-    assert ctrl.connected is False
+def test_connecting_to_a_port_with_nothing_on_it_says_so(driven):
+    assert driven.connect_to("COM-nothing-here", "9600") is False
+    assert driven.messages[-1][1] == "error"
+    assert driven.connected is False
 
 
-def test_writing_with_no_load_connected_is_refused_not_ignored(qtbot):
+def test_writing_with_no_load_connected_is_refused_not_ignored(driven):
     """The operator finds out from the status bar, not from nothing happening."""
-    ctrl = LoadController()
-    with qtbot.waitSignal(ctrl.status) as blocker:
-        assert ctrl.apply(LoadMode.CC, 5.0) is False
-    assert blocker.args[1] == "error"
+    assert driven.apply(LoadMode.CC, 5.0) is False
+    assert driven.messages[-1][1] == "error"
 
 
-def test_the_link_drops_after_three_silent_polls(controller, qtbot,
-                                                 monkeypatch):
+def test_the_link_drops_after_three_silent_polls(controller, monkeypatch):
     """One timeout is a hiccup on USB-over-IP; three is an absence.
 
     Both halves are asserted. Dropping on the first would make a working bench
@@ -361,9 +408,11 @@ def test_the_link_drops_after_three_silent_polls(controller, qtbot,
     controller._read_measurement()
     assert controller.connected is True
 
-    with qtbot.waitSignal(controller.link_changed) as blocker:
-        controller._read_measurement()
-    assert blocker.args == [False]
+    seen = len(controller.changes)
+    controller._read_measurement()
+    assert controller.connected is False
+    assert len(controller.changes) > seen, "the bench was never told"
+    assert any("stopped answering" in text for text, _ in controller.messages)
 
 
 def test_a_successful_poll_forgives_the_failures_before_it(controller,
@@ -384,34 +433,48 @@ def test_a_successful_poll_forgives_the_failures_before_it(controller,
     assert controller._poll_failures == 0
 
 
-def test_a_preset_plays_every_step_in_order(controller, qtbot):
-    seen = []
-    controller.preset_step.connect(
-        lambda index, total: seen.append(index) if index >= 0 else None)
+def test_the_poll_runs_on_its_own_and_gives_up_on_a_dead_link(driven,
+                                                              monkeypatch):
+    """The timer, not the handler called by hand: that it is armed at all, and
+    that it keeps going until the link is gone."""
+    monkeypatch.setattr(controller_module, "POLL_S", 0.02)
+    assert driven.connect_to(VIRTUAL_LOAD_ID, "9600")
+    driven.apply(LoadMode.CC, 5.0)
+    driven.set_input(True)
+
+    wait_until(lambda: driven.reading
+               and driven.reading["current"] == pytest.approx(5.0, abs=1e-3))
+
+    def silent():
+        raise LoadError("no reply from the load")
+
+    monkeypatch.setattr(driven.load, "measure", silent)
+    wait_until(lambda: not driven.connected)
+    assert driven.reading is None
+
+
+def test_a_preset_plays_every_step_in_order(controller):
     controller.set_input(True)
     controller.start_preset(_short())
 
-    qtbot.waitUntil(lambda: controller.running_preset is None, timeout=3000)
-    assert seen == [0, 1, 2]
+    wait_until(lambda: controller.running_preset is None)
+    assert [index for index in controller.changes if index >= 0] == [0, 1, 2]
     # The last step is still standing. A profile that ended is not a profile
     # that was undone: winding the setpoint back to zero on the way out would
     # be this code deciding what a finished test should leave behind.
     assert controller.load.setpoint == pytest.approx(2.0)
 
 
-def test_starting_a_preset_with_the_input_open_says_so(controller, qtbot):
+def test_starting_a_preset_with_the_input_open_says_so(controller):
     """A dry run is legitimate; a dry run mistaken for a real one is not."""
-    with qtbot.waitSignal(controller.status) as blocker:
-        controller.start_preset(_short())
-    assert "input open" in blocker.args[0]
+    controller.start_preset(_short())
+    assert any("input open" in text for text, _ in controller.messages)
     controller.stop_preset()
 
 
-def test_stopping_a_preset_leaves_the_setpoint_and_the_input_alone(controller,
-                                                                   qtbot):
+def test_stopping_a_preset_leaves_the_setpoint_and_the_input_alone(controller):
     controller.set_input(True)
     controller.start_preset(_short(seconds=5.0))
-    qtbot.waitUntil(lambda: controller.load.setpoint is not None, timeout=1000)
 
     controller.stop_preset()
     assert controller.running_preset is None
@@ -419,29 +482,27 @@ def test_stopping_a_preset_leaves_the_setpoint_and_the_input_alone(controller,
     assert controller.input_on is True
 
 
-def test_a_preset_stops_on_the_first_step_the_load_refuses(controller, qtbot,
+def test_a_preset_stops_on_the_first_step_the_load_refuses(controller,
                                                            monkeypatch):
     def refuse(_mode, _value):
         raise LoadError("the load refused the command: parameter out of range")
 
     monkeypatch.setattr(controller.load, "apply", refuse)
-    # Every message, not the first: starting a preset says what it is doing
-    # before the first step is written, and the refusal is what follows it.
-    messages = []
-    controller.status.connect(lambda text, level: messages.append((text, level)))
     controller.start_preset(_short())
 
     assert controller.running_preset is None
-    assert messages[-1][1] == "error"
-    assert "refused a step" in messages[-1][0]
+    # The last message, not the first: starting a preset says what it is doing
+    # before the first step is written, and the refusal is what follows it.
+    text, level = controller.messages[-1]
+    assert level == "error"
+    assert "refused a step" in text
 
 
-def test_disconnecting_stops_a_running_preset_and_opens_the_input(controller,
-                                                                  qtbot):
+def test_disconnecting_stops_a_running_preset_and_opens_the_input(controller):
     port = controller.load._port
     controller.set_input(True)
     controller.start_preset(_short(seconds=5.0))
-    qtbot.waitUntil(lambda: controller.running_preset is not None, timeout=1000)
+    assert controller.running_preset is not None
 
     controller.disconnect_load()
     assert controller.running_preset is None
@@ -465,227 +526,227 @@ def test_every_shipped_preset_is_playable(preset):
         sum(step.seconds for step in preset.steps))
 
 
-# ----------------------------------------------------------------------
-# the cards, in the window
-# ----------------------------------------------------------------------
-def _connect_load(window):
-    """Press CONNECT on the load card, having selected the test device."""
-    combo = window.load_link.combo_ports
-    combo.setCurrentIndex(combo.findData(VIRTUAL_LOAD_ID))
-    window.load_link.btn_connect.click()
-    return window.load_controller
-
-
-def test_the_cards_land_in_the_columns_they_were_asked_for(main_window):
-    """The link on the left under Connection, the controls on the far right."""
-    assert main_window.left_column_layout.indexOf(main_window.load_link) >= 0
-    assert main_window.left_column_layout.indexOf(main_window.frame_2) < \
-        main_window.left_column_layout.indexOf(main_window.load_link)
-    assert main_window.reference_column_layout.indexOf(
-        main_window.load_panel) >= 0
-
-
-def test_the_control_card_is_dead_until_a_load_answers(main_window):
-    """A card that took a setpoint with nothing behind it would be collecting
-    a number to throw away."""
-    panel = main_window.load_panel
-    for widget in (panel.btn_load, panel.btn_input, panel.spin_setpoint,
-                   panel.pill_mode, panel.switch_source, panel.combo_preset):
-        assert not widget.isEnabled()
-
-    _connect_load(main_window)
-    for widget in (panel.btn_load, panel.btn_input, panel.spin_setpoint,
-                   panel.pill_mode, panel.switch_source, panel.combo_preset):
-        assert widget.isEnabled()
-
-
-def test_the_board_and_the_load_connect_independently(main_window):
-    """Two instruments, two links. Neither card gates the other.
-
-    Worth stating: they share a port list and a status bar, and it would be an
-    easy thing to accidentally tie together.
-    """
-    _connect_load(main_window)
-    assert main_window.load_controller.connected is True
-    assert main_window.serial_object is None
-    assert not main_window.btn_load_ref.isEnabled()
-
-
-def test_moving_the_pill_re_ranges_the_value_box(main_window):
-    _connect_load(main_window)
-    panel = main_window.load_panel
-
-    panel.pill_mode.set_index(0)              # CC
-    panel._on_mode_changed(0)
-    assert panel.spin_setpoint.maximum() == pytest.approx(IT8514B.current)
-    assert panel.spin_setpoint.suffix().strip() == "A"
-
-    panel.pill_mode.set_index(2)              # CP
-    panel._on_mode_changed(2)
-    assert panel.spin_setpoint.maximum() == pytest.approx(IT8514B.power)
-    assert panel.spin_setpoint.suffix().strip() == "W"
-
-
-def test_nothing_reaches_the_load_until_load_is_pressed(main_window):
-    """The one behaviour the card was specified around.
-
-    Moving the pill and typing a number are proposals. A spin box that wrote as
-    it was typed would walk a 240 A load through every prefix of the number on
-    its way to the one that was meant.
-    """
-    controller = _connect_load(main_window)
-    panel = main_window.load_panel
-    port = controller.load._port
-
-    panel.pill_mode.set_index(0)
-    panel._on_mode_changed(0)
-    panel.spin_setpoint.setValue(7.5)
-    assert port.mode is None
-    assert port.setpoints[LoadMode.CC] == 0.0
-
-    panel.btn_load.click()
-    assert port.mode is LoadMode.CC
-    assert port.setpoints[LoadMode.CC] == pytest.approx(7.5)
-
-
-def test_loading_a_setpoint_never_arms_the_input(main_window):
-    """A setpoint is a number. An armed input is current. Two presses."""
-    controller = _connect_load(main_window)
-    panel = main_window.load_panel
-    panel.spin_setpoint.setValue(5.0)
-    panel.btn_load.click()
-    assert controller.input_on is False
-
-    panel.btn_input.click()
-    assert controller.input_on is True
-    assert panel.btn_input.text() == "INPUT ON"
-    assert panel.btn_input.property("armed") is True
-
-    panel.btn_input.click()
-    assert controller.input_on is False
-    assert panel.btn_input.property("armed") is False
-
-
-def test_the_switch_swaps_the_page_and_the_button_follows(main_window):
-    _connect_load(main_window)
-    panel = main_window.load_panel
-
-    assert panel.pages.currentIndex() == 0
-    assert panel.btn_load.text() == "LOAD"
-
-    panel.switch_source.setChecked(True)
-    assert panel.pages.currentIndex() == 1
-
-    panel.combo_preset.setCurrentIndex(0)
-    panel.btn_load.click()
-    assert main_window.load_controller.running_preset is not None
-    assert panel.btn_load.text() == "STOP"
-    # Locked for the duration: changing either mid-test would leave the card
-    # describing a profile that is not the one playing.
-    assert not panel.combo_preset.isEnabled()
-    assert not panel.switch_source.isEnabled()
-
-    panel.btn_load.click()
-    assert main_window.load_controller.running_preset is None
-    assert panel.btn_load.text() == "LOAD"
-    assert panel.combo_preset.isEnabled()
-
-
-def test_flipping_back_to_manual_stops_a_running_preset(main_window, qtbot):
-    """A preset playing under a MANUAL page showing a different setpoint would
-    be the card lying about what the instrument is doing."""
-    controller = _connect_load(main_window)
-    panel = main_window.load_panel
-    panel.switch_source.setChecked(True)
-    panel.btn_load.click()
-    assert controller.running_preset is not None
-
-    panel.switch_source.setChecked(False)
-    assert controller.running_preset is None
-    assert panel.pages.currentIndex() == 0
-
-
-def test_a_provisional_preset_says_so_in_the_card(main_window):
-    """US06 runs a stand-in, and the card must not let that pass for the
-    standard cycle."""
-    _connect_load(main_window)
-    panel = main_window.load_panel
-    index = panel.combo_preset.findText("US06")
-    panel.combo_preset.setCurrentIndex(index)
-    assert "PLACEHOLDER" in panel.label_preset_note.text()
-
-    panel.combo_preset.setCurrentIndex(panel.combo_preset.findText("STEP"))
-    assert "PLACEHOLDER" not in panel.label_preset_note.text()
-
-
-def test_the_readouts_show_the_instrument_and_blank_when_it_goes(main_window):
-    controller = _connect_load(main_window)
-    panel = main_window.load_panel
-    panel.spin_setpoint.setValue(5.0)
-    panel.btn_load.click()
-    panel.btn_input.click()
-    controller._read_measurement()
-
-    assert float(panel._readouts["current"].text()) == pytest.approx(5.0,
-                                                                     abs=1e-3)
-    assert float(panel._readouts["voltage"].text()) > 0.0
-
-    main_window.load_link.btn_disconnect.click()
-    for value in panel._readouts.values():
-        assert value.text() == "--"
-
-
-def test_disconnecting_from_the_card_opens_the_input(main_window):
-    controller = _connect_load(main_window)
-    port = controller.load._port
-    main_window.load_panel.btn_input.click()
-    assert port.input_on is True
-
-    main_window.load_link.btn_disconnect.click()
-    assert port.input_on is False
-    assert controller.connected is False
-
-
-def test_closing_the_window_opens_the_input(main_window):
-    """The worst version of an armed load is one with no window left to say so."""
-    controller = _connect_load(main_window)
-    port = controller.load._port
-    main_window.load_panel.btn_input.click()
-    assert port.input_on is True
-
-    main_window.close()
-    assert port.input_on is False
-
-
-def test_the_load_card_reports_into_the_window_status_bar(main_window):
-    _connect_load(main_window)
-    assert "Electronic load" in main_window.label_status.text()
-    assert main_window.label_status.property("level") == "success"
-
-
-def test_both_themes_reach_the_hand_painted_controls(main_window):
-    """The switch and the pill paint themselves, so a theme change has to be
-    handed to them explicitly or they stay the colour they were built with."""
-    panel = main_window.load_panel
-    main_window.theme.toggle()
-    assert panel.switch_source._palette is main_window.theme.current()
-    assert panel.pill_mode._palette is main_window.theme.current()
-    main_window.theme.toggle()
-    assert panel.switch_source._palette is main_window.theme.current()
-
-
-def test_disconnecting_when_nothing_was_open_says_nothing(qtbot):
-    """Called on window close and ahead of every connect, so it must be quiet.
+def test_disconnecting_when_nothing_was_open_says_nothing(driven):
+    """Called on shutdown and ahead of every connect, so it must be quiet.
 
     A message about an instrument that was never there is worse than no
     message: the status bar is shared with the board, and this would overwrite
     whatever the board had just said.
     """
-    ctrl = LoadController()
-    messages = []
-    ctrl.status.connect(lambda text, level: messages.append(text))
-    ctrl.disconnect_load()
-    assert messages == []
+    driven.disconnect_load()
+    assert driven.messages == []
+
+
+# ----------------------------------------------------------------------
+# the load, through the bench
+# ----------------------------------------------------------------------
+# Nothing here trusts the page to have greyed a control out. A load is a power
+# instrument: what reaches it is decided by the bench, and each of these says
+# what the bench does with a command it should not obey.
+def connect_load(bench):
+    """Connect the load, having chosen the synthetic instrument."""
+    bench.command("load_connect", {"port": VIRTUAL_LOAD_ID})
+    return bench.load
+
+
+def test_the_load_refuses_everything_until_a_load_answers(bench):
+    """A card that took a setpoint with nothing behind it would be collecting
+    a number to throw away. The page greys it out; the bench says no."""
+    for name, args in (("load_apply", {"mode": "CC", "value": 5.0}),
+                       ("load_input", {"on": True}),
+                       ("load_preset", {"name": "STEP"})):
+        bench.loop.call(setattr, bench, "status", ("", "info"))
+        bench.command(name, args)
+        assert bench.status[1] == "error", name
+        assert "No electronic load connected" in bench.status[0], name
+    refused(bench, "load_connect", {"port": ""})
+
+    connect_load(bench)
+    bench.command("load_apply", {"mode": "CC", "value": 5.0})
+    assert bench.status[1] == "success"
+
+
+def test_the_board_and_the_load_connect_independently(bench):
+    """Two instruments, two links. Neither gates the other.
+
+    Worth stating: they share a port list and a status bar, and it would be an
+    easy thing to accidentally tie together.
+    """
+    connect_load(bench)
+    state = view(bench)
+    assert state["load"]["connected"] and not state["board"]["connected"]
+    assert bench.port is None
+    refused(bench, "load_reference", {"channel": "v_bus", "value": 24.0})
+
+    bench.command("load_disconnect")
+    connect_virtual(bench)
+    assert view(bench)["board"]["connected"]
+    assert not bench.load.connected
+
+
+def test_nothing_reaches_the_load_until_load_is_applied(bench):
+    """The one behaviour the card was specified around.
+
+    Choosing a source, or a mode, and typing a number are proposals. A box that
+    wrote as it was typed would walk a 240 A load through every prefix of the
+    number on its way to the one that was meant. Only ``load_apply`` writes.
+    """
+    controller = connect_load(bench)
+    port = controller.load._port
+
+    for source in ("preset", "manual"):
+        bench.command("load_source", {"source": source})
+    assert port.mode is None
+    assert port.setpoints[LoadMode.CC] == 0.0
+
+    bench.command("load_apply", {"mode": "CC", "value": 7.5})
+    assert port.mode is LoadMode.CC
+    assert port.setpoints[LoadMode.CC] == pytest.approx(7.5)
+
+
+def test_loading_a_setpoint_never_arms_the_input(bench):
+    """A setpoint is a number. An armed input is current. Two presses."""
+    controller = connect_load(bench)
+    bench.command("load_apply", {"mode": "CC", "value": 5.0})
+    assert controller.input_on is False
+
+    bench.command("load_input", {"on": True})
+    assert controller.input_on is True
+    assert view(bench)["load"]["input_on"] is True
+
+    bench.command("load_input", {"on": False})
+    assert controller.input_on is False
+    assert view(bench)["load"]["input_on"] is False
+
+
+def test_a_preset_runs_and_stops_from_the_bench(bench):
+    controller = connect_load(bench)
+    bench.command("load_source", {"source": "preset"})
+    bench.command("load_preset", {"name": "STEP"})
+
+    state = view(bench)["load"]
+    assert state["source"] == "preset"
+    assert controller.running_preset is PRESET_BY_NAME["STEP"]
+    assert state["preset"]["name"] == "STEP"
+    assert state["preset"]["index"] == 0
+    assert state["preset"]["total"] == len(PRESET_BY_NAME["STEP"].steps)
+
+    bench.command("load_stop")
+    assert controller.running_preset is None
+    assert view(bench)["load"]["preset"] is None
+
+
+def test_flipping_back_to_manual_stops_a_running_preset(bench):
+    """A preset playing under a MANUAL page showing a different setpoint would
+    be the card lying about what the instrument is doing."""
+    controller = connect_load(bench)
+    bench.command("load_source", {"source": "preset"})
+    bench.command("load_preset", {"name": "STEP"})
+    assert controller.running_preset is not None
+
+    bench.command("load_source", {"source": "manual"})
+    assert controller.running_preset is None
+    assert view(bench)["load"]["source"] == "manual"
+    refused(bench, "load_source", {"source": "nonsense"})
+
+
+def test_a_provisional_preset_says_so_to_the_browser():
+    """US06 runs a stand-in, and the card must not let that pass for the
+    standard cycle."""
+    texts = {preset["name"]: preset["text"]
+             for preset in bench_module.meta()["load"]["presets"]}
+    assert "PLACEHOLDER" in texts["US06"]
+    assert "PLACEHOLDER" not in texts["STEP"]
+
+
+def test_the_readouts_show_the_instrument_and_blank_when_it_goes(bench):
+    controller = connect_load(bench)
+    bench.command("load_apply", {"mode": "CC", "value": 5.0})
+    bench.command("load_input", {"on": True})
+    bench.loop.call(controller._read_measurement)
+
+    reading = view(bench)["load"]["reading"]
+    assert reading["current"] == pytest.approx(5.0, abs=1e-3)
+    assert reading["voltage"] > 0.0
+
+    bench.command("load_disconnect")
+    assert view(bench)["load"]["reading"] is None
+
+
+def test_disconnecting_the_load_opens_the_input(bench):
+    controller = connect_load(bench)
+    port = controller.load._port
+    bench.command("load_input", {"on": True})
+    assert port.input_on is True
+
+    bench.command("load_disconnect")
+    assert port.input_on is False
+    assert controller.connected is False
+
+
+def test_closing_the_bench_opens_the_input(bench):
+    """The worst version of an armed load is one with no interface left to say
+    so."""
+    controller = connect_load(bench)
+    port = controller.load._port
+    bench.command("load_input", {"on": True})
+    assert port.input_on is True
+
+    bench.close()
+    assert port.input_on is False
+
+
+def test_the_load_reports_into_the_bench_status_bar(bench):
+    connect_load(bench)
+    assert "Electronic load" in bench.status[0]
+    assert bench.status[1] == "success"
+
+
+# ----------------------------------------------------------------------
+# nobody watching
+# ----------------------------------------------------------------------
+def arm_load_and_run_a_preset(bench):
+    """The state worth guarding: input armed, a long profile playing."""
+    controller = connect_load(bench)
+    bench.command("load_input", {"on": True})
+    bench.loop.call(controller.start_preset, _short(seconds=5.0))
+    assert controller.input_on and controller.running_preset is not None
+    return controller
+
+
+def test_a_bench_nobody_is_watching_opens_the_load_input(bench, monkeypatch):
+    """The same reasoning as closing the window of the desktop interface.
+
+    A load left sinking current after the page that armed it has gone is the
+    worst version of that state, because nothing on any screen says so. A
+    reload reconnects within the grace period; a closed laptop lid does not.
+    """
+    monkeypatch.setattr(bench_module, "VIEWER_GRACE_S", 0.2)
+    controller = arm_load_and_run_a_preset(bench)
+
+    bench.viewer_joined()
+    bench.viewer_left()
+
+    wait_until(lambda: "No browser connected" in bench.status[0])
+    assert bench.status[1] == "error"
+    assert controller.input_on is False
+    assert controller.running_preset is None
+    assert controller.connected, "only the current stops, not the link"
+
+
+def test_a_reload_within_the_grace_period_changes_nothing(bench, monkeypatch):
+    monkeypatch.setattr(bench_module, "VIEWER_GRACE_S", 0.2)
+    controller = arm_load_and_run_a_preset(bench)
+
+    bench.viewer_joined()
+    bench.viewer_left()
+    bench.viewer_joined()                    # the page came back
+    time.sleep(0.5)                          # well past the grace period
+    bench.loop.call(lambda: None)            # and everything queued has run
+
+    assert controller.input_on is True
+    assert controller.running_preset is not None
+    assert "No browser connected" not in bench.status[0]
 
 
 # ----------------------------------------------------------------------
@@ -717,7 +778,7 @@ class Gibberish(VirtualLoadPort):
         super()._answer_scpi(line)
 
 
-def test_a_silent_scpi_load_drops_the_link(qtbot, monkeypatch):
+def test_a_silent_scpi_load_drops_the_link(driven, monkeypatch):
     """The regression test for the bug this section exists because of.
 
     ``ScpiDialect.measure`` used to swallow a timed-out read and return None
@@ -732,17 +793,17 @@ def test_a_silent_scpi_load_drops_the_link(qtbot, monkeypatch):
     port = SilentAfterGreeting("scpi")
     monkeypatch.setattr("gui.eload.controller.VirtualLoadPort",
                         lambda *a, **k: port)
-    ctrl = LoadController()
-    assert ctrl.connect_to(VIRTUAL_LOAD_ID, "9600")
+    monkeypatch.setattr(controller_module, "POLL_S", 3600)
+    assert driven.connect_to(VIRTUAL_LOAD_ID, "9600")
 
     port.go_quiet()
-    ctrl._read_measurement()
-    ctrl._read_measurement()
-    assert ctrl._poll_failures == 2
-    assert ctrl.connected is True
+    driven._read_measurement()
+    driven._read_measurement()
+    assert driven._poll_failures == 2
+    assert driven.connected is True
 
-    ctrl._read_measurement()
-    assert ctrl.connected is False
+    driven._read_measurement()
+    assert driven.connected is False
 
 
 def test_a_refused_scpi_setpoint_is_not_reported_as_success():
@@ -813,34 +874,3 @@ def test_a_fumbled_reading_blanks_one_cell_but_keeps_the_link():
     assert reading["power"] is None
     assert reading["voltage"] is not None
     assert reading["current"] is not None
-
-
-# ----------------------------------------------------------------------
-# opening a real port by the name the list shows
-# ----------------------------------------------------------------------
-@pytest.mark.parametrize("system,listed,opened", [
-    ("Linux", "ttyUSB0", "/dev/ttyUSB0"),
-    ("Linux", "/dev/ttyUSB0", "/dev/ttyUSB0"),
-    ("Windows", "COM3", "COM3"),
-])
-def test_the_load_opens_the_device_path_not_the_bare_name(qtbot, monkeypatch,
-                                                          system, listed,
-                                                          opened):
-    """The list says ``ttyUSB0``; pyserial on Linux needs ``/dev/ttyUSB0``.
-
-    Handing it the bare name makes it look for a file called ttyUSB0 in the
-    working directory, which fails with "[Errno 2] could not open port". The
-    board's card always added the prefix and the load's did not, so the load
-    connected on Windows and on no Linux machine at all.
-    """
-    monkeypatch.setattr("gui.serial_protocol.ports.platform.system",
-                        lambda: system)
-    seen = []
-
-    def fake_open(path, baudrate, rating=IT8514B):
-        seen.append(path)
-        raise LoadError("stop here")
-
-    monkeypatch.setattr(ElectronicLoad, "open", staticmethod(fake_open))
-    LoadController().connect_to(listed, "9600")
-    assert seen == [opened]

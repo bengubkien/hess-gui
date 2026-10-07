@@ -19,7 +19,7 @@ import time
 from serial import SerialException
 from serial.tools import list_ports
 
-from gui.acquisition.session import verify_protocol
+from gui.acquisition.capture import verify_protocol
 from gui.acquisition.row_assembler import RowAssembler
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.framing import Op, Register

@@ -1,0 +1,573 @@
+/* HESS GUI browser client.
+ *
+ * The page is a VIEW. Every `state` event from the server is drawn in full by
+ * render(), which only sets things (values, checked, disabled, titles), so
+ * calling it again is harmless. The only things kept here are the ones that
+ * belong to this browser: which signal group is shown, the reference channel
+ * and the numbers being typed, the load mode and preset picked, the open plots
+ * and the theme. Tables (signals, control groups, gains, references, load
+ * modes, presets) are built once from the `meta` event.
+ */
+(() => {
+'use strict';
+
+// ---- helpers ----------------------------------------------------------
+const $ = id => document.getElementById(id);
+const qa = (sel, root = document) => [...root.querySelectorAll(sel)];
+const h = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props))
+    k === 'class' ? e.className = v : k === 'text' ? e.textContent = v : e.setAttribute(k, v);
+  e.append(...kids);
+  return e;
+};
+const fmt = (v, d) => v == null ? '--' : v.toFixed(d);
+const field = (caption, ...els) => h('label', { class: 'f' }, h('span', { class: 'cap', text: caption }), ...els);
+const sub = (cap, path, ...kids) => h('div', { class: 'sub' },
+  h('div', { class: 'sub-head' }, h('span', { class: 'cap', text: cap }), h('span', { class: 'hint', text: path })), ...kids);
+
+let M = null;                       // meta: the tables, once
+let S = null;                       // the newest state
+let SIG = {}, REF = {};             // meta.signals / meta.references by name
+const L = {                         // local, per-browser
+  group: {},                        // signal group pill, per card
+  ref: null, refSrv: undefined,     // reference channel picked; board value last seen for it
+  gainSrv: {},                      // board value last seen per gain box
+  mode: null, initMode: false, initSp: false,
+  run: -1, exportRun: -1, plotN: 0,
+};
+
+async function post(name, args = {}) {
+  try {
+    const r = await fetch('/api/' + name, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
+    if (r.status === 401) location.href = '/login';
+    else if (!r.ok) say(`Request failed (${r.status}): ${await r.text()}`, 'error');
+  } catch { /* the reconnecting badge already says the server is gone */ }
+}
+function say(text, level) { $('msg').textContent = text; $('msg').className = 'msg ' + level; }
+
+// A number box about to be sent: refuse empty or out-of-range values, with the
+// browser's own bubble. (Not step: 12.3456 in a 0.005-step box is fine.)
+function read(el) {
+  const v = el.validity;
+  if (el.value === '' || v.badInput || v.rangeUnderflow || v.rangeOverflow) { el.focus(); el.reportValidity(); return null; }
+  return Number(el.value);
+}
+// Boxes being typed in are not overwritten by the server's value.
+function track(el) {
+  el.addEventListener('input', () => el._edit = true);
+  el.addEventListener('blur', () => el._edit = false);
+  return el;
+}
+function commit(el, fn) {        // a server-owned number: send on change, then follow the server
+  track(el).addEventListener('change', () => { el._edit = false; fn(); });
+  return el;
+}
+const setVal = (el, text) => { if (!el._edit && el.value !== text) el.value = text; };
+
+function setOptions(sel, items) {   // items: [[text, value]]; rebuilt only when they change
+  const key = JSON.stringify(items);
+  if (sel._key === key) return;
+  const keep = sel.value;
+  sel.replaceChildren(...items.map(([t, v]) => new Option(t, v)));
+  if (items.some(i => i[1] === keep)) sel.value = keep;
+  sel._key = key;
+}
+function seg(el, options, pick) {
+  el.replaceChildren(...options.map(([v, text]) => {
+    const b = h('button', { type: 'button', text });
+    b.dataset.v = v;
+    b.onclick = () => pick(v);
+    return b;
+  }));
+}
+function setSeg(el, value, enabled, tip = '') {
+  for (const b of el.children) {
+    b.classList.toggle('on', b.dataset.v === String(value));
+    b.disabled = !enabled;
+    b.title = tip;
+  }
+  el.title = tip;
+}
+
+// ---- building from meta -----------------------------------------------
+const links = {};
+
+function linkCard(root, m, connect, disconnect) {
+  const k = {
+    virtual: m.virtual,
+    port: h('select'), baud: h('select'),
+    go: h('button', { type: 'button', class: 'primary', text: 'CONNECT' }),
+    upd: h('button', { type: 'button', text: 'UPDATE', title: 'Refresh available ports' }),
+    off: h('button', { type: 'button', text: 'DISCONNECT' }),
+  };
+  k.baud.append(...m.bauds.map(b => new Option(b, b)));
+  k.baud.value = m.baud;
+  k.go.onclick = () => k.port.value && post(connect, { port: k.port.value, baud: k.baud.value });
+  k.upd.onclick = () => post('refresh_ports');
+  k.off.onclick = () => post(disconnect);
+  root.append(h('h2', { text: root.dataset.title }), field('Port', k.port), field('Baud rate', k.baud),
+              k.go, h('div', { class: 'row' }, k.upd, k.off));
+  return k;
+}
+
+function buildPicker(kind) {
+  seg($(kind + '-group'), M.groups.map(g => [g, g]), g => { L.group[kind] = g; showGroup(kind); });
+  $(kind + '-sigs').append(...M.signals.map(s => {
+    const cb = h('input', { type: 'checkbox' });
+    cb.dataset.name = s.name;
+    cb.onchange = () => post('select', { kind, name: s.name, on: cb.checked });
+    const lab = h('label', { class: 'chk', title: s.tip }, cb, h('span', { text: s.label }));
+    lab.dataset.group = s.group;
+    return lab;
+  }));
+  L.group[kind] = M.groups[0];
+  showGroup(kind);
+}
+function showGroup(kind) {
+  setSeg($(kind + '-group'), L.group[kind], true);
+  for (const lab of qa('label', $(kind + '-sigs'))) lab.hidden = lab.dataset.group !== L.group[kind];
+}
+
+function buildControl() {
+  const C = M.control, archs = C.architectures;
+  seg($('arch'), archs.map((a, i) => [i, a.name]), i => post('set_arch', { index: +i }));
+  const flag = name => {
+    const cb = h('input', { type: 'checkbox' });
+    cb.dataset.flag = name;
+    cb.onchange = () => post('set_flag', { flag: name, on: cb.checked });
+    return h('label', { class: 'chk' }, cb, h('span', { text: C.flags[name].text }));
+  };
+  const arch = (i, ...kids) => { const d = h('div', { class: 'stack' }, ...kids); d.dataset.arch = i; return d; };
+  const shared = [...archs.map((a, i) => arch(i, ...a.shared.map(flag))),    // e.g. DECOUPLING under STC
+                  h('div', { class: 'stack' }, ...C.shared.flags.map(flag))];
+  const stc = archs.findIndex(a => a.name === 'STC');
+  if (stc >= 0) shared.push(arch(stc, gainsWell()));
+  $('ctrl').append(...archs.map((a, i) => arch(i, ...a.groups.map(g => sub(g.caption, g.path, ...g.flags.map(flag))))),
+                   sub(C.shared.caption, C.shared.path, ...shared));
+}
+
+function gainsWell() {
+  const boxes = M.control.gains.map(g => {
+    const i = track(h('input', { type: 'number', min: 0, max: M.control.gain_max, step: 0.1, required: '' }));
+    i.dataset.key = g.key;
+    i.addEventListener('input', () => markGain(i));
+    return i;
+  });
+  const load = h('button', { type: 'button', class: 'primary', id: 'gains-load', text: 'LOAD', title: 'Write all four gains to the board' });
+  load.onclick = () => {
+    const values = {};
+    for (const i of boxes) {
+      const v = i.disabled ? Number(i.value) || 0 : read(i);   // a gain the law owns is skipped by the board
+      if (v == null) return;
+      values[i.dataset.key] = v;
+    }
+    post('load_gains', { values });
+  };
+  return h('div', { class: 'well' }, h('span', { class: 'cap', text: 'Gains' }),
+           h('div', { class: 'grid2' }, ...M.control.gains.map((g, k) =>   // λ and α must not be upper-cased
+             h('label', { class: 'f' }, h('span', { class: 'hint', text: g.label }), boxes[k]))), load);
+}
+// Dashed amber means: what is typed here is not what the board has.
+function markGain(i) {
+  i.classList.toggle('pending', !i.readOnly && !i.disabled && i.value !== ''
+                                && Number(i.value).toFixed(4) !== (L.gainSrv[i.dataset.key] ?? ''));
+}
+
+function buildReference() {
+  $('ref-radios').append(...M.references.map(r => {
+    const rd = h('input', { type: 'radio', name: 'ref', value: r.name });
+    rd.onchange = () => {
+      L.ref = r.name; L.refSrv = undefined;
+      $('ref-val').min = r.span[0]; $('ref-val').max = r.span[1];
+      $('ref-unit').textContent = r.unit;
+      if (S) render();
+    };
+    return h('label', { class: 'chk' }, rd, h('span', { text: r.label }), h('span', { class: 'unit', text: r.unit }));
+  }));
+  track($('ref-val'));
+  $('ref-load').onclick = () => { const v = read($('ref-val')); if (v != null) post('load_reference', { channel: L.ref, value: v }); };
+}
+
+function buildLoad() {
+  const LD = M.load;
+  seg($('src'), [['manual', 'MANUAL'], ['preset', 'PRESET']], v => post('load_source', { source: v }));
+  seg($('lmode'), LD.modes.map(m => [m.name, m.label]), name => { L.mode = name; modeFields(); if (S) render(); });
+  $('preset').append(...LD.presets.map(p => new Option(p.name, p.name)));
+  $('preset').onchange = () => S && render();
+  track($('sp'));
+  L.mode = LD.modes[0].name;
+  modeFields();
+  $('lc-go').onclick = () => {
+    const l = S.load;
+    if (l.source === 'preset') return l.preset ? post('load_stop') : post('load_preset', { name: $('preset').value });
+    const v = read($('sp'));
+    if (v != null) post('load_apply', { mode: L.mode, value: v });
+  };
+  $('lc-in').onclick = () => post('load_input', { on: !S.load.input_on });
+}
+// The setpoint box takes the range, step and unit of the mode picked.
+function modeFields() {
+  const m = M.load.modes.find(m => m.name === L.mode), sp = $('sp');
+  sp.min = m.span[0]; sp.max = m.span[1]; sp.step = m.step;
+  $('sp-unit').textContent = m.unit;
+  sp.title = `${m.hint}\n\n${m.span[0]} to ${m.span[1]} ${m.unit}. Nothing is written until LOAD is pressed.`;
+}
+
+const RO = {};
+function buildBar() {
+  $('readouts').append(...M.readouts.map(n => {
+    RO[n] = h('i', { text: '--' });
+    return h('span', { class: 'ro', title: SIG[n].label }, h('b', { text: n }), RO[n], h('u', { text: SIG[n].unit }));
+  }));
+  $('msg').onclick = () => { $('log').hidden = !$('log').hidden; renderLog(); };
+}
+
+function build() {
+  SIG = Object.fromEntries(M.signals.map(s => [s.name, s]));
+  REF = Object.fromEntries(M.references.map(r => [r.name, r]));
+  links.board = linkCard($('link-board'), M.board, 'connect', 'disconnect');
+  links.load = linkCard($('link-load'), M.load, 'load_connect', 'load_disconnect');
+  seg($('mode'), [['stream', 'Streaming'], ['export', 'Export']], v => post('set_mode', { mode: v }));
+  $('play').onclick = () => post('play');
+  $('pause').onclick = () => post('pause');
+  buildPicker('stream'); buildPicker('export');
+  $('plot').onclick = () => {      // the plots sit below the columns: bring the new one into view
+    if (S && S.capture.stream.length) openPlot(S.capture.stream).el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
+  commit($('duration'), () => { const v = read($('duration')); if (v != null) post('export_settings', { duration: v }); });
+  commit($('level'), () => { const v = read($('level')); if (v != null) post('export_settings', { level: v }); });
+  $('edge').onchange = e => post('export_settings', { edge: e.target.value || null });
+  $('channel').onchange = e => post('export_settings', { channel: e.target.value });
+  buildControl(); buildReference(); buildLoad(); buildBar();
+}
+
+// ---- rendering a state ------------------------------------------------
+function renderLink(k, ports, idle, connected) {
+  setOptions(k.port, [...ports, k.virtual]);
+  k.port.disabled = k.baud.disabled = k.go.disabled = k.upd.disabled = !idle;
+  k.off.disabled = !connected;
+}
+
+function renderPicker(kind, enabled) {
+  $(kind + '-sigs').disabled = !enabled;
+  for (const cb of qa('input', $(kind + '-sigs'))) cb.checked = S.capture[kind].includes(cb.dataset.name);
+}
+
+function renderExport(c) {
+  $('export-set').disabled = c.exporting;
+  setVal($('duration'), String(c.duration));
+  $('edge').value = c.edge || '';
+  $('edge').disabled = !c.trigger_channels.length;
+  setOptions($('channel'), c.trigger_channels.map(n => [SIG[n].label, n]));
+  if (c.channel) $('channel').value = c.channel;
+  $('channel').disabled = $('level').disabled = !c.edge;
+  const span = c.channel && M.spans[c.channel];
+  $('level').min = span ? span[0] : ''; $('level').max = span ? span[1] : '';
+  $('level-unit').textContent = c.channel ? SIG[c.channel].unit : '';
+  setVal($('level'), c.level.toFixed(2));
+  $('rate').textContent = c.rate ? c.rate.text : '--';
+  $('rate').title = c.rate ? c.rate.tip : 'Hardware sampling rate for the ticked signals. Set by the FPGA, not the PC.';
+
+  const ul = $('files'), key = JSON.stringify(c.files);
+  if (ul._key === key) return;
+  ul._key = key;
+  const link = (name, text, cls) => h('a', { href: '/files/' + encodeURIComponent(name), download: '', class: cls || '', text });
+  ul.replaceChildren(...(c.files.length ? c.files.map(f => h('li', {},
+    link(f.name, f.name),
+    h('span', { class: 'muted', text: (f.size / 1000).toFixed(1) + ' kB' }),
+    h('span', { class: 'muted', text: f.time }),
+    f.meta ? link(f.name.replace(/\.csv$/, '.meta.json'), 'meta') : '')) : [h('li', { class: 'muted', text: 'No captures yet' })]));
+}
+
+function renderControl(ctl, connected) {
+  setSeg($('arch'), ctl.arch, ctl.arch_enabled, ctl.arch_tip);
+  for (const el of qa('[data-arch]')) el.hidden = +el.dataset.arch !== ctl.arch;
+  for (const cb of qa('[data-flag]')) {
+    const f = ctl.flags[cb.dataset.flag];
+    cb.checked = f.checked;
+    cb.disabled = !f.enabled;
+    cb.parentNode.title = f.tip;
+  }
+  for (const i of qa('input[data-key]')) {
+    const g = ctl.gains[i.dataset.key], srv = fmt(g.value, 4).replace('--', '');
+    i.readOnly = g.adaptive;
+    i.disabled = !g.enabled;
+    i.title = i.parentNode.title = g.tip;
+    if (g.adaptive) i.value = srv;                       // the law's output: always the server's
+    else if (L.gainSrv[i.dataset.key] !== srv) setVal(i, srv);
+    L.gainSrv[i.dataset.key] = srv;
+    markGain(i);
+  }
+  const load = $('gains-load');
+  if (load) load.disabled = !connected;
+}
+
+function renderReference(connected) {
+  $('ref-radios').disabled = !connected;
+  $('ref-val').disabled = $('ref-load').disabled = !(connected && L.ref);
+  if (!L.ref) return;
+  const srv = fmt(S.refs[L.ref], 3).replace('--', '');
+  if (L.refSrv !== srv) { L.refSrv = srv; if (srv) setVal($('ref-val'), srv); }
+}
+
+function renderLoad(l) {
+  const on = l.connected, running = !!l.preset;
+  $('lc').classList.toggle('disabled', !on);
+  $('lc-body').disabled = !on;
+  if (!on) L.initMode = L.initSp = false;                 // the next load starts from its own mode
+  if (l.mode && !L.initMode) { L.initMode = true; L.mode = l.mode; modeFields(); }
+  if (l.setpoint != null && !L.initSp) {
+    L.initSp = true;
+    $('sp').value = l.setpoint.toFixed(M.load.modes.find(m => m.name === L.mode).decimals);
+  }
+  const mode = M.load.modes.find(m => m.name === L.mode);
+  setSeg($('src'), l.source, on && !running, $('src').title);
+  setSeg($('lmode'), L.mode, on, mode.hint);
+  $('pg-manual').hidden = l.source !== 'manual';
+  $('pg-preset').hidden = l.source !== 'preset';
+  if (running) $('preset').value = l.preset.name;
+  $('preset').disabled = running;
+  $('preset-note').textContent = running ? l.preset.text
+    : M.load.presets.find(p => p.name === $('preset').value)?.text ?? '';
+  $('lc-go').textContent = l.source === 'preset' && running ? 'STOP' : 'LOAD';
+  $('lc-go').title = running ? 'Stop the running profile. The setpoint it wrote last stays, and the input is left exactly as it is.'
+    : l.source === 'preset' ? 'Start the selected profile. Nothing is drawn until INPUT is on.'
+    : 'Write the mode and setpoint to the load. The input is not touched.';
+  $('lc-in').textContent = l.input_on ? 'INPUT ON' : 'INPUT OFF';
+  $('lc-in').classList.toggle('armed', l.input_on);
+  for (const k of ['voltage', 'current', 'power'])
+    $('m-' + k).textContent = on && l.reading ? fmt(l.reading[k], 3) : '--';
+}
+
+function renderLog() {
+  if ($('log').hidden || !S) return;
+  $('log').replaceChildren(...[...S.log].reverse().map(([t, text, level]) =>
+    h('div', { class: level }, h('span', { class: 'muted', text: t }), h('span', { text }))));
+}
+
+function renderChips(chips) {
+  const el = $('chips'), key = JSON.stringify(chips);
+  if (el._key === key) return;
+  el._key = key;
+  el.replaceChildren(...chips.flatMap((c, i) => {
+    const chip = h('span', { class: 'chip ' + c.state, text: c.label, title: c.tip });
+    return i ? [chip] : [chip, h('i', { class: 'sep' })];   // the architecture, then a hairline
+  }));
+}
+
+function render() {
+  const B = S.board, c = S.capture, l = S.load;
+  $('viewers').hidden = S.viewers <= 1;
+  $('viewers').textContent = S.viewers + ' viewers';
+  renderLink(links.board, S.ports, !B.connected && !B.connecting, B.connected);
+  renderLink(links.load, S.ports, !l.connected, l.connected);
+
+  setSeg($('mode'), c.mode, B.connected && !c.exporting);
+  $('play').disabled = !(B.connected && !c.running && c.mode);
+  $('pause').disabled = !c.running;
+  renderPicker('stream', B.connected);
+  renderPicker('export', !c.exporting);
+  $('plot-hint').textContent = c.stream.length ? '' : 'Tick a signal to plot';
+  renderExport(c);
+
+  renderControl(S.control, B.connected);
+  renderReference(B.connected);
+  renderLoad(l);
+
+  say(S.status.text, S.status.level);
+  renderLog();
+  renderChips(S.control.chips);
+  paintReadouts();
+
+  // An export that has just started opens a plot of what it records, if none is open.
+  if (c.exporting && c.run !== L.exportRun) {
+    L.exportRun = c.run;
+    if (!plots.length && c.active.length) openPlot(c.active);
+  }
+}
+
+// ---- readouts ---------------------------------------------------------
+const last = {};
+let roTimer = 0;
+function paintReadouts() {          // at most 8 times a second
+  if (roTimer || !M) return;
+  roTimer = setTimeout(() => {
+    roTimer = 0;
+    for (const n of M.readouts) RO[n].textContent = fmt(last[n], 2);
+    $('readouts').classList.toggle('stale', !(S && S.capture.running));
+  }, 125);
+}
+
+// ---- plots ------------------------------------------------------------
+const plots = [];
+const WINDOW_S = 10;
+let pal = null, dirty = false;
+
+function openPlot(sigs) {
+  const canvas = h('canvas'), x = h('button', { type: 'button', class: 'x', text: '✕', title: 'Close this plot' });
+  const p = { canvas, sigs: [...sigs], data: Object.fromEntries(sigs.map(s => [s, []])) };
+  p.el = h('div', { class: 'card plot' },
+    h('div', { class: 'row' }, h('b', { text: sigs.length === 1 ? sigs[0] : 'Plot ' + (++L.plotN) }), x), canvas);
+  p.ro = new ResizeObserver(() => {
+    const dpr = devicePixelRatio || 1;
+    canvas.width = Math.round(canvas.clientWidth * dpr);
+    canvas.height = Math.round(canvas.clientHeight * dpr);
+    mark();
+  });
+  p.ro.observe(canvas);
+  x.onclick = () => {
+    p.ro.disconnect(); p.el.remove(); plots.splice(plots.indexOf(p), 1);
+    $('plots-wrap').hidden = !plots.length;
+  };
+  plots.push(p);
+  $('plots').append(p.el);
+  $('plots-wrap').hidden = false;
+  return p;
+}
+
+function onSample(s) {
+  if (s.run !== L.run) {                      // a fresh run: start every trace again
+    L.run = s.run;
+    for (const p of plots) for (const n of p.sigs) p.data[n] = [];
+  }
+  Object.assign(last, s.v);
+  for (const p of plots) for (const n of p.sigs) {
+    const a = p.data[n];
+    if (s.v[n] != null) a.push([s.t, s.v[n]]);   // a signal not in this sample is skipped, never zero
+    let k = 0;
+    while (k < a.length && a[k][0] < s.t - WINDOW_S) k++;
+    if (k) a.splice(0, k);
+  }
+  paintReadouts();
+  mark();
+}
+
+function mark() {
+  if (dirty) return;
+  dirty = true;
+  requestAnimationFrame(() => { dirty = false; pal = pal || palette(); plots.forEach(p => draw(p)); });
+}
+function palette() {                          // read from the CSS, so the theme recolours the plots
+  const cs = getComputedStyle(document.documentElement), g = n => cs.getPropertyValue(n).trim();
+  return { bg: g('--plot-bg'), grid: g('--plot-grid'), axis: g('--plot-axis'), text: g('--text'),
+           mono: g('--mono'), s: [0, 1, 2, 3, 4, 5, 6].map(i => g('--s' + i)) };
+}
+
+function ticks(a, b, n) {                     // "nice" tick values (1, 2, 5 x 10^k) and their decimals
+  const raw = (b - a) / n, mag = 10 ** Math.floor(Math.log10(raw)), f = raw / mag;
+  const step = (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * mag, out = [];
+  for (let k = Math.ceil(a / step); k * step <= b; k++) out.push(k * step);
+  return [out, Math.max(0, -Math.floor(Math.log10(step)))];
+}
+
+function yLabel(sigs) {
+  const units = new Set(sigs.map(n => SIG[n].unit));
+  if (units.size !== 1) return 'Signals';
+  const u = [...units][0];
+  return u === 'A' ? 'Current (A)' : u === 'V' ? 'Voltage (V)' : 'Value';
+}
+
+function draw(p) {
+  const cv = p.canvas, W = cv.clientWidth, H = cv.clientHeight, ctx = cv.getContext('2d');
+  if (!W || !H) return;
+  ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+  ctx.fillStyle = pal.bg; ctx.fillRect(0, 0, W, H);
+  ctx.font = '11px ' + pal.mono;
+
+  let t0 = Infinity, t1 = -Infinity, lo = Infinity, hi = -Infinity;
+  for (const n of p.sigs) {
+    const a = p.data[n];
+    if (!a.length) continue;
+    t0 = Math.min(t0, a[0][0]); t1 = Math.max(t1, a[a.length - 1][0]);
+    for (const pt of a) { if (pt[1] < lo) lo = pt[1]; if (pt[1] > hi) hi = pt[1]; }
+  }
+  if (t0 === Infinity) { t0 = 0; t1 = 0.9; lo = 0; hi = 1; }
+  t1 += 0.1;
+  const pad = Math.max((hi - lo) * 0.1, 0.05);
+  lo -= pad; hi += pad;
+
+  const x0 = 58, x1 = W - 14, y1 = H - 40;
+  let lx = 0, row = 0;                          // the legend wraps; the plot starts below it
+  const legend = p.sigs.map(n => {
+    const w = ctx.measureText(n).width;
+    if (lx && x0 + lx + w > x1) { lx = 0; row++; }
+    lx += w + 16;
+    return [x0 + lx - w - 16, 14 + row * 14];
+  });
+  const y0 = 16 + (row + 1) * 14;
+  const X = t => x0 + (t - t0) / (t1 - t0) * (x1 - x0), Y = v => y1 - (v - lo) / (hi - lo) * (y1 - y0);
+  const [xt, xd] = ticks(t0, t1, Math.max(2, (x1 - x0) / 90));
+  const [yt, yd] = ticks(lo, hi, Math.max(2, (y1 - y0) / 45));
+
+  ctx.lineWidth = 1; ctx.strokeStyle = pal.grid; ctx.fillStyle = pal.text;
+  ctx.setLineDash([3, 4]);
+  ctx.beginPath();
+  for (const t of xt) { ctx.moveTo(X(t), y0); ctx.lineTo(X(t), y1); }
+  for (const v of yt) { ctx.moveTo(x0, Y(v)); ctx.lineTo(x1, Y(v)); }
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const t of xt) ctx.fillText(t.toFixed(xd), X(t), y1 + 5);
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (const v of yt) ctx.fillText(v.toFixed(yd), x0 - 6, Y(v));
+
+  ctx.strokeStyle = pal.axis;
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x0, y1); ctx.lineTo(x1, y1); ctx.stroke();
+  ctx.fillStyle = pal.text; ctx.font = '12px ' + pal.mono;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+  ctx.fillText('Time (s)', (x0 + x1) / 2, H - 4);
+  ctx.save(); ctx.translate(13, (y0 + y1) / 2); ctx.rotate(-Math.PI / 2); ctx.textBaseline = 'top';
+  ctx.fillText(yLabel(p.sigs), 0, -4); ctx.restore();
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
+  ctx.lineWidth = 1.5; ctx.lineJoin = 'round';
+  p.sigs.forEach((n, i) => {
+    ctx.strokeStyle = pal.s[i % pal.s.length];
+    ctx.beginPath();
+    p.data[n].forEach(([t, v], k) => k ? ctx.lineTo(X(t), Y(v)) : ctx.moveTo(X(t), Y(v)));
+    ctx.stroke();
+  });
+  ctx.restore();
+
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  p.sigs.forEach((n, i) => {
+    ctx.fillStyle = pal.s[i % pal.s.length];
+    ctx.fillText(n, ...legend[i]);
+  });
+}
+
+// ---- theme ------------------------------------------------------------
+const root = document.documentElement;
+const light = matchMedia('(prefers-color-scheme: light)');
+try { const t = localStorage.getItem('theme'); if (t) root.dataset.theme = t; } catch { /* private mode */ }
+const isDark = () => root.dataset.theme ? root.dataset.theme === 'dark' : !light.matches;
+function paintTheme() { $('theme').textContent = isDark() ? '☀' : '☾'; pal = null; mark(); }
+$('theme').onclick = () => {
+  const t = isDark() ? 'light' : 'dark';
+  root.dataset.theme = t;
+  try { localStorage.setItem('theme', t); } catch { /* private mode */ }
+  paintTheme();
+};
+light.addEventListener('change', paintTheme);
+paintTheme();
+
+// ---- the feed ---------------------------------------------------------
+const es = new EventSource('/events');
+es.addEventListener('meta', e => { if (M) return; M = JSON.parse(e.data); build(); if (S) render(); });
+es.addEventListener('state', e => {
+  S = JSON.parse(e.data);
+  $('reconnect').hidden = true;
+  if (M) render();
+});
+es.addEventListener('sample', e => { if (M) onSample(JSON.parse(e.data)); });
+es.onerror = async () => {
+  $('reconnect').hidden = false;
+  try {                                       // a 401 closes the feed for good: the session is gone
+    const r = await fetch('/', { redirect: 'manual' });
+    if (r.type === 'opaqueredirect') location.href = '/login';
+  } catch { /* still unreachable; EventSource keeps trying */ }
+};
+})();

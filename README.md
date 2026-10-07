@@ -5,48 +5,154 @@ running the `boost-fw` converter firmware, and an ITECH IT8514B electronic load.
 
 It connects to the board over a serial link, configures the control law, writes
 references and gains, streams telemetry to live plots, and exports captures to
-CSV with a metadata sidecar. The load is driven from the same window over its
+CSV with a metadata sidecar. The load is driven from the same page over its
 own port.
 
+It is a small web server that owns both serial ports, so every interlock sits
+in one place, and you use it from a browser. Its only dependency beyond the
+Python standard library is `pyserial`.
+
 ## Install
+
+On Windows, in PowerShell from the repository folder:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+On Linux, including the Raspberry Pi:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+The rest of this README shows the Windows paths. On Linux, use `.venv/bin/python`.
+
+## Set the password
+
+The server will not start without one. Set it once; you are asked twice:
+
+```powershell
+.\.venv\Scripts\python.exe -m gui --set-password
+```
+
+The password is stored in `~/hess/password` as a PBKDF2 hash, a salted,
+slow-to-compute fingerprint, so the password itself is never saved. Running the
+command again replaces it; restart the server afterwards, since it reads the
+password once at startup. With `--data DIR`, pass the same option to the server.
+
 ## Run
 
 ```powershell
-.\.venv\Scripts\python.exe -m gui.main
+.\.venv\Scripts\python.exe -m gui
 ```
 
-With no hardware on the bench, pick **Virtual device** in the board's port list
-and **Virtual load** in the load's. Both synthesise the real wire protocol, so
-everything downstream of the serial port is exercised for real.
+Open `http://localhost:8080` on the bench PC, or `http://<pi-address>:8080` from
+elsewhere on the lab subnet. Ctrl+C stops the server. Options: `--port N`,
+`--host H` (default `0.0.0.0`, all interfaces), and `--data DIR` (default `~/hess`,
+which holds the password and the `captures/` folder).
+
+Several browsers can be open at once. They share one live state, and any of them
+can operate the bench. The header shows how many are connected.
+
+**Nobody watching.** If no browser has been connected for about 10 seconds, the
+server opens the load's input (so it stops drawing current) and stops any running
+load preset. A load left drawing current with nobody watching is the worst case,
+because nothing on any screen says so. An export keeps running, since it ends by
+itself. The converters' PWM enables are physical switches, so they stay as the
+operator left them.
+
+Stopping the service (Ctrl+C, or SIGTERM from systemd) disconnects the load,
+which opens its input before the port closes.
+
+## Raspberry Pi
+
+As a systemd service, the server starts at boot and restarts after a crash. It
+needs no desktop or VNC, so Raspberry Pi OS Lite is enough. These steps assume a
+user called `pi` and the code in `/home/pi/hess-gui`. Adjust paths and the user
+name if yours differ.
+
+1. Install the tools and get the code:
+
+   ```bash
+   sudo apt install python3-venv git
+   git clone https://gitlab.gecep.ing.unlp.edu.ar/hess/hess-gui /home/pi/hess-gui
+   cd /home/pi/hess-gui && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+   ```
+
+2. Let `pi` open the serial ports (`/dev/ttyUSB*` belong to the `dialout` group),
+   then log out and back in:
+
+   ```bash
+   sudo usermod -aG dialout pi
+   ```
+
+3. Set the password. The service uses `/home/pi/hess`, the default folder for `pi`:
+
+   ```bash
+   .venv/bin/python -m gui --set-password
+   ```
+
+4. Install and start the service. `enable` starts it at every boot, and `--now`
+   starts it straight away:
+
+   ```bash
+   sudo cp deploy/hess-gui.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now hess-gui
+   ```
+
+   Open `http://<pi-address>:8080`. Follow the log with `journalctl -u hess-gui -f`.
+
+To update, run `git pull` and then `sudo systemctl restart hess-gui`. If
+`requirements.txt` changed, run `.venv/bin/pip install -r requirements.txt` first.
+
+To check that the Pi keeps up, stop the service, run
+`.venv/bin/python -m tools.bench_pipeline`, and start the service again. The tool
+reports headroom: how many times faster the Pi decodes telemetry than the board
+sends it. Under 1x, the Pi would drop rows for that signal selection. A desktop
+PC had about 30x in the worst case. A Pi 3 is expected to be around 3x, but that
+has not been measured yet.
+
+## Security
+
+One shared password protects the page, and a login lasts 30 days. The connection
+is plain HTTP, so the password crosses the network in clear text. That was a
+deliberate choice: the bench is only reachable from a lab subnet, and the
+password is there to keep a stray browser off a power converter, not to stand up
+to someone sniffing that subnet. Do not expose the server beyond that subnet.
+
+## No hardware
+
+Pick **Virtual device** for the board and **Virtual load** for the load. Both
+synthesise the real wire protocol, so everything after the serial port runs for
+real.
 
 ## Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-$env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-The suite runs entirely against the virtual devices. Tests that would drive real
-power hardware must be marked `@pytest.mark.hardware`; the default run excludes
-that marker, so connecting test equipment is never an unattended side effect.
+The suite runs against the virtual devices only. Tests that would drive real
+power hardware are marked `@pytest.mark.hardware` and skipped by default, so
+connecting test equipment is never an unattended side effect.
 
 ## Layout
 
 | path | what is in it |
 | --- | --- |
+| `gui/bench.py` | the bench: both instruments, captures, and every interlock; what the page shows and every command it can send |
+| `gui/server.py`, `gui/__main__.py` | the web server: password, live feed (Server-Sent Events), commands, downloads |
+| `gui/web/` | the page: HTML, CSS and JavaScript, no build step |
 | `gui/serial_protocol/` | the board's wire format: command frames, CRC, KLV telemetry, the signal table |
-| `gui/acquisition/` | capture workers, row reassembly, CSV export |
-| `gui/eload/` | the ITECH load: both command dialects, its controller and cards |
-| `gui/plotting/` | live plot windows |
-| `gui/` | the main window, theme, and hand-painted controls |
-| `tools/` | bench scripts run outside the GUI |
+| `gui/acquisition/` | row reassembly and the capture worker (streaming and CSV export) |
+| `gui/eload/` | the ITECH load: both command dialects, its controller and presets |
+| `deploy/` | the systemd unit for the Raspberry Pi |
+| `tools/` | bench scripts run outside the server |
 
 The host-side protocol definitions in `gui/serial_protocol/framing.py` and
 `telemetry.py` are pinned against the firmware by shared test vectors; see the

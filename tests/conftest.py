@@ -1,11 +1,4 @@
-import os
-
 import pytest
-
-
-# Qt must choose its headless backend before PyQt6 is imported. This keeps the
-# suite runnable from a terminal and in CI without changing normal GUI startup.
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 @pytest.fixture
@@ -45,52 +38,52 @@ def load(load_port):
 
 
 @pytest.fixture
-def main_window(qtbot, monkeypatch):
-    from gui import main_window as main_window_module
-    from gui.serial_protocol.virtual_port import (
-        VIRTUAL_PORT_ID,
-        VIRTUAL_PORT_LABEL,
-    )
+def bench(tmp_path, monkeypatch):
+    """A :class:`~gui.bench.Bench` writing its captures under ``tmp_path``.
 
-    from gui.eload import panel as load_panel_module
-    from gui.eload.virtual_load import VIRTUAL_LOAD_ID, VIRTUAL_LOAD_LABEL
+    Everything the browser would be sent lands in ``bench.events`` as
+    ``(event, payload)``. The bench's state lives on its own thread, so tests
+    read it through ``bench.loop.call`` or after a ``bench.command`` returns;
+    see ``helpers.py``.
+    """
+    from gui import bench as bench_module
+    from gui.serial_protocol import protocol as protocol_module
 
-    monkeypatch.setattr(
-        main_window_module,
-        "available_ports",
-        lambda: [(VIRTUAL_PORT_LABEL, VIRTUAL_PORT_ID)],
-    )
-    # The load card builds its own list from its own module, so the real ports
-    # have to be kept out of that one too -- otherwise a machine with a serial
-    # adapter plugged in runs these tests against a different device list.
-    monkeypatch.setattr(
-        load_panel_module,
-        "load_ports",
-        lambda: [(VIRTUAL_LOAD_LABEL, VIRTUAL_LOAD_ID)],
-    )
-    window = main_window_module.MainWindow()
-    qtbot.addWidget(window)
-    yield window
+    # The bench lists real ports once at start-up. Keeping them out means a
+    # machine with an adapter plugged in sees the same list as one without.
+    monkeypatch.setattr(bench_module, "real_ports", lambda: [])
+    # Ten times faster than a human needs: the interlock tests spend their
+    # time waiting for the poll to notice a switch, not testing anything about
+    # how long that takes. The three stay distinct so a test can tell which
+    # cadence the bench chose.
+    monkeypatch.setattr(bench_module, "STATUS_POLL_S", 0.05)
+    monkeypatch.setattr(bench_module, "STATUS_POLL_STREAM_S", 0.1)
+    monkeypatch.setattr(bench_module, "STATUS_POLL_QUIET_S", 0.2)
+    # An idle port releases a reply only after this much silence, because the
+    # last packet of a burst has nothing after it to show it is complete. At
+    # 50 ms that is the whole cost of every register transaction, so the poll
+    # would keep the bench's thread busy at the cadence above and eat most of
+    # the poll's 150 ms timeout. The synthetic board never splits a packet, so
+    # a short wait loses nothing.
+    monkeypatch.setattr(protocol_module, "IDLE_FLUSH_S", 0.005)
 
-    # The architecture swap animates for SLIDE_MS and keeps firing at the
-    # sub-cards afterwards. A test that flipped the switch can therefore end
-    # with the animation still running, and tearing the window down under it
-    # leaves a slot firing at a widget whose C++ half is gone -- which surfaces
-    # as an exception attributed to whichever test happens to start next.
-    window._group_anim.stop()
-    # Same hazard from the other direction: the status poll keeps firing at a
-    # port the teardown below is about to close, and a test that connected ends
-    # with it running.
-    window._status_timer.stop()
-    # Same hazard once more, from the second instrument: the load's poll and
-    # any running preset both fire at a port the teardown is about to close.
-    window.load_controller.disconnect_load()
+    events = []
+    instance = bench_module.Bench(
+        tmp_path / "captures",
+        lambda event, payload: events.append((event, payload)))
+    instance.events = events
 
-    if window._is_acquiring():
-        window.stop_acquisition()
-    port = window.serial_object
-    if port is not None and getattr(port, "is_open", False):
-        try:
-            port.close()
-        except Exception:
-            pass
+    # A test may close the bench itself (that is what shutdown does). A second
+    # close would queue work on a loop whose thread has gone and wait for it
+    # forever, so the teardown has to know.
+    close = instance.close
+    closed = []
+
+    def close_once():
+        if not closed:
+            closed.append(True)
+            close()
+
+    instance.close = close_once
+    yield instance
+    instance.close()
