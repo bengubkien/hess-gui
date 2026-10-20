@@ -233,8 +233,9 @@ function build() {
   $('play').onclick = () => post('play');
   $('pause').onclick = () => post('pause');
   buildPicker('stream'); buildPicker('export');
-  $('plot').onclick = () => {      // the plots sit below the columns: bring the new one into view
-    if (S && S.capture.stream.length) openPlot(S.capture.stream).el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  $('plot').onclick = () => {      // one new window per click
+    if (S && S.capture.stream.length && !openPlot(S.capture.stream))
+      say('The browser blocked the plot window: allow pop-ups for this page', 'error');
   };
   commit($('duration'), () => { const v = read($('duration')); if (v != null) post('export_settings', { duration: v }); });
   commit($('level'), () => { const v = read($('level')); if (v != null) post('export_settings', { level: v }); });
@@ -382,8 +383,10 @@ function render() {
   paintReadouts();
 
   // An export that has just started opens a plot of what it records, if none is open.
+  // (A pop-up needs a recent click: if the browser refuses, there is simply no plot.)
   if (c.exporting && c.run !== L.exportRun) {
     L.exportRun = c.run;
+    prune();
     if (!plots.length && c.active.length) openPlot(c.active);
   }
 }
@@ -401,33 +404,39 @@ function paintReadouts() {          // at most 8 times a second
 }
 
 // ---- plots ------------------------------------------------------------
+// Each plot is a pop-up window. This page keeps its data and draws into the
+// pop-up's canvas; the window is the plot's only chrome.
 const plots = [];
 const WINDOW_S = 10;
-let pal = null, dirty = false;
+let pal = null;
 
-function openPlot(sigs) {
-  const canvas = h('canvas'), x = h('button', { type: 'button', class: 'x', text: '✕', title: 'Close this plot' });
-  const p = { canvas, sigs: [...sigs], data: Object.fromEntries(sigs.map(s => [s, []])) };
-  p.el = h('div', { class: 'card plot' },
-    h('div', { class: 'row' }, h('b', { text: sigs.length === 1 ? sigs[0] : 'Plot ' + (++L.plotN) }), x), canvas);
-  p.ro = new ResizeObserver(() => {
-    const dpr = devicePixelRatio || 1;
+function openPlot(sigs) {                     // null if the browser blocked the pop-up
+  const win = window.open('', '_blank', 'popup,width=720,height=400');
+  if (!win) return null;
+  const doc = win.document, canvas = doc.createElement('canvas');
+  doc.title = (sigs.length === 1 ? sigs[0] : 'Plot ' + (++L.plotN)) + ' - HESS GUI';
+  doc.body.style.cssText = 'margin: 0; overflow: hidden';
+  canvas.style.cssText = 'display: block; width: 100vw; height: 100vh';
+  doc.body.append(canvas);
+  const p = { win, canvas, sigs: [...sigs], data: Object.fromEntries(sigs.map(s => [s, []])), dirty: false };
+  p.ro = new win.ResizeObserver(() => {
+    const dpr = win.devicePixelRatio || 1;
     canvas.width = Math.round(canvas.clientWidth * dpr);
     canvas.height = Math.round(canvas.clientHeight * dpr);
     mark();
   });
   p.ro.observe(canvas);
-  x.onclick = () => {
-    p.ro.disconnect(); p.el.remove(); plots.splice(plots.indexOf(p), 1);
-    $('plots-wrap').hidden = !plots.length;
-  };
   plots.push(p);
-  $('plots').append(p.el);
-  $('plots-wrap').hidden = false;
   return p;
 }
 
+function prune() {                            // forget the plots whose window was closed
+  for (let i = plots.length; i--;) if (plots[i].win.closed) { plots[i].ro.disconnect(); plots.splice(i, 1); }
+}
+addEventListener('pagehide', () => plots.forEach(p => p.win.close()));   // their data goes with this page
+
 function onSample(s) {
+  prune();
   if (s.run !== L.run) {                      // a fresh run: start every trace again
     L.run = s.run;
     for (const p of plots) for (const n of p.sigs) p.data[n] = [];
@@ -444,10 +453,12 @@ function onSample(s) {
   mark();
 }
 
-function mark() {
-  if (dirty) return;
-  dirty = true;
-  requestAnimationFrame(() => { dirty = false; pal = pal || palette(); plots.forEach(p => draw(p)); });
+function mark() {                             // each pop-up paints on its own frames: this page may be hidden
+  for (const p of plots) {
+    if (p.dirty) continue;
+    p.dirty = true;
+    p.win.requestAnimationFrame(() => { p.dirty = false; pal = pal || palette(); draw(p); });
+  }
 }
 function palette() {                          // read from the CSS, so the theme recolours the plots
   const cs = getComputedStyle(document.documentElement), g = n => cs.getPropertyValue(n).trim();
