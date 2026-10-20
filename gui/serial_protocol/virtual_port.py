@@ -33,7 +33,7 @@ from gui.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN, PROTOCOL_VERSIO
                                          to_fixed)
 from gui.serial_protocol.protocol import HessSerialPort
 
-#: Sentinel stored as the port combo userData for the test device.
+#: What the port lists offer for the test device, and what selecting it sends.
 VIRTUAL_PORT_ID = "__virtual__"
 VIRTUAL_PORT_LABEL = "Virtual device"
 
@@ -42,6 +42,21 @@ VIRTUAL_PORT_LABEL = "Virtual device"
 #: under a second of backlog; past that, a stalled consumer simply loses
 #: samples, which is what a real link does too.
 MAX_BURST = 12_000
+
+#: Board time each synthesised value is held for. The waveforms are computed
+#: once per hold and the packet repeated for every row inside it. Every row is
+#: still on the wire at the board's own period, so framing, reassembly and the
+#: time axis are exercised exactly as before; a one-millisecond step is
+#: invisible on a ten-second plot. Computing all the waveforms for each of
+#: 12,500 rows a second cost a Raspberry Pi 3 more than the decoding did, and
+#: together they were more than the Pi could do.
+HOLD_S = 0.001
+
+#: How long a read with nothing to hand over waits. A USB serial adapter
+#: delivers bytes in batches every 1-16 ms, so a reader woken every
+#: millisecond is not something a real link ever asks of it -- and on a Pi
+#: the per-wake overhead was a large share of the cost.
+IDLE_READ_S = 0.005
 
 #: The command frame's sync byte. Named apart from protocol.SYNC (0xFF, the
 #: telemetry header) because both appear in this file and confusing them would
@@ -127,6 +142,7 @@ class VirtualHessPort(HessSerialPort):
         self._rx = bytearray()
         self._t0 = time.perf_counter()
         self._generated = 0
+        self._planned = None        # the selection _generate last planned for
         self._refs = dict(DEFAULT_REFS)
 
         #: Register 0x01: whether telemetry is running.
@@ -194,7 +210,7 @@ class VirtualHessPort(HessSerialPort):
                 return chunk
         # Nothing to hand over. Pace the caller instead of letting it spin: a
         # real port would be blocking on its read timeout here.
-        time.sleep(0.001)
+        time.sleep(IDLE_READ_S)
         return b""
 
     def write(self, data) -> int:
@@ -338,19 +354,27 @@ class VirtualHessPort(HessSerialPort):
         """
         if not self._running or not self._sel:
             return
-        period = telemetry.sample_period(self._sel)
-        due = int((time.perf_counter() - self._t0) / period)
+        if self._planned != self._sel:
+            # The selection cannot change mid-run (TELEM_SEL answers BUSY), so
+            # this is worked out once per capture rather than on every read.
+            self._planned = self._sel
+            self._period = telemetry.sample_period(self._sel)
+            self._names = telemetry.names_of(self._sel)
+            self._hold = max(1, round(HOLD_S / self._period))
+        due = int((time.perf_counter() - self._t0) / self._period)
         if due <= self._generated:
             return
         # If the consumer stalled, skip the backlog rather than synthesising an
         # unbounded burst; a real link would simply have lost those samples.
-        start = max(self._generated, due - MAX_BURST)
-        names = telemetry.names_of(self._sel)
-        for k in range(start, due):
-            values = waveforms(k * period, self._refs)
+        k = max(self._generated, due - MAX_BURST)
+        while k < due:
+            # To the next hold boundary, counted from the start of the run so
+            # the steps fall in the same place however the reads are timed.
+            end = min(due, (k // self._hold + 1) * self._hold)
+            values = waveforms(k * self._period, self._refs)
             raw = {name: telemetry.BY_NAME[name].encode(values[name])
-                   for name in names}
-            for packet in telemetry.pack_row(self._sel, raw):
-                self._pending.extend(packet)
+                   for name in self._names}
+            self._pending += b"".join(telemetry.pack_row(self._sel, raw)) * (end - k)
+            k = end
         self._generated = due
 
