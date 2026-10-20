@@ -43,6 +43,11 @@ from gui.serial_protocol.virtual_port import (VIRTUAL_PORT_ID,
 # ----------------------------------------------------------------------
 # the control panel, as tables
 # ----------------------------------------------------------------------
+#: How the two converters are named wherever the interface groups by them: the
+#: control card's boxes and the signal pickers' headings.
+_BATTERY = "Converter 1 · Battery"
+_SUPERCAPACITOR = "Converter 2 · Supercapacitor"
+
 #: The control configuration bits, grouped by the converter they act on.
 #:
 #: The two converters are not interchangeable and the bits are not symmetric --
@@ -53,12 +58,12 @@ from gui.serial_protocol.virtual_port import (VIRTUAL_PORT_ID,
 #: Each group is (caption, signal path, rows); each row is (flag, checkbox
 #: text, status-bar chip, tooltip).
 _PI_GROUPS = (
-    ("Converter 1 · Battery", "v_sc → i_bat", (
+    (_BATTERY, "v_sc → i_bat", (
         (ControlFlag.CASCADE_VSC, "Outer voltage loop", "PI_V-1",
          "On: the supercapacitor voltage PI sets i_bat_ref.\n"
          "Off: i_bat_ref comes from the Reference card."),
     )),
-    ("Converter 2 · Supercapacitor", "v_bus → i_sc", (
+    (_SUPERCAPACITOR, "v_bus → i_sc", (
         (ControlFlag.CASCADE_VBUS, "Outer voltage loop", "PI_V-2",
          "On: the bus voltage PI sets i_sc_ref.\n"
          "Off: i_sc_ref comes from the Reference card."),
@@ -72,7 +77,7 @@ _PI_GROUPS = (
 #: match the PI ones; the paths differ because there is no cascade here -- the
 #: surface goes straight to a duty cycle.
 _STC_GROUPS = (
-    ("Converter 1 · Battery", "s → d_1", (
+    (_BATTERY, "s → d_1", (
         (ControlFlag.CROSS_SURFACE_BAT, "Cross-coupled surface", "XS-1",
          "On: s = (i_bat − i_bat_ref) + k_1·(v_sc − v_sc_ref). Also corrects "
          "v_sc.\nOff: s = i_bat − i_bat_ref. Plain current."),
@@ -80,7 +85,7 @@ _STC_GROUPS = (
          "On: λ climbs while |s| is outside the detector tube and falls "
          "inside it; α = ζ·λ.\nOff: both hold the values in the boxes below."),
     )),
-    ("Converter 2 · Supercapacitor", "s → d_2", (
+    (_SUPERCAPACITOR, "s → d_2", (
         (ControlFlag.CROSS_SURFACE_SC, "Cross-coupled surface", "XS-2",
          "On: s = (v_bus − v_bus_ref) + k_2·(i_sc − i_sc_ref). Regulates the "
          "bus.\nOff: s = i_sc − i_sc_ref. Plain current."),
@@ -109,6 +114,21 @@ _SHARED_GROUP = ("Both converters", "w → u", (
      "Adds d_ff = 1 − v_sc / v_bus_ref to both duty cycles.\nSummed after "
      "the controller, so it applies under PI and STC alike."),
 ))
+
+#: Where each signal sits in the pickers: (box heading, short label). The box
+#: names the converter, so the short label leaves it out; the full label stays
+#: for plots, readouts and the reference card, which have no box around them.
+#: The bus belongs to neither converter, so its box takes the shared card's
+#: name. Order within a box is the telemetry display order.
+_SIGNAL_PICKER = {
+    "i_bat": (_BATTERY, "Current"), "v_bat": (_BATTERY, "Voltage"),
+    "s_1": (_BATTERY, "Sliding surface"), "alpha_1": (_BATTERY, "Integral gain"),
+    "lambda_1": (_BATTERY, "Proportional gain"), "d_1": (_BATTERY, "Duty cycle"),
+    "i_sc": (_SUPERCAPACITOR, "Current"), "v_sc": (_SUPERCAPACITOR, "Voltage"),
+    "s_2": (_SUPERCAPACITOR, "Sliding surface"), "alpha_2": (_SUPERCAPACITOR, "Integral gain"),
+    "lambda_2": (_SUPERCAPACITOR, "Proportional gain"), "d_2": (_SUPERCAPACITOR, "Duty cycle"),
+    "v_bus": (_SHARED_GROUP[0], "Bus voltage"),
+}
 
 #: (label, flag contributed to the word, groups, tooltip, shared-card rows).
 _ARCHITECTURES = (
@@ -1511,6 +1531,7 @@ def meta() -> dict:
         "protocol": telemetry.PROTOCOL_VERSION,
         "signals": [
             {"name": s.name, "label": s.label, "group": s.group,
+             "heading": _SIGNAL_PICKER[s.name][0], "short": _SIGNAL_PICKER[s.name][1],
              "unit": s.unit, "tip": (
                  f"{s.name}{f' [{s.unit}]' if s.unit else ' (dimensionless)'}\n"
                  f"{s.bits}-bit {'signed' if s.signed else 'unsigned'}, "

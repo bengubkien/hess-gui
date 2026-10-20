@@ -30,7 +30,6 @@ let M = null;                       // meta: the tables, once
 let S = null;                       // the newest state
 let SIG = {}, REF = {};             // meta.signals / meta.references by name
 const L = {                         // local, per-browser
-  group: {},                        // signal group pill, per card
   ref: null, refSrv: undefined,     // reference channel picked; board value last seen for it
   gainSrv: {},                      // board value last seen per gain box
   mode: null, initMode: false, initSp: false,
@@ -134,21 +133,22 @@ function flashControls(k) {
 }
 
 function buildPicker(kind) {
-  seg($(kind + '-group'), M.groups.map(g => [g, g]), g => { L.group[kind] = g; showGroup(kind); });
-  $(kind + '-sigs').append(...M.signals.map(s => {
+  // One box per converter, headed the way the control card names it. The box
+  // says which converter, so the rows carry the short label; the full one is
+  // in the tooltip.
+  const boxes = new Map();
+  for (const s of M.signals) {
     const cb = h('input', { type: 'checkbox' });
     cb.dataset.name = s.name;
     cb.onchange = () => post('select', { kind, name: s.name, on: cb.checked });
-    const lab = h('label', { class: 'chk', title: s.tip }, cb, h('span', { text: s.label }));
-    lab.dataset.group = s.group;
-    return lab;
-  }));
-  L.group[kind] = M.groups[0];
-  showGroup(kind);
-}
-function showGroup(kind) {
-  setSeg($(kind + '-group'), L.group[kind], true);
-  for (const lab of qa('label', $(kind + '-sigs'))) lab.hidden = lab.dataset.group !== L.group[kind];
+    if (!boxes.has(s.heading))      // the converters sit side by side; the shared box spans both
+      boxes.set(s.heading, h('div', { class: s.heading === M.control.shared.caption ? 'sub wide' : 'sub' },
+        h('div', { class: 'sub-head' }, h('span', { class: 'cap', text: s.heading }))));
+    boxes.get(s.heading).append(h('label', { class: 'chk', title: s.label + '\n' + s.tip },
+      cb, h('span', { text: s.short })));
+  }
+  const order = [...M.control.architectures[0].groups.map(g => g.caption), M.control.shared.caption];
+  $(kind + '-sigs').append(...[...boxes].sort(([a], [b]) => order.indexOf(a) - order.indexOf(b)).map(([, box]) => box));
 }
 
 function buildControl() {
@@ -165,7 +165,7 @@ function buildControl() {
                   h('div', { class: 'stack' }, ...C.shared.flags.map(flag))];
   const stc = archs.findIndex(a => a.name === 'STC');
   if (stc >= 0) shared.push(arch(stc, gainsWell()));
-  $('ctrl').append(...archs.map((a, i) => arch(i, ...a.groups.map(g => sub(g.caption, g.path, ...g.flags.map(flag))))),
+  $('ctrl-body').append(...archs.map((a, i) => arch(i, ...a.groups.map(g => sub(g.caption, g.path, ...g.flags.map(flag))))),
                    sub(C.shared.caption, C.shared.path, ...shared));
 }
 
@@ -285,6 +285,58 @@ function renderFlash(k, f) {
   k.image.title = img ? img.path : '';
 }
 
+// Run change(), which shows and hides things inside box, and let the box grow
+// or shrink to its new height instead of snapping. change() returns the
+// elements that just appeared; they fade in. `animate` false (the first
+// render) or reduced motion: just change.
+function resize(box, change, animate = true) {
+  const from = box.offsetHeight, entering = change() || [];
+  if (!animate || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const to = box.offsetHeight;
+  for (const el of entering) { el.classList.remove('enter'); void el.offsetWidth; el.classList.add('enter'); }
+  if (from === to) return;
+  const token = box._resize = {};
+  box.style.height = from + 'px';
+  void box.offsetHeight;                    // commit the start height before the end one
+  box.classList.add('sizing');
+  box.style.height = to + 'px';
+  const done = () => {
+    if (box._resize !== token) return;      // a newer change owns the box now
+    box.classList.remove('sizing'); box.style.height = '';
+  };
+  box.addEventListener('transitionend', done, { once: true });
+  setTimeout(done, 400);                    // if the transition never fires (hidden tab)
+}
+
+// Show one pane of the Acquisition card.
+let pane = null;
+function showPane(kind) {
+  if (kind === pane) return;
+  const first = pane === null;
+  pane = kind;
+  resize($('swap'), () => {
+    for (const k of ['stream', 'export']) $(k).hidden = k !== kind;
+    return [$(kind)];
+  }, !first);
+}
+
+// Show the groups of one control architecture.
+let arch = null;
+function showArch(n) {
+  if (n === arch) return;
+  const first = arch === null;
+  arch = n;
+  resize($('ctrl-body'), () => {
+    const shown = [];
+    for (const el of qa('[data-arch]')) {
+      const on = +el.dataset.arch === n;
+      if (el.hidden && on) shown.push(el);
+      el.hidden = !on;
+    }
+    return shown;
+  }, !first);
+}
+
 function renderPicker(kind, enabled) {
   $(kind + '-sigs').disabled = !enabled;
   for (const cb of qa('input', $(kind + '-sigs'))) cb.checked = S.capture[kind].includes(cb.dataset.name);
@@ -318,7 +370,7 @@ function renderExport(c) {
 
 function renderControl(ctl, connected) {
   setSeg($('arch'), ctl.arch, ctl.arch_enabled, ctl.arch_tip);
-  for (const el of qa('[data-arch]')) el.hidden = +el.dataset.arch !== ctl.arch;
+  showArch(ctl.arch);
   for (const cb of qa('[data-flag]')) {
     const f = ctl.flags[cb.dataset.flag];
     cb.checked = f.checked;
@@ -401,11 +453,14 @@ function render() {
   renderLink(links.load, S.ports, !l.connected, l.connected);
 
   setSeg($('mode'), c.mode, B.connected && !c.exporting);
+  showPane(c.mode || 'stream');
   $('play').disabled = !(B.connected && !c.running && c.mode);
   $('pause').disabled = !c.running;
+  $('plot').hidden = c.mode === 'export';
+  $('plot').disabled = !c.stream.length;
+  $('plot').title = c.stream.length ? 'Open a plot showing the ticked signals' : 'Tick a signal to plot';
   renderPicker('stream', B.connected);
   renderPicker('export', !c.exporting);
-  $('plot-hint').textContent = c.stream.length ? '' : 'Tick a signal to plot';
   renderExport(c);
 
   renderControl(S.control, B.connected);

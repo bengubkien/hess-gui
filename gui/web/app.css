@@ -108,6 +108,14 @@ button.armed { background: var(--err); color: var(--bg); border-color: var(--err
 .seg button:disabled { background: transparent; opacity: .6; }
 .seg button.on:disabled { background: var(--border); color: var(--muted); opacity: 1; }
 
+/* A box that swaps its contents (Acquisition's panes, Control's architectures)
+   animates between the old and the new height; see resize() in app.js. */
+.pane { display: flex; flex-direction: column; gap: 6px; min-width: 0; }.sizing { overflow: hidden; transition: height .22s ease; }
+#stream-sigs, #export-sigs { display: grid; grid-template-columns: 1fr 1fr; align-items: stretch; }
+#stream-sigs .wide, #export-sigs .wide { grid-column: 1 / -1; }
+.pane.enter { animation: pane-in .22s ease; }
+@keyframes pane-in { from { opacity: 0; } }
+
 /* ---- cards' contents ------------------------------------------------- */
 .files { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; font-size: 12px; }
 .files li { display: flex; flex-wrap: wrap; gap: 0 10px; }
