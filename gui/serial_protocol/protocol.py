@@ -76,7 +76,9 @@ class HessSerialPort(Serial):
         self.overflows = 0          # times the buffer was dumped for lagging
         self.rejects = Counter()    # reason -> count, for diagnostics
         self.responses_bad_crc = 0
-        self._responses = deque()
+        # Bounded: a reply nobody waits for -- a stop sent on the way out --
+        # stays queued now that a transaction takes only its own.
+        self._responses = deque(maxlen=64)
         self._resp_lock = threading.Lock()
         self._last_growth = time.monotonic()
 
@@ -176,10 +178,20 @@ class HessSerialPort(Serial):
             self._responses.clear()
         return out
 
-    def drop_responses(self) -> None:
-        """Throw away queued replies, so a stale one cannot answer a new ask."""
+    def _claim(self, op: int, address: int):
+        """Remove and return the oldest reply to ``(op, address)``, or None.
+
+        Only that one. Two threads can be waiting at once -- the status poll
+        while a capture starts or stops -- and taking every reply would hand
+        one of them the other's answer to throw away: a stream that then fails
+        to start with a message blaming the firmware.
+        """
         with self._resp_lock:
-            self._responses.clear()
+            for response in self._responses:
+                if response.op == op and response.address == address:
+                    self._responses.remove(response)
+                    return response
+        return None
 
     def transact(self, op: int, address: int, value: int = 0,
                  timeout: float = 0.25, pump: bool = True):
@@ -194,15 +206,18 @@ class HessSerialPort(Serial):
                 worker already owns the port; then this only drains what that
                 worker's reads have queued.
         """
-        self.drop_responses()
+        # A reply still queued for this same question answers an earlier ask
+        # that gave up waiting; it must not answer this one.
+        while self._claim(op, address) is not None:
+            pass
         self.send_frame(op, address, value)
         deadline = time.monotonic() + timeout
         while True:
             if pump:
                 self.read_packets(block=False)
-            for response in self.take_responses():
-                if response.address == address and response.op == op:
-                    return response
+            response = self._claim(op, address)
+            if response is not None:
+                return response
             if time.monotonic() >= deadline:
                 return None
             # Polling rather than blocking on the port keeps `timeout` the only

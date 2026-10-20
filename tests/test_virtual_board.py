@@ -259,3 +259,17 @@ def test_invalid_register_operations_are_explicitly_refused(
 
     assert not response.ok
     assert response.status == status
+
+
+def test_a_transaction_takes_only_its_own_reply(virtual_port):
+    """Two askers can be waiting at once -- the status poll while a capture
+    starts or stops -- and neither may throw the other's answer away.
+
+    Before, every transaction emptied the reply queue on the way in and took
+    whatever it found on the way out, so a poll landing in the middle of a
+    capture's start could make the start fail with a firmware-mismatch error.
+    """
+    virtual_port.send_frame(Op.READ, Register.STATUS)    # someone else's ask
+    assert virtual_port.read_register(Register.PROTOCOL).value == 3
+    assert [r.address for r in pump_responses(virtual_port)] == [
+        Register.STATUS]

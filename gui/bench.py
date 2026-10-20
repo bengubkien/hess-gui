@@ -411,7 +411,11 @@ class Bench:
     # ------------------------------------------------------------------
     @property
     def connected(self) -> bool:
-        return self.port is not None and self.port.is_open
+        """A port is open *and* has been checked. Not during the settle delay:
+        until the presence check passes, nothing is known to be on the other
+        end, and a stream started then would talk to whatever is."""
+        return (self.port is not None and self.port.is_open
+                and not self.connecting)
 
     def _acquiring(self) -> bool:
         return self.capture is not None and self.capture.is_alive()
@@ -772,9 +776,11 @@ class Bench:
             return
         self.port, self.port_label, self.connecting = link, label, True
         self._say(f"Connecting to: {label}...", "info")
-        self.loop.later(settle, self._on_connected)
+        self.loop.later(settle, self._on_connected, link)
 
-    def _on_connected(self):
+    def _on_connected(self, link):
+        if link is not self.port:
+            return          # disconnected during the settle; maybe reconnected
         self.connecting = False
         if not self.connected:
             self._say("Connection lost during initialization", "error")
@@ -810,6 +816,7 @@ class Bench:
             except Exception:
                 pass
         self.port = None
+        self.connecting = False
         # Nothing is known about any board any more, which is a different
         # thing from knowing a bit is clear.
         self.board_config = None

@@ -6,6 +6,8 @@ out. They are enforced by the bench now, so each interlock is checked twice: the
 view says the control is dead *and* the command is refused -- a stale tab, a
 second tab or a script posting by hand must not get round it.
 """
+import time
+
 import pytest
 
 from gui import bench as bench_module
@@ -465,6 +467,49 @@ def test_streaming_selected_before_connecting_starts_when_the_board_answers(
 
     connect_virtual(bench)
     wait_until(lambda: samples(bench))
+
+
+def test_nothing_streams_from_a_port_that_has_not_been_checked(
+    bench, monkeypatch
+):
+    """A real port settles for a moment before its presence check, and is not
+    connected until that check passes.
+
+    Picking Streaming in that window used to start a capture on whatever was
+    on the other end -- found by connecting to the wrong COM port, which
+    answered with a stream error blaming the firmware.
+    """
+    monkeypatch.setattr(bench_module, "HessSerialPort",
+                        lambda *args, **kwargs: VirtualHessPort())
+    monkeypatch.setattr(bench_module, "SETTLE_S", 0.3)
+
+    bench.command("connect", {"port": "COM99"})
+    bench.command("set_mode", {"mode": "stream"})
+    state = view(bench)
+    assert not state["board"]["connected"] and state["board"]["connecting"]
+    assert not state["capture"]["running"]
+    assert refused(bench, "set_arch", {"index": 1}) == \
+        "Refused: serial not connected"
+
+    # Once the board has answered, the stream that was asked for starts.
+    wait_until(lambda: samples(bench))
+
+
+def test_a_connect_abandoned_during_its_settle_does_not_come_back(
+    bench, monkeypatch
+):
+    monkeypatch.setattr(bench_module, "HessSerialPort",
+                        lambda *args, **kwargs: VirtualHessPort())
+    monkeypatch.setattr(bench_module, "SETTLE_S", 0.2)
+
+    bench.command("connect", {"port": "COM99"})
+    bench.command("disconnect")
+    connect_virtual(bench)
+    port = bench.port
+    time.sleep(0.4)     # past the first attempt's settle
+
+    assert bench.port is port and bench.connected
+    assert bench.status[0] != "Connection lost during initialization"
 
 
 def test_disconnecting_stops_a_running_capture(bench):
