@@ -112,6 +112,8 @@ button.armed { background: var(--err); color: var(--bg); border-color: var(--err
 .files { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; font-size: 12px; }
 .files li { display: flex; flex-wrap: wrap; gap: 0 10px; }
 .files li > :first-child { flex: 1 1 100%; font-family: var(--mono); word-break: break-all; }
+.flash { display: flex; align-items: center; gap: 8px; }
+.flash progress { flex: 1; min-width: 0; height: 6px; accent-color: var(--accent); }
 .meas { display: flex; gap: 10px; }
 .meas span { flex: 1; display: flex; align-items: baseline; gap: 5px; font: 12px var(--mono); }
 .meas b { color: var(--muted); }

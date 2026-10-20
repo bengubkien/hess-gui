@@ -8,7 +8,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=pi
-SupplementaryGroups=dialout
+SupplementaryGroups=dialout plugdev
 WorkingDirectory=/home/pi/hess-gui
 ExecStart=/home/pi/hess-gui/.venv/bin/python -m gui --data /home/pi/hess
 Restart=on-failure

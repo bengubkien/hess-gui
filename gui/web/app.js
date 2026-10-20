@@ -107,9 +107,30 @@ function linkCard(root, m, connect, disconnect) {
   k.go.onclick = () => k.port.value && post(connect, { port: k.port.value, baud: k.baud.value });
   k.upd.onclick = () => post('refresh_ports');
   k.off.onclick = () => post(disconnect);
+  k.row = h('div', { class: 'row' }, k.upd, k.off);
   root.append(h('h2', { text: root.dataset.title }), field('Port', k.port), field('Baud rate', k.baud),
-              k.go, h('div', { class: 'row' }, k.upd, k.off));
+              k.go, k.row);
   return k;
+}
+
+// FLASH joins the board card's button row; its progress and the image go under it.
+function flashControls(k) {
+  k.flash = h('button', { type: 'button', text: 'FLASH' });
+  k.bar = h('progress', { max: 100 });
+  k.phase = h('span', { class: 'hint' });
+  k.image = h('span', { class: 'hint' });
+  k.progress = h('div', { class: 'flash' }, k.bar, k.phase);
+  k.flash.onclick = () => {
+    const img = S.flash.image;
+    if (confirm(`Write ${img.name} (${img.commit || 'no commit'}, ${img.time}) to the board's flash?\n\n`
+      + 'While the FPGA reconfigures, its logic is not running: the PWM switches do nothing '
+      + 'and the gate-drive pins float.\n\n'
+      + 'Open both PWM switches and de-energize the power stage before going on. '
+      + 'The board is disconnected for the write, a minute or two.'))
+      post('flash', { confirmed: true });
+  };
+  k.row.append(k.flash);
+  k.row.after(k.progress, k.image);
 }
 
 function buildPicker(kind) {
@@ -228,6 +249,7 @@ function build() {
   SIG = Object.fromEntries(M.signals.map(s => [s.name, s]));
   REF = Object.fromEntries(M.references.map(r => [r.name, r]));
   links.board = linkCard($('link-board'), M.board, 'connect', 'disconnect');
+  flashControls(links.board);
   links.load = linkCard($('link-load'), M.load, 'load_connect', 'load_disconnect');
   seg($('mode'), [['stream', 'Streaming'], ['export', 'Export']], v => post('set_mode', { mode: v }));
   $('play').onclick = () => post('play');
@@ -249,6 +271,18 @@ function renderLink(k, ports, idle, connected) {
   setOptions(k.port, [...ports, k.virtual]);
   k.port.disabled = k.baud.disabled = k.go.disabled = k.upd.disabled = !idle;
   k.off.disabled = !connected;
+}
+
+function renderFlash(k, f) {
+  k.flash.disabled = !f.enabled;
+  k.flash.title = f.tip;
+  k.progress.hidden = !f.running;
+  if (f.percent == null) k.bar.removeAttribute('value');   // indeterminate between bars
+  else k.bar.value = f.percent;
+  k.phase.textContent = f.running ? (f.phase || '') + (f.percent == null ? '' : ` ${f.percent.toFixed(0)}%`) : '';
+  const img = f.image;
+  k.image.textContent = img ? [img.name, img.time, img.commit].filter(Boolean).join(' · ') : 'No firmware image';
+  k.image.title = img ? img.path : '';
 }
 
 function renderPicker(kind, enabled) {
@@ -362,7 +396,8 @@ function render() {
   const B = S.board, c = S.capture, l = S.load;
   $('viewers').hidden = S.viewers <= 1;
   $('viewers').textContent = S.viewers + ' viewers';
-  renderLink(links.board, S.ports, !B.connected && !B.connecting, B.connected);
+  renderLink(links.board, S.ports, !B.connected && !B.connecting && !S.flash.running, B.connected);
+  renderFlash(links.board, S.flash);
   renderLink(links.load, S.ports, !l.connected, l.connected);
 
   setSeg($('mode'), c.mode, B.connected && !c.exporting);

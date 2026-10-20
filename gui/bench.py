@@ -27,6 +27,7 @@ from gui.eload.presets import PRESETS
 from gui.eload.protocol import BAUD_RATES as LOAD_BAUD_RATES
 from gui.eload.protocol import DEFAULT_BAUD as LOAD_DEFAULT_BAUD
 from gui.eload.virtual_load import VIRTUAL_LOAD_ID, VIRTUAL_LOAD_LABEL
+from gui.flasher import parse_line
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.commands import STATUS_MASK, BoardStatus, ControlFlag
 from gui.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
@@ -264,9 +265,11 @@ class Bench:
     captures -- directory the CSV exports are written to
     publish  -- ``publish(event, payload)`` sends to every browser; called
                 from the bench thread and from the capture thread
+    flasher  -- the :class:`~gui.flasher.Flasher` FLASH runs, or None for a
+                bench that cannot write the board's flash
     """
 
-    def __init__(self, captures, publish):
+    def __init__(self, captures, publish, flasher=None):
         self.captures = Path(captures)
         self.captures.mkdir(parents=True, exist_ok=True)
         self._publish = publish
@@ -278,6 +281,18 @@ class Bench:
         self.port_label = None
         self.connecting = False
         self.ports = []
+        # (port, baud) of the last real port connected to, so a flash can
+        # reconnect to the board it took the link from.
+        self._link = None
+
+        # The flash write. Its own flag rather than asking the flasher: the
+        # write is over when its result has been handled here, not when the
+        # loader exits.
+        self.flasher = flasher
+        self.flashing = False
+        self.flash_phase = None
+        self.flash_percent = None
+        self._flash_reconnect = None
 
         # The panel: what the operator asked for. Ticks on both architecture
         # pages are kept, so switching back finds the page as it was left.
@@ -328,6 +343,8 @@ class Bench:
                 self._stop_capture()
             self.load.disconnect_load()
             self._cancel_poll()
+            if self.flasher is not None:
+                self.flasher.stop()
             if self.port is not None:
                 try:
                     self.port.close()
@@ -764,6 +781,8 @@ class Bench:
     def cmd_connect(self, port: str, baud=921600):
         if self.connected or self.connecting:
             return
+        if self.flashing:
+            raise ValueError("the board is being flashed")
         try:
             if port == VIRTUAL_PORT_ID:
                 link, label, settle = VirtualHessPort(), VIRTUAL_PORT_LABEL, 0
@@ -771,6 +790,7 @@ class Bench:
                 link = HessSerialPort(port, int(baud), bytesize=8, stopbits=1,
                                       timeout=1.0)
                 label, settle = port, SETTLE_S
+                self._link = (port, baud)
         except Exception as exc:
             self._say(f"Connection failed: {exc}", "error")
             return
@@ -826,6 +846,129 @@ class Bench:
         self.board_refs = {}
         self._cancel_poll()
         self._say(f"Disconnected from: {self.port_label}", "error")
+
+    # ------------------------------------------------------------------
+    # commands: the board's flash
+    # ------------------------------------------------------------------
+    def _flash_state(self):
+        """(enabled, tooltip) for FLASH. The first line of the tip is the
+        refusal, so it names what to do about it.
+
+        A board that is not connected may be flashed, and has to be: one with
+        no firmware never answers. Its switches are then unknown, which the
+        confirmation in the browser asks the operator about instead. A board
+        that is connected has to report both switches open: while the FPGA
+        reconfigures its logic is not running, the PWM enables read by it do
+        nothing, and the gate-drive pins float.
+        """
+        if self.flasher is None:
+            return False, "This server was started without a firmware image."
+        problem = self.flasher.problem()
+        if problem:
+            return False, problem
+        if self.flashing:
+            return False, "The board is being flashed."
+        if self.connecting:
+            return False, "Wait for the connection to finish."
+        if self.connected and self.port_label == VIRTUAL_PORT_LABEL:
+            return False, ("Disconnect the virtual device first: FLASH writes "
+                           "the real board, and the check after it would ask "
+                           "the virtual one.")
+        if self._exporting():
+            return False, ("Stop the export first: disconnecting for the write "
+                           "would cut the capture short.")
+        if self.load.input_on or self.load.running_preset is not None:
+            return False, ("Open the load's input first: nothing should be "
+                           "drawing current while the converters are "
+                           "uncontrolled.")
+        if self.connected and self._stages_live():
+            if self.board_status is None:
+                return False, ("The board has not reported its PWM switches. "
+                               "Disconnect to flash it anyway.")
+            names = []
+            if self.board_status & BoardStatus.PWM_SC:
+                names.append("converter 2 (supercapacitor)")
+            if self.board_status & BoardStatus.PWM_BAT:
+                names.append("converter 1 (battery)")
+            return False, ("Open the PWM enable of " + " and ".join(names)
+                           + " first: while the FPGA reconfigures, its logic "
+                           "stops and the gate-drive pins float.")
+        return True, (f"Write {self.flasher.image.name} to the board's "
+                      "configuration flash with openFPGALoader.\nThe board is "
+                      "disconnected for the write, a minute or two, and "
+                      "reconnected after it.")
+
+    def cmd_flash(self, confirmed=False):
+        """Write the firmware image to the board's flash.
+
+        ``confirmed`` is the operator's word, from the dialog in the browser,
+        that the power stage is de-energized: the one thing the bench cannot
+        check for a board that does not answer.
+        """
+        enabled, tip = self._flash_state()
+        if not enabled:
+            raise ValueError(tip.splitlines()[0])
+        if confirmed is not True:
+            raise ValueError("confirm that both PWM switches are open and the "
+                             "power stage is de-energized")
+        reconnect = self._link if self.connected else None
+        if self.port is not None:
+            self.cmd_disconnect()
+        try:
+            self.flasher.start(
+                lambda text: self._from_flasher(self._flash_line, text),
+                lambda code, tail: self._from_flasher(self._flash_done, code,
+                                                      tail))
+        except OSError as exc:
+            self._say(f"Flash did not start: {exc}", "error")
+            return
+        self.flashing = True
+        self.flash_phase, self.flash_percent = "Starting", None
+        self._flash_reconnect = reconnect
+        self._say(f"Flashing {self.flasher.image.name}...", "info")
+
+    def _from_flasher(self, fn, *args):
+        """Loader thread. A write killed by shutdown reports after the loop
+        has gone, and there is nobody left to tell."""
+        try:
+            self.loop.post(fn, *args)
+        except RuntimeError:
+            pass
+
+    def _flash_line(self, text):
+        """One line from the loader: a progress redraw, or a step's name."""
+        progress = parse_line(text)
+        if progress is None:
+            phase, percent = text, None
+        else:
+            phase, percent = progress
+            phase = phase or self.flash_phase
+        # The bar redraws far more often than a browser needs; whole percents
+        # are enough.
+        if (phase, None if percent is None else int(percent)) != (
+                self.flash_phase, None if self.flash_percent is None
+                else int(self.flash_percent)):
+            self._changed()
+        self.flash_phase, self.flash_percent = phase, percent
+
+    def _flash_done(self, code, tail):
+        self.flashing = False
+        self.flash_phase = self.flash_percent = None
+        reconnect, self._flash_reconnect = self._flash_reconnect, None
+        if code != 0:
+            # Not reconnected: "did not answer" would write over the reason,
+            # and a board whose write failed may well not.
+            last = tail[-1] if tail else "no output"
+            self._say(f"Flash failed (exit {code}): {last}", "error")
+            return
+        if reconnect is None:
+            self._say(f"Firmware written: {self.flasher.image.name}. Connect "
+                      "to check it", "success")
+            return
+        self._say(f"Firmware written: {self.flasher.image.name}", "success")
+        # The presence check on the way in is the check of the new image: a
+        # mismatched one gets the same refusal as any other.
+        self.cmd_connect(*reconnect)
 
     # ------------------------------------------------------------------
     # commands: control configuration
@@ -1210,6 +1353,7 @@ class Bench:
             "ports": self.ports,
             "board": {"connected": connected, "connecting": self.connecting,
                       "port": self.port_label if connected else None},
+            "flash": self._flash_view(),
             "capture": self._capture_view(),
             "control": {
                 "arch": self.arch,
@@ -1223,6 +1367,17 @@ class Bench:
             "refs": {name: self.board_refs.get(register)
                      for name, register in REFERENCE_REGISTERS.items()},
             "load": self._load_view(),
+        }
+
+    def _flash_view(self) -> dict:
+        enabled, tip = self._flash_state()
+        return {
+            "enabled": enabled,
+            "tip": tip,
+            "running": self.flashing,
+            "phase": self.flash_phase,
+            "percent": self.flash_percent,
+            "image": self.flasher.image_info() if self.flasher else None,
         }
 
     def _capture_view(self) -> dict:

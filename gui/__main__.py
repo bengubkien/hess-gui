@@ -2,8 +2,10 @@
 
     python -m gui --set-password        choose the password, once
     python -m gui [--host H] [--port P] [--data DIR]
+                  [--firmware POF] [--loader PROGRAM]
 
-The data directory holds the password hash and the captures/ folder.
+The data directory holds the password hash and the captures/ folder. The
+firmware image is what FLASH writes to the board, with the loader named.
 """
 import argparse
 import getpass
@@ -12,6 +14,7 @@ import sys
 from pathlib import Path
 
 from gui.bench import Bench
+from gui.flasher import Flasher
 from gui.server import App, Hub, hash_password, make_server
 
 
@@ -24,6 +27,11 @@ def main():
                         help="password and captures (default: ~/hess)")
     parser.add_argument("--set-password", action="store_true",
                         help="choose the password and exit")
+    parser.add_argument("--firmware", type=Path,
+                        default=Path.home() / "boost-fw" / "boost.pof",
+                        help="image FLASH writes (default: ~/boost-fw/boost.pof)")
+    parser.add_argument("--loader", default="openFPGALoader",
+                        help="openFPGALoader program (default: on the PATH)")
     args = parser.parse_args()
     password_file = args.data / "password"
 
@@ -42,7 +50,8 @@ def main():
                  f"--data {args.data}")
 
     hub = Hub()
-    bench = Bench(args.data / "captures", hub.publish)
+    bench = Bench(args.data / "captures", hub.publish,
+                  Flasher([args.loader], args.firmware))
     app = App(bench, hub, password_file.read_text())
     server = make_server(app, args.host, args.port)
 

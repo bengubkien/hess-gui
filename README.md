@@ -51,8 +51,9 @@ password once at startup. With `--data DIR`, pass the same option to the server.
 
 Open `http://localhost:8080` on the bench PC, or `http://<pi-address>:8080` from
 elsewhere on the lab subnet. Ctrl+C stops the server. Options: `--port N`,
-`--host H` (default `0.0.0.0`, all interfaces), and `--data DIR` (default `~/hess`,
-which holds the password and the `captures/` folder).
+`--host H` (default `0.0.0.0`, all interfaces), `--data DIR` (default `~/hess`,
+which holds the password and the `captures/` folder), and `--firmware POF` and
+`--loader PROGRAM` for the Flash button (see below).
 
 Several browsers can be open at once. They share one live state, and any of them
 can operate the bench. The header shows how many are connected.
@@ -66,6 +67,32 @@ operator left them.
 
 Stopping the service (Ctrl+C, or SIGTERM from systemd) disconnects the load,
 which opens its input before the port closes.
+
+## Flashing the board
+
+**FLASH**, in the Connection card, writes the firmware image to the DE10-Lite's
+configuration flash through its USB-Blaster, with
+[openFPGALoader](https://github.com/trabucayre/openFPGALoader). The board boots
+that image at every power-up. FLASH works on a board that is not connected,
+which is the point: a board with no firmware never answers on the serial port.
+
+The image defaults to `~/boost-fw/boost.pof`, a clone of the firmware repository
+next to this one; `--firmware POF` names another. `--loader PROGRAM` names the
+loader if it is not on the `PATH`. The line under the button shows the image's
+date and the commit that last changed it.
+
+If a board is connected, it is disconnected for the write and reconnected after
+it, and the usual check of register 0x71 is what checks the new image. FLASH is
+refused while an export runs, while the load's input is on, while a connected
+board reports a PWM switch closed, and while the virtual device is connected.
+While the FPGA reconfigures, its logic is not running: the PWM switches do
+nothing and the gate-drive pins float. So the page also asks the operator to
+confirm that the power stage is de-energized.
+
+On the Pi, the service user needs openFPGALoader's udev rule
+(`99-openfpgaloader.rules`, copied to `/etc/udev/rules.d/`) and the `plugdev`
+group to open the blaster. The blaster must not be exported over USB/IP at the
+same time.
 
 ## Raspberry Pi
 
@@ -147,6 +174,7 @@ connecting test equipment is never an unattended side effect.
 | --- | --- |
 | `gui/bench.py` | the bench: both instruments, captures, and every interlock; what the page shows and every command it can send |
 | `gui/server.py`, `gui/__main__.py` | the web server: password, live feed (Server-Sent Events), commands, downloads |
+| `gui/flasher.py` | runs openFPGALoader for FLASH and reads its progress |
 | `gui/web/` | the page: HTML, CSS and JavaScript, no build step |
 | `gui/serial_protocol/` | the board's wire format: command frames, CRC, KLV telemetry, the signal table |
 | `gui/acquisition/` | row reassembly and the capture worker (streaming and CSV export) |

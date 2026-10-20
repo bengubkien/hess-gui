@@ -28,3 +28,6 @@ htmlcov/
 # Bench output
 *.csv
 *.meta.json
+
+# Binaries
+!*.pof
