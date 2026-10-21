@@ -17,9 +17,8 @@ from serial.tools import list_ports
 #: so "FT232R USB UART" is as close as the OS gets to "DE10-Lite". Add the ids
 #: of the adapter on the bench and the port list says the board name instead.
 FRIENDLY_NAMES = {
-    # (0x0403, 0x6001): "DE10-Lite",   # FTDI FT232R
-    # (0x10c4, 0xea60): "DE10-Lite",   # Silicon Labs CP2102
-    # (0x1a86, 0x7523): "DE10-Lite",   # WCH CH340
+    (0x10c4, 0xea60): "DE10-Lite",   # Silicon Labs CP2102
+    (0x067b, 0x2303): "IT8514B",     # Prolific PL2303 on the electronic load
 }
 
 
