@@ -1,4 +1,4 @@
-"""The bench: both instruments, the capture, and every rule about them.
+"""The bench: the instruments, the capture, and every rule about them.
 
 Everything the operator can do goes through :meth:`Bench.command`, and nothing
 else talks to the hardware. The web page is a view: it draws what
@@ -28,6 +28,10 @@ from gui.eload.protocol import BAUD_RATES as LOAD_BAUD_RATES
 from gui.eload.protocol import DEFAULT_BAUD as LOAD_DEFAULT_BAUD
 from gui.eload.virtual_load import VIRTUAL_LOAD_ID, VIRTUAL_LOAD_LABEL
 from gui.flasher import PASSES as FLASH_PASSES, parse_line
+from gui.psu.controller import SupplyController
+from gui.psu.protocol import UDP5080_60
+from gui.psu.protocol import devices as usbtmc_devices
+from gui.psu.virtual_supply import VIRTUAL_SUPPLY_ID, VIRTUAL_SUPPLY_LABEL
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.commands import STATUS_MASK, BoardStatus, ControlFlag
 from gui.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
@@ -280,7 +284,7 @@ class EventLoop:
 
 
 class Bench:
-    """Both instruments and the rules about them. See the module docstring.
+    """The instruments and the rules about them. See the module docstring.
 
     captures -- directory the CSV exports are written to
     publish  -- ``publish(event, payload)`` sends to every browser; called
@@ -296,6 +300,9 @@ class Bench:
         self.loop = EventLoop()
         self.load = LoadController(self.loop, self._changed, self._say)
         self.load_source = "manual"
+        self.supply = SupplyController(self.loop, self._changed, self._say)
+        #: ``(label, path)`` per USBTMC device; the supply's own port list.
+        self.supply_devices = []
 
         self.port = None
         self.port_label = None
@@ -360,14 +367,16 @@ class Bench:
 
     def _startup(self):
         self.ports = real_ports()
+        self.supply_devices = usbtmc_devices()
         self._refresh_files()
 
     def close(self):
-        """Quiet both instruments and stop the thread. For shutdown and tests."""
+        """Quiet the instruments and stop the thread. For shutdown and tests."""
         def shutdown():
             if self._acquiring():
                 self._stop_capture()
             self.load.disconnect_load()
+            self.supply.disconnect_supply()
             self._cancel_poll()
             if self.flasher is not None:
                 self.flasher.stop()
@@ -433,23 +442,31 @@ class Bench:
         self._changed()
 
     def _check_unattended(self):
-        """Nobody has been watching for a while: stop the load drawing.
+        """Nobody has been watching for a while: stop the load drawing, and
+        the supply driving.
 
-        The same reasoning as closing the window of the desktop interface: a
-        load left sinking current after the interface that armed it has gone
-        is the worst version of that state, because nothing on any screen says
-        so. An export carries on -- it ends by itself and writes a file -- and
-        the converters' PWM enables are physical switches either way.
+        The same reasoning as closing the window of the desktop interface: an
+        instrument left delivering power after the interface that switched it
+        on has gone is the worst version of that state, because nothing on any
+        screen says so. An export carries on -- it ends by itself and writes a
+        file -- and the converters' PWM enables are physical switches either
+        way.
         """
-        if self.viewers or not self.load.connected:
+        if self.viewers:
             return
-        running = self.load.running_preset is not None
-        self.load.stop_preset(quiet=True)
-        if self.load.input_on or running:
-            self.load.set_input(False)
-            self._say(f"No browser connected for {VIEWER_GRACE_S:g} s: load "
-                      f"input opened{' and preset stopped' if running else ''}",
-                      "error")
+        if self.load.connected:
+            running = self.load.running_preset is not None
+            self.load.stop_preset(quiet=True)
+            if self.load.input_on or running:
+                self.load.set_input(False)
+                self._say(f"No browser connected for {VIEWER_GRACE_S:g} s: "
+                          f"load input opened"
+                          f"{' and preset stopped' if running else ''}",
+                          "error")
+        if self.supply.output_live:
+            self.supply.set_output(False)
+            self._say(f"No browser connected for {VIEWER_GRACE_S:g} s: "
+                      "supply output turned off", "error")
 
     # ------------------------------------------------------------------
     # state queries
@@ -804,6 +821,7 @@ class Bench:
     # ------------------------------------------------------------------
     def cmd_refresh_ports(self):
         self.ports = real_ports()
+        self.supply_devices = usbtmc_devices()
         self._say("Ports refreshed", "info")
 
     def cmd_connect(self, port: str, baud=921600):
@@ -908,6 +926,10 @@ class Bench:
         if self.load.input_on or self.load.running_preset is not None:
             return False, ("Open the load's input first: nothing should be "
                            "drawing current while the converters are "
+                           "uncontrolled.")
+        if self.supply.output_live:
+            return False, ("Turn the supply's output off first: nothing should "
+                           "be powering the converters while they are "
                            "uncontrolled.")
         if self.connected and self._stages_live():
             if self.board_status is None:
@@ -1397,6 +1419,31 @@ class Bench:
         self.load.stop_preset()
 
     # ------------------------------------------------------------------
+    # commands: the supply
+    # ------------------------------------------------------------------
+    def cmd_supply_connect(self, port: str):
+        """``port`` is a ``/dev/usbtmcN`` path, named like the other cards'
+        so the page builds all three connection cards the same way."""
+        if not port:
+            raise ValueError("no supply device selected")
+        self.supply.connect_to(port)
+
+    def cmd_supply_disconnect(self):
+        self.supply.disconnect_supply()
+
+    def cmd_supply_apply(self, values: dict):
+        """SET: the six boxes, written in a safe order. Never the output."""
+        self.supply.apply(dict(values))
+
+    def cmd_supply_output(self, on: bool):
+        if not isinstance(on, bool):
+            raise ValueError("the output is on or off")
+        self.supply.set_output(on)
+
+    def cmd_supply_clear(self):
+        self.supply.clear_trips()
+
+    # ------------------------------------------------------------------
     # what the browser draws
     # ------------------------------------------------------------------
     def view(self) -> dict:
@@ -1429,6 +1476,7 @@ class Bench:
             "refs": {name: self.board_refs.get(register)
                      for name, register in REFERENCE_REGISTERS.items()},
             "load": self._load_view(),
+            "supply": self._supply_view(),
         }
 
     def _flash_view(self) -> dict:
@@ -1550,6 +1598,21 @@ class Bench:
             "preset": step,
         }
 
+    def _supply_view(self) -> dict:
+        supply = self.supply
+        device = supply.supply if supply.connected else None
+        state = supply.state if device else None
+        return {
+            "connected": supply.connected,
+            "devices": self.supply_devices,
+            "identity": device.identity if device else None,
+            "settings": device.settings if device else None,
+            "output_on": supply.output_on,
+            "regulation": state["regulation"] if state else None,
+            "trips": state["trips"] if state else [],
+            "reading": state["reading"] if state else None,
+        }
+
 
 # ----------------------------------------------------------------------
 # what never changes
@@ -1620,5 +1683,12 @@ def meta() -> dict:
                       for m in MODE_ORDER],
             "presets": [{"name": p.name, "text": p.describe()}
                         for p in PRESETS],
+        },
+        # No baud rates: a USBTMC device has none, and the card leaves the
+        # box out when there is nothing to put in it.
+        "supply": {
+            "virtual": [VIRTUAL_SUPPLY_LABEL, VIRTUAL_SUPPLY_ID],
+            "spans": {key: UDP5080_60.span(key)
+                      for key in ("voltage", "current", "ovp", "ocp")},
         },
     }

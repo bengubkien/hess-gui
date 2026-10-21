@@ -33,6 +33,7 @@ const L = {                         // local, per-browser
   ref: null, refSrv: undefined,     // reference channel picked; board value last seen for it
   gainSrv: {},                      // board value last seen per gain box
   mode: null, initMode: false, initSp: false,
+  psSrv: {},                        // supply value last seen per box
   run: -1, exportRun: -1, plotN: 0,
 };
 
@@ -93,22 +94,28 @@ function setSeg(el, value, enabled, tip = '') {
 // ---- building from meta -----------------------------------------------
 const links = {};
 
+// An instrument with no baud rates (the supply, over USBTMC) gets a Device box
+// and nothing under it.
 function linkCard(root, m, connect, disconnect) {
   const k = {
     virtual: m.virtual,
-    port: h('select'), baud: h('select'),
+    port: h('select'),
     go: h('button', { type: 'button', class: 'primary', text: 'CONNECT' }),
     upd: h('button', { type: 'button', text: 'UPDATE', title: 'Refresh available ports' }),
     off: h('button', { type: 'button', text: 'DISCONNECT' }),
   };
-  k.baud.append(...m.bauds.map(b => new Option(b, b)));
-  k.baud.value = m.baud;
-  k.go.onclick = () => k.port.value && post(connect, { port: k.port.value, baud: k.baud.value });
+  const fields = [field(m.bauds ? 'Port' : 'Device', k.port)];
+  if (m.bauds) {
+    k.baud = h('select');
+    k.baud.append(...m.bauds.map(b => new Option(b, b)));
+    k.baud.value = m.baud;
+    fields.push(field('Baud rate', k.baud));
+  }
+  k.go.onclick = () => k.port.value && post(connect, k.baud ? { port: k.port.value, baud: k.baud.value } : { port: k.port.value });
   k.upd.onclick = () => post('refresh_ports');
   k.off.onclick = () => post(disconnect);
   k.row = h('div', { class: 'row' }, k.upd, k.off);
-  root.append(h('h2', { text: root.dataset.title }), field('Port', k.port), field('Baud rate', k.baud),
-              k.go, k.row);
+  root.append(h('h2', { text: root.dataset.title }), ...fields, k.go, k.row);
   return k;
 }
 
@@ -228,6 +235,41 @@ function buildLoad() {
   };
   $('lc-in').onclick = () => post('load_input', { on: !S.load.input_on });
 }
+// The supply's boxes are proposals until SET, like the gains: each follows the
+// supply only when the supply's own value changes, and dashed amber means what
+// is typed or ticked here is not what the supply holds.
+const PS_NUM = ['voltage', 'current', 'ovp', 'ocp'], PS_ON = ['ovp_on', 'ocp_on'];
+function buildSupply() {
+  for (const k of PS_NUM) {
+    const i = track($('ps-' + k));
+    [i.min, i.max] = M.supply.spans[k];
+    i.addEventListener('input', () => markSupply(i, k));
+  }
+  for (const k of PS_ON) $('ps-' + k).onchange = () => { protectionBoxes(); markSupplyAll(); };
+  $('ps-set').onclick = () => {
+    const values = {};
+    for (const k of PS_NUM) {          // a protection that is off keeps the value the supply has
+      const i = $('ps-' + k), v = i.disabled ? S.supply.settings[k] : read(i);
+      if (v == null) return;
+      values[k] = v;
+    }
+    for (const k of PS_ON) values[k] = $('ps-' + k).checked;
+    post('supply_apply', { values });
+  };
+  $('ps-out').onclick = () => post('supply_output', { on: !S.supply.output_on });
+  $('ps-clear').onclick = () => post('supply_clear');
+}
+function markSupply(el, k) {
+  const srv = L.psSrv[k], live = S && S.supply.connected;
+  el.classList.toggle('pending', !!live && (el.type === 'checkbox' ? el.checked !== srv
+    : !el.disabled && el.value !== '' && Number(el.value).toFixed(3) !== srv));
+}
+const markSupplyAll = () => { for (const k of [...PS_NUM, ...PS_ON]) markSupply($('ps-' + k), k); };
+// A protection that is ticked off has no threshold to edit.
+function protectionBoxes() {
+  for (const k of ['ovp', 'ocp']) $('ps-' + k).disabled = !$(`ps-${k}_on`).checked;
+}
+
 // The setpoint box takes the range, step and unit of the mode picked.
 function modeFields() {
   const m = M.load.modes.find(m => m.name === L.mode), sp = $('sp');
@@ -251,6 +293,7 @@ function build() {
   links.board = linkCard($('link-board'), M.board, 'connect', 'disconnect');
   flashControls(links.board);
   links.load = linkCard($('link-load'), M.load, 'load_connect', 'load_disconnect');
+  links.supply = linkCard($('link-psu'), M.supply, 'supply_connect', 'supply_disconnect');
   seg($('mode'), [['stream', 'Streaming'], ['export', 'Export']], v => post('set_mode', { mode: v }));
   $('play').onclick = () => post('play');
   $('pause').onclick = () => post('pause');
@@ -264,13 +307,14 @@ function build() {
   commit($('level'), () => { const v = read($('level')); if (v != null) post('export_settings', { level: v }); });
   $('edge').onchange = e => post('export_settings', { edge: e.target.value || null });
   $('channel').onchange = e => post('export_settings', { channel: e.target.value });
-  buildControl(); buildReference(); buildLoad(); buildBar();
+  buildControl(); buildReference(); buildLoad(); buildSupply(); buildBar();
 }
 
 // ---- rendering a state ------------------------------------------------
 function renderLink(k, ports, idle, connected) {
   setOptions(k.port, [...ports, k.virtual]);
-  k.port.disabled = k.baud.disabled = k.go.disabled = k.upd.disabled = !idle;
+  k.port.disabled = k.go.disabled = k.upd.disabled = !idle;
+  if (k.baud) k.baud.disabled = !idle;
   k.off.disabled = !connected;
 }
 
@@ -431,6 +475,35 @@ function renderLoad(l) {
     $('m-' + k).textContent = on && l.reading ? fmt(l.reading[k], 3) : '--';
 }
 
+function renderSupply(p) {
+  const on = p.connected, s = p.settings;
+  $('ps').classList.toggle('disabled', !on);
+  $('ps-body').disabled = !on;
+  for (const k of PS_NUM) {
+    const i = $('ps-' + k), srv = s ? s[k].toFixed(3) : '';
+    if (L.psSrv[k] !== srv) { L.psSrv[k] = srv; if (srv) setVal(i, srv); }
+  }
+  for (const k of PS_ON) {
+    const srv = s ? s[k] : null;
+    if (L.psSrv[k] !== srv) { L.psSrv[k] = srv; if (s) $('ps-' + k).checked = srv; }
+  }
+  protectionBoxes();
+  markSupplyAll();
+  const trips = p.trips;
+  $('ps-trips').textContent = trips.length ? 'Tripped: ' + trips.join(', ') : 'No trips';
+  $('ps-trips').classList.toggle('error', trips.length > 0);
+  $('ps-tripped').hidden = !trips.length;
+  $('ps-out').textContent = p.output_on ? 'OUTPUT ON' : 'OUTPUT OFF';
+  $('ps-out').classList.toggle('armed', p.output_on);
+  const live = on && p.output_on && p.regulation;
+  $('ps-mode').textContent = live ? p.regulation : 'OFF';
+  $('ps-mode').className = 'chip ' + (live ? 'on' : 'idle');
+  $('ps-mode').title = live === 'CC' ? 'Constant current: the current limit is holding the output, below the set voltage.'
+    : live ? 'Constant voltage: the output is at the set voltage.' : 'The output is off.';
+  for (const k of ['voltage', 'current', 'power'])
+    $('ps-m-' + k).textContent = on && p.reading ? fmt(p.reading[k], 3) : '--';
+}
+
 function renderLog() {
   if ($('log').hidden || !S) return;
   $('log').replaceChildren(...[...S.log].reverse().map(([t, text, level]) =>
@@ -454,6 +527,7 @@ function render() {
   renderLink(links.board, S.ports, !B.connected && !B.connecting && !S.flash.running, B.connected);
   renderFlash(links.board, S.flash);
   renderLink(links.load, S.ports, !l.connected, l.connected);
+  renderLink(links.supply, S.supply.devices, !S.supply.connected, S.supply.connected);
 
   setSeg($('mode'), c.mode, B.connected && !c.exporting);
   showPane(c.mode || 'stream');
@@ -469,6 +543,7 @@ function render() {
   renderControl(S.control, B.connected);
   renderReference(B.connected);
   renderLoad(l);
+  renderSupply(S.supply);
 
   say(S.status.text, S.status.level);
   renderLog();

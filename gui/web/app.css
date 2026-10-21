@@ -67,6 +67,7 @@ fieldset { border: 0; margin: 0; padding: 0; }
 .stack:empty { display: none; }
 .row { display: flex; gap: 6px; align-items: center; }
 .row > button { flex: 1; }
+.row > button.tight { flex: none; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .f { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .field { display: flex; align-items: center; gap: 6px; }

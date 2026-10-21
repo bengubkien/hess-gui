@@ -1,15 +1,16 @@
 # HESS GUI
 
 Operator interface for the hybrid energy storage system bench: a DE10-Lite FPGA
-running the `boost-fw` converter firmware, and an ITECH IT8514B electronic load.
+running the `boost-fw` converter firmware, an ITECH IT8514B electronic load,
+and a UNI-T UDP5080-60 power supply.
 
 It connects to the board over a serial link, configures the control law, writes
 references and gains, streams telemetry to live plots, and exports captures to
-CSV with a metadata sidecar. The load is driven from the same page over its
-own port.
+CSV with a metadata sidecar. The load and the supply are driven from the same
+page, each over its own link.
 
-It is a small web server that owns both serial ports, so every interlock sits
-in one place, and you use it from a browser. Its only dependency beyond the
+It is a small web server that owns every instrument link, so every interlock
+sits in one place, and you use it from a browser. Its only dependency beyond the
 Python standard library is `pyserial`.
 
 ## Install
@@ -59,14 +60,61 @@ Several browsers can be open at once. They share one live state, and any of them
 can operate the bench. The header shows how many are connected.
 
 **Nobody watching.** If no browser has been connected for about 10 seconds, the
-server opens the load's input (so it stops drawing current) and stops any running
-load preset. A load left drawing current with nobody watching is the worst case,
-because nothing on any screen says so. An export keeps running, since it ends by
-itself. The converters' PWM enables are physical switches, so they stay as the
-operator left them.
+server opens the load's input (so it stops drawing current), stops any running
+load preset, and turns the supply's output off. An instrument left delivering
+power with nobody watching is the worst case, because nothing on any screen says
+so. An export keeps running, since it ends by itself. The converters' PWM
+enables are physical switches, so they stay as the operator left them.
 
 Stopping the service (Ctrl+C, or SIGTERM from systemd) disconnects the load,
-which opens its input before the port closes.
+which opens its input, and the supply, which turns its output off.
+
+## The power supply
+
+The UDP5080-60 has no serial port. Its USB socket is a USBTMC device (the USB
+class for test instruments), which Linux shows as `/dev/usbtmc0`, so the supply
+is listed in its own **Power supply** card rather than in the serial port lists.
+Windows has no driver for it, so on a Windows PC only **Virtual supply** is
+listed.
+
+The **Supply** card works like the load's:
+
+- **SET** writes the boxes that changed: voltage, current limit, and the OVP
+  and OCP thresholds with their tick boxes. It never turns the output on. A box
+  outlined in dashed amber holds a value the supply does not have yet.
+- **OUTPUT** is the only control that turns the output on.
+- The supply refuses a setpoint above 95% of its protection value. SET orders
+  its writes so this never gets in the way: a protection value that goes up is
+  written before its setpoint, and one that comes down after it. The settings
+  are read back after every SET, and a value the supply holds differently from
+  what was sent is reported in the status bar.
+- When a protection trips, the supply turns its output off and the card says
+  which one. **CLEAR** resets it; the output stays off until OUTPUT is pressed.
+- **Measured** shows the supply's own readings, and whether it is holding the
+  voltage (CV) or limiting the current (CC).
+
+Two settings live in the supply's own **Menu** and are worth setting once. The
+GUI leaves them alone, because they persist in the instrument:
+
+- **Power-on output: OFF**, not KEEP. With KEEP, a power cut brings the output
+  back on while the Pi and the FPGA are still booting, with nothing controlling
+  the converters and no page to say so.
+- **Discharge load: ON or AUTO.** It drains the output capacitors when the
+  output turns off. Off, the terminals stay charged for a while afterwards.
+
+The commands come from UNI-T's UDP5000 SCPI manual (REV 0, August 2024), which
+has errors in it, and the driver has not met a real unit yet. Before the first
+session, with the supply plugged in and not connected in the GUI, run:
+
+```bash
+.venv/bin/python -m tools.probe_psu
+```
+
+It sends every question the GUI asks, in the GUI's spelling, and prints each
+reply with the error queue checked after it. It only asks: nothing is written
+and the output is not touched. Anything it flags is fixed in the command table
+near the top of `gui/psu/protocol.py`. `python -m tools.probe_psu virtual` shows
+what a clean run looks like.
 
 ## Flashing the board
 
@@ -83,8 +131,9 @@ date and the commit that last changed it.
 
 If a board is connected, it is disconnected for the write and reconnected after
 it, and the usual check of register 0x71 is what checks the new image. FLASH is
-refused while an export runs, while the load's input is on, while a connected
-board reports a PWM switch closed, and while the virtual device is connected.
+refused while an export runs, while the load's input is on, while the supply's
+output is on (or has not reported its state), while a connected board reports a
+PWM switch closed, and while the virtual device is connected.
 While the FPGA reconfigures, its logic is not running: the PWM switches do
 nothing and the gate-drive pins float. So the page also asks the operator to
 confirm that the power stage is de-energized.
@@ -115,6 +164,18 @@ name if yours differ.
    ```bash
    sudo usermod -aG dialout pi
    ```
+
+   For the power supply, install the udev rule that lets the `plugdev` group
+   open `/dev/usbtmc*`, then unplug the supply's USB cable and plug it back in:
+
+   ```bash
+   sudo cp deploy/99-usbtmc.rules /etc/udev/rules.d/
+   sudo udevadm control --reload
+   ```
+
+   `ls -l /dev/usbtmc*` should then show the device owned by group `plugdev`. If
+   nothing is listed, the kernel's `usbtmc` module is missing:
+   `sudo modprobe usbtmc` loads it.
 
 3. Set the password. The service uses `/home/pi/hess`, the default folder for `pi`:
 
@@ -153,9 +214,9 @@ to someone sniffing that subnet. Do not expose the server beyond that subnet.
 
 ## No hardware
 
-Pick **Virtual device** for the board and **Virtual load** for the load. Both
-synthesise the real wire protocol, so everything after the serial port runs for
-real.
+Pick **Virtual device** for the board, **Virtual load** for the load and
+**Virtual supply** for the supply. Each synthesises the real wire protocol, so
+everything after the link runs for real.
 
 ## Tests
 
@@ -172,14 +233,15 @@ connecting test equipment is never an unattended side effect.
 
 | path | what is in it |
 | --- | --- |
-| `gui/bench.py` | the bench: both instruments, captures, and every interlock; what the page shows and every command it can send |
+| `gui/bench.py` | the bench: the instruments, captures, and every interlock; what the page shows and every command it can send |
 | `gui/server.py`, `gui/__main__.py` | the web server: password, live feed (Server-Sent Events), commands, downloads |
 | `gui/flasher.py` | runs openFPGALoader for FLASH and reads its progress |
 | `gui/web/` | the page: HTML, CSS and JavaScript, no build step |
 | `gui/serial_protocol/` | the board's wire format: command frames, CRC, KLV telemetry, the signal table |
 | `gui/acquisition/` | row reassembly and the capture worker (streaming and CSV export) |
 | `gui/eload/` | the ITECH load: both command dialects, its controller and presets |
-| `deploy/` | the systemd unit for the Raspberry Pi |
+| `gui/psu/` | the UNI-T supply: the USBTMC link, its SCPI commands, its controller and a virtual supply |
+| `deploy/` | the systemd unit and the USBTMC udev rule for the Raspberry Pi |
 | `tools/` | bench scripts run outside the server |
 
 The host-side protocol definitions in `gui/serial_protocol/framing.py` and

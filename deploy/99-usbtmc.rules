@@ -1,0 +1,4 @@
+# Lets the plugdev group open USBTMC instruments, such as the UDP5080-60 power
+# supply, without root. Copy to /etc/udev/rules.d/, reload udev, and replug the
+# supply; see the Raspberry Pi steps in README.md.
+KERNEL=="usbtmc[0-9]*", GROUP="plugdev", MODE="0660"

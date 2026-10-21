@@ -19,6 +19,7 @@ from gui import bench as bench_module
 from gui import flasher as flasher_module
 from gui.eload.virtual_load import VIRTUAL_LOAD_ID
 from gui.flasher import BOARD, Flasher, parse_line
+from gui.psu.virtual_supply import VIRTUAL_SUPPLY_ID
 from gui.serial_protocol.commands import BoardStatus
 from gui.serial_protocol.virtual_port import VirtualHessPort
 
@@ -315,4 +316,16 @@ def test_a_load_drawing_current_blocks_the_write(bench, tmp_path):
 
     assert "load's input" in refused(bench, "flash", {"confirmed": True})
     bench.command("load_input", {"on": False})
+    assert flash_view(bench)["enabled"]
+
+
+def test_a_supply_with_its_output_on_blocks_the_write(bench, tmp_path):
+    """While the FPGA reconfigures the gate drives float, so nothing should be
+    powering the converters."""
+    install(bench, Loader(tmp_path / "fw"))
+    bench.command("supply_connect", {"port": VIRTUAL_SUPPLY_ID})
+    bench.command("supply_output", {"on": True})
+
+    assert "supply's output" in refused(bench, "flash", {"confirmed": True})
+    bench.command("supply_output", {"on": False})
     assert flash_view(bench)["enabled"]

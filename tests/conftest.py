@@ -52,6 +52,7 @@ def bench(tmp_path, monkeypatch):
     # The bench lists real ports once at start-up. Keeping them out means a
     # machine with an adapter plugged in sees the same list as one without.
     monkeypatch.setattr(bench_module, "real_ports", lambda: [])
+    monkeypatch.setattr(bench_module, "usbtmc_devices", lambda: [])
     # Ten times faster than a human needs: the interlock tests spend their
     # time waiting for the poll to notice a switch, not testing anything about
     # how long that takes. The three stay distinct so a test can tell which
