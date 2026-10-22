@@ -27,7 +27,7 @@ from gui.eload.presets import PRESETS
 from gui.eload.protocol import BAUD_RATES as LOAD_BAUD_RATES
 from gui.eload.protocol import DEFAULT_BAUD as LOAD_DEFAULT_BAUD
 from gui.eload.virtual_load import VIRTUAL_LOAD_ID, VIRTUAL_LOAD_LABEL
-from gui.flasher import parse_line
+from gui.flasher import PASSES as FLASH_PASSES, parse_line
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.commands import STATUS_MASK, BoardStatus, ControlFlag
 from gui.serial_protocol.framing import (ADAPTIVE_LAW_BUILT, CONFIG_MASK,
@@ -312,6 +312,11 @@ class Bench:
         self.flashing = False
         self.flash_phase = None
         self.flash_percent = None
+        # Which bar of the write this is, counting from 1: the loader draws
+        # one per flash region, each restarting at 0. _flash_bar is where the
+        # last one stood, which info lines between bars do not reset.
+        self.flash_pass = 0
+        self._flash_bar = None
         self._flash_reconnect = None
 
         # The panel: what the operator asked for. Ticks on both architecture
@@ -944,6 +949,7 @@ class Bench:
             return
         self.flashing = True
         self.flash_phase, self.flash_percent = "Starting", None
+        self.flash_pass, self._flash_bar = 0, None
         self._flash_reconnect = reconnect
         self._say(f"Flashing {self.flasher.image.name}...", "info")
 
@@ -963,6 +969,10 @@ class Bench:
         else:
             phase, percent = progress
             phase = phase or self.flash_phase
+            if self._flash_bar is None or percent < self._flash_bar:
+                self.flash_pass += 1
+                self._changed()
+            self._flash_bar = percent
         # The bar redraws far more often than a browser needs; whole percents
         # are enough.
         if (phase, None if percent is None else int(percent)) != (
@@ -974,6 +984,7 @@ class Bench:
     def _flash_done(self, code, tail):
         self.flashing = False
         self.flash_phase = self.flash_percent = None
+        self.flash_pass, self._flash_bar = 0, None
         reconnect, self._flash_reconnect = self._flash_reconnect, None
         if code != 0:
             # Not reconnected: "did not answer" would write over the reason,
@@ -1397,6 +1408,8 @@ class Bench:
             "running": self.flashing,
             "phase": self.flash_phase,
             "percent": self.flash_percent,
+            "pass": self.flash_pass,
+            "passes": FLASH_PASSES,
             "image": self.flasher.image_info() if self.flasher else None,
         }
 

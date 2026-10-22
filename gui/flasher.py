@@ -31,6 +31,11 @@ STALL_S = 180.0
 #: ends.
 TIMEOUT_S = 3600.0
 
+#: How many progress bars a write of a MAX 10's ``.pof`` draws. The loader
+#: writes the flash a region at a time -- UFM1, UFM0, CFM2, CFM1, CFM0 -- and
+#: each gets a bar of its own, all called "Write Flash", from 0 to 100%.
+PASSES = 5
+
 #: What the bench keeps of the output for an error message.
 TAIL_LINES = 6
 

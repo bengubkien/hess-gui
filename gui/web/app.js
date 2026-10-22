@@ -279,7 +279,9 @@ function renderFlash(k, f) {
   k.progress.hidden = !f.running;
   if (f.percent == null) k.bar.removeAttribute('value');   // indeterminate between bars
   else k.bar.value = f.percent;
-  k.phase.textContent = f.running ? (f.phase || '') + (f.percent == null ? '' : ` ${f.percent.toFixed(0)}%`) : '';
+  // The loader draws one bar per flash region; a count says how far the write is.
+  const pass = f.pass > 0 ? (f.pass <= f.passes ? `${f.pass}/${f.passes} · ` : `${f.pass} · `) : '';
+  k.phase.textContent = f.running ? pass + (f.phase || '') + (f.percent == null ? '' : ` ${f.percent.toFixed(0)}%`) : '';
   const img = f.image;
   k.image.textContent = img ? [img.name, img.time, img.commit].filter(Boolean).join(' · ') : 'No firmware image';
   k.image.title = img ? img.path : '';

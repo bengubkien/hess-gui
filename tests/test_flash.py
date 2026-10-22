@@ -33,14 +33,15 @@ from pathlib import Path
 here = Path(__file__).parent
 (here / "argv.json").write_text(json.dumps(sys.argv[1:]))
 print("Open file DONE", flush=True)
-for percent in (0, 25, 50, 75, 100):
-    bar = "=" * (percent // 10)
-    sys.stdout.write(f"\\rWrite CFM0: [{{bar:10}}] {{percent:.2f}}%")
-    sys.stdout.flush()
-    if percent == 50:
-        while {gated} and not (here / "gate").exists():
-            time.sleep(0.01)
-print()
+for index in range({passes}):
+    for percent in (0, 25, 50, 75, 100):
+        bar = "=" * (percent // 10)
+        sys.stdout.write(f"\\rWrite CFM0: [{{bar:10}}] {{percent:.2f}}%")
+        sys.stdout.flush()
+        if percent == 50 and index == {passes} - 1:
+            while {gated} and not (here / "gate").exists():
+                time.sleep(0.01)
+    print()
 print({message!r}, flush=True)
 sys.exit({code})
 """
@@ -49,12 +50,12 @@ sys.exit({code})
 class Loader:
     """A stub loader in its own folder, and what it was asked to do."""
 
-    def __init__(self, folder, code=0, message="Done", gated=False):
+    def __init__(self, folder, code=0, message="Done", gated=False, passes=1):
         folder.mkdir()
         self.folder = folder
         self.script = folder / "openFPGALoader.py"
         self.script.write_text(textwrap.dedent(_STUB.format(
-            code=code, message=message, gated=gated)))
+            code=code, message=message, gated=gated, passes=passes)))
         self.image = folder / "boost.pof"
         self.image.write_bytes(b"\x00" * 64)
 
@@ -233,6 +234,19 @@ def test_a_write_that_never_ends_is_stopped(bench, tmp_path, monkeypatch):
 
     text, level = status(bench)
     assert level == "error" and "Stopped after" in text
+
+
+def test_each_bar_the_loader_draws_is_a_pass(bench, tmp_path):
+    loader = Loader(tmp_path / "fw", gated=True, passes=3)
+    install(bench, loader)
+    flash(bench)
+    wait_until(lambda: flash_view(bench)["pass"] == 3
+               and flash_view(bench)["percent"] == 50)
+
+    assert flash_view(bench)["passes"] == flasher_module.PASSES
+    loader.open_gate()
+    finished(bench)
+    assert flash_view(bench)["pass"] == 0
 
 
 def test_a_write_that_goes_quiet_is_stopped(bench, tmp_path, monkeypatch):
