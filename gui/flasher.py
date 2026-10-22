@@ -21,10 +21,15 @@ from pathlib import Path
 #: openFPGALoader's name for the board, which also picks the cable.
 BOARD = "de10lite"
 
-#: A write that has not finished by then is not going to: the blaster has gone
-#: or the loader is waiting for something that will not come. Several times
-#: the minute or two a MAX 10 normally takes.
-TIMEOUT_S = 600.0
+#: A write that prints nothing for this long is not going to finish: the
+#: blaster has gone or the loader is waiting for something that will not come.
+#: A write that is still printing progress is left alone, however slow the
+#: Pi's USB makes it.
+STALL_S = 180.0
+
+#: The whole write, as a backstop for a loader that keeps printing and never
+#: ends.
+TIMEOUT_S = 3600.0
 
 #: What the bench keeps of the output for an error message.
 TAIL_LINES = 6
@@ -125,15 +130,25 @@ class Flasher:
             process.kill()
 
     def _run(self, process, on_line, on_done):
-        timed_out = threading.Event()
+        finished = threading.Event()
+        reason = []
+        started = last_output = time.monotonic()
 
-        def expire():
-            timed_out.set()
-            process.kill()
+        def watch():
+            while not finished.wait(0.25):
+                now = time.monotonic()
+                if now - started > TIMEOUT_S:
+                    reason.append(f"Stopped after {TIMEOUT_S:g} s without "
+                                  "finishing")
+                elif now - last_output > STALL_S:
+                    reason.append(f"Stopped: no output for {STALL_S:g} s")
+                else:
+                    continue
+                process.kill()
+                return
 
-        watchdog = threading.Timer(TIMEOUT_S, expire)
-        watchdog.daemon = True
-        watchdog.start()
+        threading.Thread(target=watch, name="flash-watchdog",
+                         daemon=True).start()
         tail = []
         pending = b""
 
@@ -151,6 +166,7 @@ class Flasher:
             # return and ends no line until the next redraw, which may be a
             # long write away.
             while chunk := process.stdout.read1(256):
+                last_output = time.monotonic()
                 pending += chunk
                 *lines, pending = re.split(rb"[\r\n]", pending)
                 for raw in lines:
@@ -160,11 +176,10 @@ class Flasher:
             emit(pending)
             code = process.wait()
         finally:
-            watchdog.cancel()
+            finished.set()
             self._process = None
-        if timed_out.is_set():
-            tail = (tail + [f"Stopped after {TIMEOUT_S:g} s without "
-                            "finishing"])[-TAIL_LINES:]
+        if reason:
+            tail = (tail + reason)[-TAIL_LINES:]
         on_done(code, tail)
 
 

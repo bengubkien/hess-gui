@@ -235,6 +235,16 @@ def test_a_write_that_never_ends_is_stopped(bench, tmp_path, monkeypatch):
     assert level == "error" and "Stopped after" in text
 
 
+def test_a_write_that_goes_quiet_is_stopped(bench, tmp_path, monkeypatch):
+    monkeypatch.setattr(flasher_module, "STALL_S", 0.5)
+    install(bench, Loader(tmp_path / "fw", gated=True))
+    flash(bench)
+    finished(bench)
+
+    text, level = status(bench)
+    assert level == "error" and "no output for" in text
+
+
 def test_shutting_down_stops_a_write(bench, tmp_path):
     install(bench, Loader(tmp_path / "fw", gated=True))
     flash(bench)
