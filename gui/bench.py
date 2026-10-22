@@ -337,6 +337,7 @@ class Bench:
         # Capture.
         self.mode = None                # "stream" or "export"
         self.stream_sel = list(telemetry.DISPLAY_ORDER[telemetry.HESS])
+        self.plot_sel = []              # held by plot windows still open
         self.export_sel = []
         self.duration = 2.0
         self.edge = None
@@ -426,6 +427,8 @@ class Bench:
     def _viewers_moved(self, delta):
         self.viewers = max(0, self.viewers + delta)
         if not self.viewers:
+            # Plot windows are pop-ups of a browser page: they go with it.
+            self._set_plot_sel([])
             self.loop.later(VIEWER_GRACE_S, self._check_unattended)
         self._changed()
 
@@ -1137,19 +1140,46 @@ class Bench:
         names = telemetry.display_order(names)
         if kind == "stream":
             self.stream_sel = names
-            # The board holds one selection per capture, so a change while
-            # streaming stops and starts again -- a few milliseconds. Only a
-            # stream: an export running beside this card must not be ended to
-            # start a stream in its place.
-            if (self._acquiring() and not self._exporting()
-                    and not self.paused):
-                self._stop_capture()
-                self.loop.post(self._restart_stream)
+            self._restream()
         else:
             self.export_sel = names
             self._refresh_trigger()
             if self.mode == "export" and not self._acquiring():
                 self._say_export_selection()
+
+    def cmd_plots(self, signals):
+        """The browser reports which signals its open stream plots draw.
+
+        Those keep streaming after they are unticked, until their window is
+        closed: a plot is a view onto the stream, and a view the board stops
+        feeding just hangs.
+        """
+        unknown = [n for n in signals if n not in telemetry.BY_NAME]
+        if unknown:
+            raise ValueError(f"unknown signal {unknown[0]!r}")
+        self._set_plot_sel(signals)
+
+    def _set_plot_sel(self, signals):
+        self.plot_sel = telemetry.display_order(set(signals))
+        self._restream()
+
+    def _stream_names(self) -> list:
+        """What the board sends while streaming: the ticks, plus whatever an
+        open plot is still drawing."""
+        return telemetry.display_order(set(self.stream_sel) | set(self.plot_sel))
+
+    def _restream(self):
+        """Bring a running stream onto ``_stream_names``.
+
+        The board holds one selection per capture, so a change while
+        streaming stops and starts again -- a few milliseconds. Only a
+        stream: an export running beside this card must not be ended to
+        start a stream in its place.
+        """
+        if (self._acquiring() and not self._exporting() and not self.paused
+                and set(self.active) != set(self._stream_names())):
+            self._stop_capture()
+            self.loop.post(self._restart_stream)
 
     def cmd_export_settings(self, **changes):
         if self._exporting():
@@ -1240,20 +1270,21 @@ class Bench:
         bits each, so sending unwanted ones costs the wanted ones their rate."""
         if not self.connected or self._acquiring():
             return
-        if not self.stream_sel:
+        names = self._stream_names()
+        if not names:
             self._say("Tick the signals to stream", "error")
             return
         if fresh:
             self._begin_run()
         else:
             self._t_offset = self._last_t
-        self._new_capture(self.stream_sel)
+        self._new_capture(names)
         self._say("Streaming", "success")
 
     def _restart_stream(self):
         """Back on the new selection, unless it emptied or something else
         started in between."""
-        if self.connected and not self._acquiring() and self.stream_sel:
+        if self.connected and not self._acquiring() and self._stream_names():
             self._start_stream(fresh=False)
 
     def _start_export(self):

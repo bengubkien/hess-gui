@@ -256,8 +256,9 @@ function build() {
   $('pause').onclick = () => post('pause');
   buildPicker('stream'); buildPicker('export');
   $('plot').onclick = () => {      // one new window per click
-    if (S && S.capture.stream.length && !openPlot(S.capture.stream))
-      say('The browser blocked the plot window: allow pop-ups for this page', 'error');
+    if (!S || !S.capture.stream.length) return;
+    if (openPlot(S.capture.stream, true)) syncPlots();
+    else say('The browser blocked the plot window: allow pop-ups for this page', 'error');
   };
   commit($('duration'), () => { const v = read($('duration')); if (v != null) post('export_settings', { duration: v }); });
   commit($('level'), () => { const v = read($('level')); if (v != null) post('export_settings', { level: v }); });
@@ -502,7 +503,8 @@ const plots = [];
 const WINDOW_S = 10;
 let pal = null;
 
-function openPlot(sigs) {                     // null if the browser blocked the pop-up
+function openPlot(sigs, live = false) {       // null if the browser blocked the pop-up
+  // live: a stream plot, whose signals the board keeps sending until its window closes.
   const win = window.open('', '_blank', 'popup,width=720,height=400');
   if (!win) return null;
   const doc = win.document, canvas = doc.createElement('canvas');
@@ -510,7 +512,7 @@ function openPlot(sigs) {                     // null if the browser blocked the
   doc.body.style.cssText = 'margin: 0; overflow: hidden';
   canvas.style.cssText = 'display: block; width: 100vw; height: 100vh';
   doc.body.append(canvas);
-  const p = { win, canvas, sigs: [...sigs], data: Object.fromEntries(sigs.map(s => [s, []])), dirty: false };
+  const p = { win, canvas, sigs: [...sigs], live, data: Object.fromEntries(sigs.map(s => [s, []])), dirty: false };
   p.ro = new win.ResizeObserver(() => {
     const dpr = win.devicePixelRatio || 1;
     canvas.width = Math.round(canvas.clientWidth * dpr);
@@ -523,7 +525,19 @@ function openPlot(sigs) {                     // null if the browser blocked the
 }
 
 function prune() {                            // forget the plots whose window was closed
-  for (let i = plots.length; i--;) if (plots[i].win.closed) { plots[i].ro.disconnect(); plots.splice(i, 1); }
+  let closed = false;
+  for (let i = plots.length; i--;) if (plots[i].win.closed) { plots[i].ro.disconnect(); plots.splice(i, 1); closed = true; }
+  if (closed) syncPlots();
+}
+setInterval(prune, 500);                      // samples may have stopped: that is what a closed plot ends
+
+let plotKey = '';
+function syncPlots() {                        // tell the bench what the open stream plots still draw
+  const signals = [...new Set(plots.filter(p => p.live).flatMap(p => p.sigs))].sort();
+  const key = signals.join();
+  if (key === plotKey) return;
+  plotKey = key;
+  post('plots', { signals });
 }
 addEventListener('pagehide', () => plots.forEach(p => p.win.close()));   // their data goes with this page
 

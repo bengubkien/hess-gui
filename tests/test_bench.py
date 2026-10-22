@@ -552,6 +552,32 @@ def test_resuming_a_paused_stream_keeps_the_traces_and_the_time_axis(bench):
     wait_until(lambda: samples(bench)[-1]["run"] == 2)
 
 
+def test_a_signal_in_an_open_plot_keeps_streaming_until_the_plot_closes(bench):
+    """Tick A and plot it, swap the tick to B and plot that: A's plot must not
+    hang. The board sends the ticks plus whatever open plots still draw."""
+    connect_virtual(bench)
+    tick(bench, "stream", ("i_sc", "i_bat", "v_sc", "v_bat"), on=False)
+    bench.command("set_mode", {"mode": "stream"})
+    wait_until(lambda: samples(bench))
+    bench.command("plots", {"signals": ["v_bus"]})      # the first plot is open
+
+    tick(bench, "stream", ["d_1"])
+    tick(bench, "stream", ["v_bus"], on=False)          # untick the original
+    bench.command("plots", {"signals": ["d_1", "v_bus"]})
+    before = len(samples(bench))
+    wait_until(lambda: len(samples(bench)) > before + 5)
+    assert sorted(samples(bench)[-1]["v"]) == ["d_1", "v_bus"]
+    assert capture_view(bench)["stream"] == ["d_1"]     # the ticks are untouched
+    assert {sample["run"] for sample in samples(bench)} == {1}
+
+    bench.command("plots", {"signals": ["d_1"]})        # the first plot closes
+    wait_until(lambda: sorted(samples(bench)[-1]["v"]) == ["d_1"])
+
+    bench.command("plots", {"signals": []})             # and so does the other
+    tick(bench, "stream", ["d_1"], on=False)
+    wait_until(lambda: not capture_view(bench)["running"])
+
+
 def test_the_two_cards_keep_separate_selections(bench):
     """What you watch and what you record are different decisions."""
     tick(bench, "export", ["s_1"])
