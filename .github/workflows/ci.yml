@@ -49,4 +49,12 @@ jobs:
         run: |
           cp Doxyfile Doxyfile.ci
           echo "WARN_AS_ERROR = FAIL_ON_WARNINGS" >> Doxyfile.ci
-          doxygen Doxyfile.ci
+          set +e
+          doxygen Doxyfile.ci 2> doxygen.err
+          status=$?
+          set -e
+          cat doxygen.err
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error title=Doxygen::$line"
+          done < doxygen.err
+          exit "$status"
