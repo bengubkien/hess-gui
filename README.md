@@ -1,190 +1,221 @@
-# HESS GUI
+# hess-gui
 
-Operator interface for the hybrid energy storage system bench: a DE10-Lite FPGA
-running the `boost-fw` converter firmware, an ITECH IT8514B electronic load,
-and a UNI-T UDP5080-60 power supply.
+Web operator interface for a dual-boost hybrid energy storage system (HESS)
+test bench: a Terasic DE10-Lite FPGA running the companion `boost-fw` converter
+firmware, an ITECH IT8514B electronic load (RS-232, SCPI or 26-byte binary),
+and a UNI-T UDP5080-60 programmable power supply (Linux USBTMC / SCPI).
 
-It connects to the board over a serial link, configures the control law, writes
-references and gains, streams telemetry to live plots, and exports captures to
-CSV with a metadata sidecar. The load and the supply are driven from the same
-page, each over its own link.
+One small Python web server owns every instrument link and safety interlock, so
+multiple browsers share a single authoritative live state over Server-Sent
+Events. Its only runtime dependency beyond the Python standard library is
+`pyserial`, and the browser UI is vanilla HTML, CSS, and JavaScript with no
+build step.
 
-It is a small web server that owns every instrument link, so every interlock
-sits in one place, and you use it from a browser. Its only dependency beyond the
-Python standard library is `pyserial`.
+![HESS GUI operating against virtual bench instruments in dark mode](assets/ui-dark.png)
 
-## Install
+## Quick demo (no hardware)
 
-On Windows, in PowerShell from the repository folder:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-On Linux, including the Raspberry Pi:
+All three instruments have protocol-accurate virtual simulators (`Virtual
+device`, `Virtual load`, `Virtual supply`) that speak the real wire protocols
+end to end:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m gui --set-password
+.venv/bin/python -m gui
 ```
 
-The rest of this README shows the Windows paths. On Linux, use `.venv/bin/python`.
+On Windows PowerShell, substitute `python` and `.\.venv\Scripts\python.exe`.
+Open `http://localhost:8080`, log in, and select the virtual devices from the
+three connection cards.
 
-## Set the password
+Options: `--host H` (default `0.0.0.0`), `--port N` (default `8080`),
+`--data DIR` (default `~/hess`, storing the PBKDF2 password hash and
+`captures/`), `--firmware POF` (default `~/boost-fw/boost.pof`), and
+`--loader PROGRAM` (`openFPGALoader` on `PATH`).
 
-The server will not start without one. Set it once; you are asked twice:
+## Architecture
 
-```powershell
-.\.venv\Scripts\python.exe -m gui --set-password
+```text
+Browser(s)  <-- POST /api/<cmd> (JSON) ---+---> server.py (Auth + SSE Hub)
+            --- GET  /events    (SSE)  <--+                |
+                                                           v  EventLoop.call / post
+                                              +-------------------------+
+                                              |   Bench (single thread) |
+                                              |   state & interlocks    |
+                                              +-------------------------+
+                                                |          |          |
+                             Capture thread ----+          |          +---- Flasher thread
+                             (port RX owner)               |                (openFPGALoader)
+                                    |                      |                       |
+                  DE10-Lite <-------+         IT8514B <----+----> UDP5080-60       v
+                  UART KLV/CRC                RS-232              USBTMC       USB-Blaster
+                  + CSV/.meta.json            SCPI / Binary       SCPI         (.pof flash)
 ```
 
-The password is stored in `~/hess/password` as a PBKDF2 hash, a salted,
-slow-to-compute fingerprint, so the password itself is never saved. Running the
-command again replaces it; restart the server afterwards, since it reads the
-password once at startup. With `--data DIR`, pass the same option to the server.
+- **Single authority:** Every command goes through `Bench.command()` on one
+  ordered `EventLoop` thread; browsers are pure views rendering `state` and
+  `sample` events.
+- **Deterministic timestamps:** Capture time is reconstructed as
+  `t[n] = n * divider / 250000` from the FPGA's hardware sampling divider
+  (register `0x03`), never from jittery USB arrival times.
+- **Pinned wire contract:** Host framing and telemetry tables share CRC-16/MODBUS
+  and chunk-planner test vectors verbatim with `boost-fw`.
 
-## Run
+## Layout
 
-```powershell
-.\.venv\Scripts\python.exe -m gui
-```
+| Path | What is in it |
+|---|---|
+| `gui/bench.py` | Single-threaded bench coordinator, instruments, captures, and every safety interlock |
+| `gui/server.py`, `gui/__main__.py` | Password-protected stdlib HTTP server, SSE fan-out (`Hub`), downloads, and CLI |
+| `gui/flasher.py` | `openFPGALoader` subprocess wrapper and multi-pass progress parser for `FLASH` |
+| `gui/serial_protocol/` | FPGA 9-byte CRC-16 commands, KLV packet framing, 13-signal table, and virtual board |
+| `gui/calibration.py` | Affine 12-bit ADC calibrations matched to the FPGA `sfix32_En20` scalers |
+| `gui/acquisition/` | Gap-preserving KLV row reassembler, live streaming worker, and CSV + `.meta.json` export |
+| `gui/eload/` | ITECH IT8514B SCPI/binary dialects, auto-negotiation, presets, controller, and virtual load |
+| `gui/psu/` | UNI-T UDP5080-60 Linux USBTMC transport, safe-ordered SCPI driver, controller, and virtual supply |
+| `gui/web/` | Browser client (`index.html`, `login.html`, `app.css`, `app.js`), dark/light theme, pop-up plots |
+| `tools/` | Standalone CLI diagnostics (`bench_pipeline`, `probe_link`, `probe_psu`, `raw_counts`) |
+| `deploy/` | Raspberry Pi `systemd` unit and USBTMC `udev` rule |
+| `tests/` | 364 virtual-hardware unit and integration tests (`pytest`) |
+| `Doxyfile` | Doxygen configuration generating browsable HTML API docs |
 
-Open `http://localhost:8080` on the bench PC, or `http://<pi-address>:8080` from
-elsewhere on the lab subnet. Ctrl+C stops the server. Options: `--port N`,
-`--host H` (default `0.0.0.0`, all interfaces), `--data DIR` (default `~/hess`,
-which holds the password and the `captures/` folder), and `--firmware POF` and
-`--loader PROGRAM` for the Flash button (see below).
+## Documentation
 
-Several browsers can be open at once. They share one live state, and any of them
-can operate the bench. The header shows how many are connected.
-
-**Nobody watching.** If no browser has been connected for about 10 seconds, the
-server opens the load's input (so it stops drawing current), stops any running
-load preset, and turns the supply's output off. An instrument left delivering
-power with nobody watching is the worst case, because nothing on any screen says
-so. An export keeps running, since it ends by itself. The converters' PWM
-enables are physical switches, so they stay as the operator left them.
-
-Stopping the service (Ctrl+C, or SIGTERM from systemd) disconnects the load,
-which opens its input, and the supply, which turns its output off.
-
-## The power supply
-
-The UDP5080-60 has no serial port. Its USB socket is a USBTMC device (the USB
-class for test instruments), which Linux shows as `/dev/usbtmc0`, so the supply
-is listed in its own **Power supply** card rather than in the serial port lists.
-Windows has no driver for it, so on a Windows PC only **Virtual supply** is
-listed.
-
-The **Supply** card works like the load's:
-
-- **SET** writes the boxes that changed: voltage, current limit, and the OVP
-  and OCP thresholds with their tick boxes. It never turns the output on. A box
-  outlined in dashed amber holds a value the supply does not have yet.
-- **OUTPUT** is the only control that turns the output on.
-- The supply refuses a setpoint above 95% of its protection value. SET orders
-  its writes so this never gets in the way: a protection value that goes up is
-  written before its setpoint, and one that comes down after it. The settings
-  are read back after every SET, and a value the supply holds differently from
-  what was sent is reported in the status bar.
-- When a protection trips, the supply turns its output off and the card says
-  which one. **CLEAR** resets it; the output stays off until OUTPUT is pressed.
-- **Measured** shows the supply's own readings, and whether it is holding the
-  voltage (CV) or limiting the current (CC).
-
-Two settings live in the supply's own **Menu** and are worth setting once. The
-GUI leaves them alone, because they persist in the instrument:
-
-- **Power-on output: OFF**, not KEEP. With KEEP, a power cut brings the output
-  back on while the Pi and the FPGA are still booting, with nothing controlling
-  the converters and no page to say so.
-- **Discharge load: ON or AUTO.** It drains the output capacitors when the
-  output turns off. Off, the terminals stay charged for a while afterwards.
-
-The commands come from UNI-T's UDP5000 SCPI manual (REV 0, August 2024), which
-has errors in it, and the driver has not met a real unit yet. Before the first
-session, with the supply plugged in and not connected in the GUI, run:
+Python modules use compact Doxygen/Markdown docstrings organized by subsystem
+(`@defgroup` / `@ingroup`), documenting only non-obvious invariants, wire
+formats, and interlocks. Generate HTML docs from the repository root with:
 
 ```bash
-.venv/bin/python -m tools.probe_psu
+doxygen Doxyfile
 ```
 
-It sends every question the GUI asks, in the GUI's spelling, and prints each
-reply with the error queue checked after it. It only asks: nothing is written
-and the output is not touched. Anything it flags is fixed in the command table
-near the top of `gui/psu/protocol.py`. `python -m tools.probe_psu virtual` shows
-what a clean run looks like.
+Output lands in `docs/html/index.html` (git-ignored).
+
+## Tests
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+The default suite runs exclusively against the virtual devices. Tests that drive
+physical power hardware are marked `@pytest.mark.hardware` and skipped by
+default so connecting equipment is never an unattended side effect.
+
+## Converter mapping and safety interlocks
+
+Converter numbers follow the hardware tags: **1 = battery**, **2 =
+supercapacitor**. `SW[0]` enables converter 1; `SW[1]` enables converter 2.
+Numbered duties (`d_1`/`d_2`), surfaces (`s_1`/`s_2`), and telemetry gains follow
+the same mapping. When closing STC cross-coupled loops, close converter 2 (bus
+loop) before converter 1 (battery loop).
+
+This GUI requires firmware **protocol 3** (read-only register `0x71`) and
+refuses older or unknown bitstreams before enabling controls or starting a
+capture. Export sidecars (`.meta.json`) record the protocol version, sampling
+divider, channel scaling, and firmware drop count.
+
+Key bench safety behaviors:
+
+- **Live PWM interlocks:** Controls that step the duty cycle (PI/STC switch,
+  diffeomorphic decoupling, adaptive laws, disabling cross-coupled surfaces) are
+  locked whenever `SW[1:0]` is closed or unknown.
+- **Nobody watching:** If no browser has been connected for 10 s, the server
+  opens the load's input, stops any running load preset, and turns the supply's
+  output off. Running CSV exports finish on their own; physical PWM switches
+  remain under hardware control.
+- **Clean shutdown:** `Ctrl+C` or `SIGTERM` (from `systemd`) opens the load
+  input and disables the supply output before closing ports.
+
+## Power supply (UDP5080-60)
+
+The UDP5080-60 connects over USBTMC rather than a serial port, exposed on Linux
+as `/dev/usbtmc0` (Windows has no native kernel USBTMC driver, so only **Virtual
+supply** is listed there).
+
+- **SET** writes only changed values (voltage, current limit, OVP/OCP
+  thresholds and enables) and never turns the output on. Amber dashed outlines
+  mark unapplied edits.
+- **OUTPUT** is the only control that energizes the output.
+- Because the supply rejects setpoints above 95% of its protection threshold,
+  **SET** writes rising protection limits *before* setpoints and falling limits
+  *after* setpoints, then reads back every setting to catch silent clamps.
+- Tripped protections turn the output off and display the fault; **CLEAR**
+  resets latches without re-enabling output.
+
+Two persistent settings in the instrument's front-panel **Menu** should be set
+once:
+
+- **Power-on output: OFF** (not `KEEP`), so power loss never energizes the stage
+  while the Raspberry Pi and FPGA are still booting.
+- **Discharge load: ON or AUTO**, so output capacitors bleed down when disabled.
+
+Before first use with a physical unit (disconnected from the GUI), validate SCPI
+spellings against the unit's firmware with the read-only probe:
+
+```bash
+.venv/bin/python -m tools.probe_psu          # real /dev/usbtmc*
+.venv/bin/python -m tools.probe_psu virtual  # expected clean output
+```
+
+Any firmware-specific mnemonic discrepancy is fixed in the command table at the
+top of `gui/psu/protocol.py`.
 
 ## Flashing the board
 
-**FLASH**, in the Connection card, writes the firmware image to the DE10-Lite's
-configuration flash through its USB-Blaster, with
-[openFPGALoader](https://github.com/trabucayre/openFPGALoader). The board boots
-that image at every power-up. FLASH works on a board that is not connected,
-which is the point: a board with no firmware never answers on the serial port.
+**FLASH** in the Connection card writes a `.pof` image to the DE10-Lite MAX 10
+internal configuration flash via USB-Blaster using
+[openFPGALoader](https://github.com/trabucayre/openFPGALoader), even when the
+board has no running firmware to answer over UART.
 
-The image defaults to `~/boost-fw/boost.pof`, a clone of the firmware repository
-next to this one; `--firmware POF` names another. `--loader PROGRAM` names the
-loader if it is not on the `PATH`. The line under the button shows the image's
-date and the commit that last changed it.
+- If connected, the board is disconnected for the write and reconnected
+  afterward so register `0x71` verifies the new image.
+- `FLASH` is refused during an export, with the virtual board connected, while
+  the load input or a preset is active, while the supply output is live or
+  unknown, or while a connected board reports a closed/unknown PWM switch. The
+  UI also requires operator confirmation that the power stage is de-energized,
+  since FPGA gate-drive pins float during reconfiguration.
+- On Linux/Raspberry Pi, install `openFPGALoader`'s udev rule
+  (`99-openfpgaloader.rules`) in `/etc/udev/rules.d/` and ensure the service
+  user is in `plugdev`.
 
-If a board is connected, it is disconnected for the write and reconnected after
-it, and the usual check of register 0x71 is what checks the new image. FLASH is
-refused while an export runs, while the load's input is on, while the supply's
-output is on (or has not reported its state), while a connected board reports a
-PWM switch closed, and while the virtual device is connected.
-While the FPGA reconfigures, its logic is not running: the PWM switches do
-nothing and the gate-drive pins float. So the page also asks the operator to
-confirm that the power stage is de-energized.
+## Raspberry Pi deployment
 
-On the Pi, the service user needs openFPGALoader's udev rule
-(`99-openfpgaloader.rules`, copied to `/etc/udev/rules.d/`) and the `plugdev`
-group to open the blaster. The blaster must not be exported over USB/IP at the
-same time.
+Runs headless as a `systemd` service on Raspberry Pi OS Lite (example assumes
+user `pi` and checkout in `/home/pi/hess-gui`):
 
-## Raspberry Pi
-
-As a systemd service, the server starts at boot and restarts after a crash. It
-needs no desktop or VNC, so Raspberry Pi OS Lite is enough. These steps assume a
-user called `pi` and the code in `/home/pi/hess-gui`. Adjust paths and the user
-name if yours differ.
-
-1. Install the tools and get the code:
+1. Install prerequisites and clone the repository:
 
    ```bash
    sudo apt install python3-venv git
-   git clone https://gitlab.gecep.ing.unlp.edu.ar/hess/hess-gui /home/pi/hess-gui
-   cd /home/pi/hess-gui && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+   git clone <repo-url> /home/pi/hess-gui
+   cd /home/pi/hess-gui
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
    ```
 
-2. Let `pi` open the serial ports (`/dev/ttyUSB*` belong to the `dialout` group),
-   then log out and back in:
+2. Grant serial and USBTMC device permissions, then log out/in (and replug the
+   supply):
 
    ```bash
-   sudo usermod -aG dialout pi
-   ```
-
-   For the power supply, install the udev rule that lets the `plugdev` group
-   open `/dev/usbtmc*`, then unplug the supply's USB cable and plug it back in:
-
-   ```bash
+   sudo usermod -aG dialout,plugdev pi
    sudo cp deploy/99-usbtmc.rules /etc/udev/rules.d/
    sudo udevadm control --reload
    ```
 
-   `ls -l /dev/usbtmc*` should then show the device owned by group `plugdev`. If
-   nothing is listed, the kernel's `usbtmc` module is missing:
-   `sudo modprobe usbtmc` loads it.
+   Verify `/dev/usbtmc*` belongs to group `plugdev` (load `sudo modprobe usbtmc`
+   if absent).
 
-3. Set the password. The service uses `/home/pi/hess`, the default folder for `pi`:
+3. Set the login password (stored as a salted PBKDF2-SHA256 hash in
+   `/home/pi/hess/password`):
 
    ```bash
    .venv/bin/python -m gui --set-password
    ```
 
-4. Install and start the service. `enable` starts it at every boot, and `--now`
-   starts it straight away:
+4. Install and start the service:
 
    ```bash
    sudo cp deploy/hess-gui.service /etc/systemd/system/
@@ -192,70 +223,25 @@ name if yours differ.
    sudo systemctl enable --now hess-gui
    ```
 
-   Open `http://<pi-address>:8080`. Follow the log with `journalctl -u hess-gui -f`.
+   Open `http://<pi-address>:8080` and follow logs with
+   `journalctl -u hess-gui -f`.
 
-To update, run `git pull` and then `sudo systemctl restart hess-gui`. If
-`requirements.txt` changed, run `.venv/bin/pip install -r requirements.txt` first.
+To verify host decoding headroom against the FPGA's hardware sampling rates
+(must stay above `1x` to avoid serial overflows), stop the service and run:
 
-To check that the Pi keeps up, stop the service, run
-`.venv/bin/python -m tools.bench_pipeline`, and start the service again. The tool
-reports headroom: how many times faster the Pi decodes telemetry than the board
-sends it. Under 1x, the Pi would drop rows for that signal selection. A desktop
-PC had about 30x in the worst case. A Pi 3 is expected to be around 3x, but that
-has not been measured yet.
+```bash
+.venv/bin/python -m tools.bench_pipeline
+```
 
 ## Security
 
-One shared password protects the page, and a login lasts 30 days. The connection
-is plain HTTP, so the password crosses the network in clear text. That was a
-deliberate choice: the bench is only reachable from a lab subnet, and the
-password is there to keep a stray browser off a power converter, not to stand up
-to someone sniffing that subnet. Do not expose the server beyond that subnet.
+One shared password protects the interface (30-day `HttpOnly; SameSite=Strict`
+session cookie; `Content-Type: application/json` required on API POSTs). Traffic
+is plain HTTP by design: the bench sits on an isolated lab subnet and the login
+keeps stray browsers off live power electronics rather than defending against
+network sniffing. Do not expose the server beyond that subnet.
 
-## No hardware
+## Credits and License
 
-Pick **Virtual device** for the board, **Virtual load** for the load and
-**Virtual supply** for the supply. Each synthesises the real wire protocol, so
-everything after the link runs for real.
-
-## Tests
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest
-```
-
-The suite runs against the virtual devices only. Tests that would drive real
-power hardware are marked `@pytest.mark.hardware` and skipped by default, so
-connecting test equipment is never an unattended side effect.
-
-## Layout
-
-| path | what is in it |
-| --- | --- |
-| `gui/bench.py` | the bench: the instruments, captures, and every interlock; what the page shows and every command it can send |
-| `gui/server.py`, `gui/__main__.py` | the web server: password, live feed (Server-Sent Events), commands, downloads |
-| `gui/flasher.py` | runs openFPGALoader for FLASH and reads its progress |
-| `gui/web/` | the page: HTML, CSS and JavaScript, no build step |
-| `gui/serial_protocol/` | the board's wire format: command frames, CRC, KLV telemetry, the signal table |
-| `gui/acquisition/` | row reassembly and the capture worker (streaming and CSV export) |
-| `gui/eload/` | the ITECH load: both command dialects, its controller and presets |
-| `gui/psu/` | the UNI-T supply: the USBTMC link, its SCPI commands, its controller and a virtual supply |
-| `deploy/` | the systemd unit and the USBTMC udev rule for the Raspberry Pi |
-| `tools/` | bench scripts run outside the server |
-
-The host-side protocol definitions in `gui/serial_protocol/framing.py` and
-`telemetry.py` are pinned against the firmware by shared test vectors; see the
-testbenches named in those modules.
-
-Converter numbers follow the hardware tags: **1 = battery, 2 = supercapacitor**.
-SW[0] enables converter 1; SW[1] enables converter 2. Numbered duties, surfaces
-and telemetry gains use that same mapping. The cross-coupled bus loop is closed
-on the supercapacitor (converter 2) before the battery loop (converter 1).
-
-This GUI requires firmware protocol **3**, reported by read-only register 0x71.
-It refuses older or unknown mappings before enabling controls or starting a
-capture. Rebuild and load the matching `boost-fw` firmware. ADC channel order,
-calibrations, physical PWM pins, semantic references, configuration bits and
-gain register addresses retain their existing meanings. Protocol 2 captures
-used SC = 1 / battery = 2; the CSV metadata records the protocol version.
+Developed for the hybrid energy storage system test bench at GECEP, UNLP.
+Released under the MIT License (see `LICENSE`).

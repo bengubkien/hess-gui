@@ -1,16 +1,25 @@
-"""Talking to the load, in whichever of its two languages it answers.
+"""@brief ITECH electronic load transport with automatic SCPI/binary negotiation.
+@ingroup eload
 
-ITECH shipped this frame under two command sets: the IT8500 generation takes
-the fixed 26-byte binary frame in :mod:`gui.eload.framing`, newer firmware
-takes SCPI text. Which one a given IT8514B speaks is a question about its
-firmware, not its model number, so :func:`negotiate` asks -- SCPI first, the
-binary greeting as the fallback. That costs one timeout at worst and removes
-the failure mode where the instrument is addressed all session in a language it
-does not read, acknowledges nothing, and appears broken.
+ITECH shipped the IT8500 series with two firmware dialects: newer units speak
+SCPI text, while older units speak the fixed 26-byte binary frames in
+`gui.eload.framing`. `negotiate()` probes automatically on connect:
 
-Everything here is synchronous and runs on the GUI thread. A round trip at the
-9600 baud the load leaves the factory on is about 55 ms, which is a hitch and
-not a freeze; the measurement poll is on a 2 Hz timer, not in a loop.
+@verbatim
+  open/attach --> *IDN? (SCPI) --[comma reply]--> drain :SYST:ERR? --> ScpiDialect
+                       |
+                  [timeout/bad]
+                       v
+                  cmd 0x6A (Binary) --[26 B valid]--> BinaryDialect
+                       |
+                  [timeout/bad]
+                       v
+                   LoadError
+@endverbatim
+
+SCPI is tried first because binary units silently ignore `*IDN?` (costing one
+timeout), whereas sending a binary frame to a SCPI unit leaves parser errors in
+its queue. All methods run synchronously on the bench `EventLoop` thread.
 """
 import time
 
@@ -19,21 +28,14 @@ from serial import Serial, SerialException
 from gui.eload import framing
 from gui.eload.commands import IT8514B, LoadMode, Rating
 
-#: What the load leaves the factory on, and what its front panel menu offers.
-#: The GUI lists all five; 9600 is the one to try first on an unknown unit.
+## Baud rates offered by the IT8500 front panel (`9600` is the factory default).
 BAUD_RATES = ("4800", "9600", "19200", "38400", "57600", "115200")
 DEFAULT_BAUD = "9600"
 
-#: How long to wait for a reply before calling the instrument absent. Generous
-#: next to the 55 ms a round trip takes, because the wire is USB-over-IP: it
-#: crosses a network first, and a timeout tight enough to be snappy on a local
-#: cable drops commands over a congested one.
+## Read/write timeout in seconds (generous for USB-over-IP latency).
 TIMEOUT_S = 1.0
 
-#: Gap between a command and the next one. The instrument's parser needs a
-#: breath between frames -- back-to-back writes are the one way to make it miss
-#: a setpoint it would otherwise take -- and this is short enough that applying
-#: a mode and a value still reads as one press of LOAD.
+## Inter-command pacing delay in seconds when no error-queue round trip occurs.
 GAP_S = 0.03
 
 
@@ -42,51 +44,27 @@ class LoadError(Exception):
 
 
 class ScpiDialect:
-    """Text commands, one per line, the way a modern bench instrument reads.
-
-    The mnemonics are in one table because they are the part most likely to
-    need correcting against a particular firmware: ITECH accepts several
-    spellings, and a unit that wants ``:INPut`` where this sends
-    ``:SOURce:INPut`` should be fixed in one place.
-    """
+    """Line-oriented SCPI text dialect with optional `:SYST:ERR?` verification."""
 
     name = "SCPI"
 
-    #: Ask the instrument what went wrong. SCPI keeps a queue of faults and
-    #: answers ``0,"No error"`` when it is empty.
-    #:
-    #: This is the whole of SCPI's acknowledgement: unlike the binary dialect,
-    #: a text command is answered with silence whether it worked or not, so a
-    #: refused setpoint looks exactly like one that was taken unless asked.
+    ## Error-queue query (`0,"No error"` when empty); SCPI writes are otherwise silent.
     ERROR_QUERY = ":SYST:ERR?"
 
-    #: How many stale faults to clear at connect before giving up on emptying
-    #: the queue. A bounded loop rather than ``while``: an instrument that
-    #: answers the query but never empties would otherwise hang the connect.
+    ## Maximum stale errors drained on connect so a stuck queue cannot hang connect.
     ERROR_DRAIN = 8
 
-    #: Take the front panel out of the operator's hands, and give it back.
     REMOTE = ":SYST:REM"
     LOCAL = ":SYST:LOC"
-    #: Which quantity the load regulates. The argument is the mode's own value
-    #: -- CURR, VOLT, POW, RES -- which is why LoadMode carries it.
     FUNCTION = ":SOUR:FUNC {}"
-    #: That mode's setpoint. Same keyword as the function, so one format string
-    #: covers all four.
     SETPOINT = ":SOUR:{} {:.4f}"
-    #: Arm and open the input.
     INPUT = ":SOUR:INP {}"
-    #: What the input is doing, one quantity at a time: not every firmware
-    #: implements the combined ``MEAS:ARR?`` form, and three short round trips
-    #: at 2 Hz is nothing.
     MEASURE = {"voltage": ":MEAS:VOLT?", "current": ":MEAS:CURR?",
                "power": ":MEAS:POW?"}
     IDENTIFY = "*IDN?"
 
     def __init__(self):
-        #: Whether this instrument answers :attr:`ERROR_QUERY`, decided once at
-        #: connect. Not every firmware implements the error queue, and checking
-        #: against one that does not would report every command as failed.
+        ## Whether this firmware answers `ERROR_QUERY`, detected once at connect.
         self.checks_errors = False
 
     def _write(self, port, line: str):
@@ -122,12 +100,7 @@ class ScpiDialect:
     # -- the error queue -----------------------------------------------
     @staticmethod
     def _error_code(reply: str):
-        """The number at the front of an error reply, or None if it has none.
-
-        ``0,"No error"`` gives 0. Anything that does not start with an integer
-        is not an error-queue answer at all, which is how an instrument without
-        a queue is told apart from one reporting a fault.
-        """
+        """Parse leading integer from an error-queue reply (`0,"No error"` -> `0`), or `None`."""
         try:
             return int(reply.split(",")[0].strip())
         except (ValueError, IndexError):
@@ -173,13 +146,7 @@ class ScpiDialect:
 
     # -- handshake -----------------------------------------------------
     def greet(self, port):
-        """The instrument's identity, or None if it did not answer in text.
-
-        That covers silence and noise alike: a binary-only unit usually says
-        nothing, but one that echoes or half-parses returns bytes that are not
-        a name. ``*IDN?`` is defined to return four comma-separated fields, so
-        requiring a comma separates the two.
-        """
+        """Return `*IDN?` identity string (requiring comma-separated fields), or `None`."""
         reply = self._ask(port, self.IDENTIFY)
         if not reply or "," not in reply:
             return None
@@ -200,15 +167,10 @@ class ScpiDialect:
         self._write(port, self.INPUT.format("ON" if on else "OFF"))
 
     def measure(self, port) -> dict:
-        """Volts, amps and watts, as three questions.
+        """Query voltage, current, and power.
 
-        Two failures, told apart, because they mean opposite things. An answer
-        that will not parse is a fumble -- the instrument is there and said
-        something unusable -- so that quantity comes back as None and the card
-        blanks one cell. No answer at all is the link going away: the read sat
-        for the whole port timeout, and that must raise, or
-        :class:`~gui.eload.controller.LoadController` counts zero failures
-        forever and the card stays lit over an unplugged instrument.
+        Unparseable replies yield `None` for that field; silence raises
+        `LoadError` so `LoadController` detects link loss.
         """
         readings = {}
         for name, query in self.MEASURE.items():
@@ -236,13 +198,7 @@ class BinaryDialect:
         self.address = address
 
     def _transact(self, port, command: int, data: bytes = b""):
-        """Send one frame, read the 26 bytes that answer it.
-
-        Raises :class:`LoadError` on silence, on a malformed reply and on an
-        acknowledgement that says no -- three sentences, because "the load did
-        not take the setpoint" and "the load is not there" call for different
-        things from the operator.
-        """
+        """Send one 26-byte frame and validate the 26-byte reply (`LoadError` on fault)."""
         port.reset_input_buffer()
         port.write(framing.frame(command, data, self.address))
         raw = port.read(framing.FRAME_LEN)
@@ -286,15 +242,9 @@ class BinaryDialect:
 
 
 def negotiate(port):
-    """Find out which language the instrument reads. Returns (dialect, name).
+    """Detect whether `port` speaks SCPI or binary; returns `(dialect, identity)`.
 
-    SCPI first, because its failure is the cheap one: a binary-only unit
-    ignores ``*IDN?`` and costs one timeout, while a SCPI unit sent a binary
-    frame answers with a parser error that has to be told apart from a real
-    reply and then sits in its queue for the rest of the session.
-
-    Raises :class:`LoadError` if neither greeting is answered -- something is on
-    the port, but not a load this GUI knows how to drive.
+    Raises `LoadError` if neither greeting succeeds.
     """
     for dialect in (ScpiDialect(), BinaryDialect()):
         try:
@@ -307,12 +257,7 @@ def negotiate(port):
 
 
 class ElectronicLoad:
-    """An open link to one load, in whichever dialect it turned out to speak.
-
-    Holds what it has been told -- mode, setpoint, whether the input is armed --
-    because the GUI decided those and the instrument has no separate opinion.
-    What the instrument measures is asked for every time; see :meth:`measure`.
-    """
+    """Open link to one electronic load in its negotiated dialect."""
 
     def __init__(self, port, dialect, identity: str, label: str,
                  rating: Rating = IT8514B):
@@ -328,11 +273,10 @@ class ElectronicLoad:
     # -- opening and closing -------------------------------------------
     @classmethod
     def attach(cls, port, label: str, rating: Rating = IT8514B):
-        """Wrap a port that is already open, negotiate, and take remote.
+        """Wrap an already-open port, negotiate dialect, and enable remote mode.
 
-        Separate from :meth:`open` so the synthetic load in
-        :mod:`gui.eload.virtual_load` goes through this same path: tests then
-        exercise the real negotiation and dialect with only the wire replaced.
+        Shared by `open()` and `gui.eload.virtual_load` so tests exercise the
+        real handshake.
         """
         dialect, identity = negotiate(port)
         load = cls(port, dialect, identity, label, rating)

@@ -1,35 +1,25 @@
-"""Serial transport and KLV packet framing for the HESS board.
+"""@brief Continuous KLV serial transport and dual-thread reply demultiplexer.
+@ingroup serial_protocol
 
 The board streams KLV packets back to back:
 
-    FF | (key << 4) | len | payload            (len = payload bytes only)
+@verbatim
+  Wire packet:   FF | (key << 4) | len | payload   (len = even payload bytes)
 
-Data packets (keys 0-3) carry one chunk of a telemetry row -- raw values, in
-the widths the active selection implies; the key is the chunk's position in the
-row.  Key 4 is the board's reply to a command frame, and carries its own CRC
-(see framing.py).
+  RX demux (single reader owns the port while capturing):
+    UART bytes --> _parse() --[keys 0..3]--> read_packets() --> RowAssembler --> Capture
+                            --[key 4]------> CRC16 check --> _responses queue --> transact()
+@endverbatim
 
-This layer does not know what a chunk contains and does not try to: which words
-are 12-bit ADC counts and which are 32-bit controller quantities depends on the
-selection, which the acquisition workers hold.  So the range check that used to
-live here moved to :class:`~gui.acquisition.row_assembler.RowAssembler`,
-which has the mask.  What is left here is framing -- sync, length, continuity --
-and continuity is the stronger guard anyway, because it catches bytes lost
-*inside* a packet whatever the packet holds.
+This layer enforces framing (sync, even length, back-to-back continuity) and
+leaves ADC range validation to `RowAssembler`, which knows the active selection
+mask.
 
-Framing is only reliable if the byte stream is read *continuously*.  Flushing
-the driver buffer part way through a capture cuts packets in half, and the
-reader then resynchronises on whatever byte happens to arrive next - which
-shows up in the data as large positive or negative spikes.  Call
-:meth:`reset_stream` when starting or stopping a capture, never during one.
-
-Replies are demultiplexed here rather than by the caller.  There is one reader
--- whichever acquisition worker is running owns the port -- and it asks for one
-telemetry key.  A reply arriving in the middle of that stream would have been
-rejected as a false sync and counted as a dropped frame, so :meth:`read_packets`
-siphons replies into a queue of its own and hands back only what was asked for.
-Drain the queue with :meth:`take_responses`; it is safe to do so from another
-thread.
+Flushing the serial buffer mid-capture splits packets and produces false-sync
+spikes; call `reset_stream()` only between captures. Because only one thread
+reads the port during acquisition, `read_packets()` always siphons key-4
+command replies into a thread-safe queue drained by `transact()` /
+`take_responses()`.
 """
 import threading
 import time
@@ -43,19 +33,10 @@ from gui.serial_protocol.framing import (RESPONSE_KEY, Op, frame,
 SYNC = 0xFF
 _MAX_BUFFER = 1 << 16           # safety valve; framing never needs this much
 
-#: How long the stream must be quiet before a packet sitting at the end of the
-#: buffer is released without the sync byte that normally follows it.
-#:
-#: The continuity check below only passes a packet once the *next* one has
-#: started arriving, which is what catches bytes lost inside a packet.  The
-#: last packet of a burst has nothing after it, so without this it would sit in
-#: the buffer forever.  That is not hypothetical: with the stream stopped, a
-#: reply is the only thing on the wire, and before this existed the fourth of
-#: four reference readbacks could never be delivered.
-#:
-#: 50 ms is far longer than the 130 us between telemetry packets, so a running
-#: stream never reaches it, and far shorter than the timeout an operator waits
-#: on a command.
+## Silence window (seconds) before releasing a trailing packet without a
+## following `0xFF` sync byte. Needed for standalone command replies sent when
+## the telemetry stream is stopped (50 ms >> 130 us inter-packet gap, << UI
+## command timeout).
 IDLE_FLUSH_S = 0.05
 
 
@@ -99,24 +80,17 @@ class HessSerialPort(Serial):
         return self.in_waiting + len(self._buf)
 
     def read_packets(self, accept_keys=None, block=True):
-        """Return every complete packet available, as ``(key, payload)``.
+        """Return every complete packet available as `(key, payload)`.
 
-        A trailing partial packet is kept for the next call instead of being
-        thrown away, so framing survives across reads and no sample is lost.
+        Trailing partial bytes are retained for the next call so framing
+        survives across reads. Key-4 replies are always decoded and queued for
+        `take_responses()` regardless of `accept_keys`.
 
-        Replies (key 4) never appear in the result. They are decoded and queued
-        for :meth:`take_responses` regardless of ``accept_keys``, because the
-        thread that wants them is not the thread reading the port.
-
-        accept_keys -- iterable of keys to accept; anything else is treated as
-                       a false sync and skipped rather than consumed, so a real
-                       packet just after it is still found.
-        block       -- with nothing waiting, wait for one byte on the port's own
-                       timeout. That is what paces an acquisition worker's loop.
-                       :meth:`transact` clears it: a board that has stopped
-                       answering would otherwise hold the caller for a whole
-                       port timeout per attempt, so seven transactions on
-                       connect would freeze the window for seven seconds.
+        - `accept_keys`: iterable of telemetry keys to accept; others are
+          treated as false syncs and skipped.
+        - `block`: wait for 1 byte on the port timeout when idle (paces the
+          capture worker; cleared by `transact()` so unresponsive boards stay
+          bounded by its own timeout).
         """
         waiting = self.in_waiting
         if waiting:
@@ -129,10 +103,9 @@ class HessSerialPort(Serial):
             self._buf.extend(chunk)
             self._last_growth = time.monotonic()
         if len(self._buf) > _MAX_BUFFER:
-            # El consumidor no da abasto. Recortar por la mitad dejaria al
-            # lector en mitad de un paquete y fabricaria muestras que parecen
-            # validas, que es justo el defecto que tenia el vaciado anterior.
-            # Se descarta todo y se resincroniza desde una cabecera limpia.
+            # Consumer fell behind. Slicing mid-buffer would leave the parser
+            # mid-packet and fabricate plausible-looking samples, so discard
+            # everything and resync on the next clean header.
             self._buf.clear()
             self.overflows += 1
 
@@ -163,12 +136,7 @@ class HessSerialPort(Serial):
     # command frames and their replies
     # ------------------------------------------------------------------
     def send_frame(self, op: int, address: int, value: int = 0) -> None:
-        """Write one command frame in a single ``write()``.
-
-        A single call is not an optimisation. Split across two USB
-        transactions, the adapter inserts 1-16 ms between them, and the board
-        abandons an unfinished frame after 100 ms.
-        """
+        """Write one command frame in a single `write()` (avoids USB split timeouts)."""
         self.write(frame(op, address, value))
 
     def take_responses(self) -> list:
@@ -179,12 +147,10 @@ class HessSerialPort(Serial):
         return out
 
     def _claim(self, op: int, address: int):
-        """Remove and return the oldest reply to ``(op, address)``, or None.
+        """Remove and return the oldest reply to `(op, address)`, or `None`.
 
-        Only that one. Two threads can be waiting at once -- the status poll
-        while a capture starts or stops -- and taking every reply would hand
-        one of them the other's answer to throw away: a stream that then fails
-        to start with a message blaming the firmware.
+        Matching `(op, address)` prevents concurrent waiters (e.g. status poll
+        vs capture start/stop) from stealing each other's replies.
         """
         with self._resp_lock:
             for response in self._responses:
@@ -195,16 +161,12 @@ class HessSerialPort(Serial):
 
     def transact(self, op: int, address: int, value: int = 0,
                  timeout: float = 0.25, pump: bool = True):
-        """Send one frame and wait for the board's reply to *that* register.
+        """Send one frame and wait for the board's reply to that `(op, address)`.
 
-        Returns a :class:`~gui.serial_protocol.framing.Response`, or
-        ``None`` if nothing came back in time. ``None`` means the link, not the
-        board's opinion: a frame that fails its CRC gets no reply at all,
-        because the board has no reason to trust the address it would name.
-
-        pump -- read the port from this call. Set it False when an acquisition
-                worker already owns the port; then this only drains what that
-                worker's reads have queued.
+        Returns a `Response`, or `None` on timeout (frames failing CRC receive
+        no reply). Set `pump=False` while a capture worker owns port reads so
+        this drains responses queued by that thread instead of reading in
+        parallel.
         """
         # A reply still queued for this same question answers an earlier ask
         # that gave up waiting; it must not answer this one.

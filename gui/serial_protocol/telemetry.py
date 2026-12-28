@@ -1,43 +1,30 @@
-"""The signal table, and the packing plan the board and this side both follow.
+"""@brief Telemetry signal table, canonical wire order, and KLV chunk planner.
+@ingroup serial_protocol
 
-This is the authoritative host-side definition of what the board can measure
-and how it puts it on the wire. Its counterparts in the firmware are
-``boost-fw/src/rtl/communication/klv/telemetry_planner.v`` (the packing) and
-``telemetry_sequencer.v`` (the sampling). The three are pinned against each
-other by the named cases in ``tb_telemetry_planner.v`` and by the tests in
-``tests/test_telemetry.py``, which assert the same divisors and chunk layouts.
+Authoritative host-side definition paired with `telemetry_planner.v` and
+`telemetry_sequencer.v` in `boost-fw`. Shared test cases in
+`tb_telemetry_planner.v` and `tests/test_telemetry.py` pin dividers and chunk
+layouts across both repositories.
 
-The interface writes a thirteen-bit selection mask to register 0x02 and the
-board packs whatever was asked for.
+### Wire format
 
-The wire format
----------------
-One *row* is one instant of the converter: every selected signal, latched by
-the FPGA on a single control-clock edge. A row is split into *chunks*, each of
-which is one KLV packet::
+One *row* is one converter instant latched on a single 250 kHz loop edge and
+split into up to 4 KLV packets (keys `0..3`, max 5 x 16-bit words per packet):
 
-    FF | (key << 4) | len | raw values, big endian
+@verbatim
+  Packet:  FF | (key << 4) | len | raw big-endian values
 
-with key 0 for the first chunk, 1 for the second, and so on -- the key *is* the
-chunk's position in the row, and nothing else. The interface knows the mask, so
-it knows which signals and which widths are in each chunk. That is why the
-payload carries no identifiers, no sample number, no timestamp and no CRC --
-only raw data.
+  Canonical interleaved order (mask bits 0..12, guarantees <= 4 chunks):
+    0:s_1(2w) 1:s_2(2w) 2:i_sc(1w) 3:alpha_1(2w) 4:lambda_1(2w) 5:i_bat(1w)
+    6:alpha_2(2w) 7:lambda_2(2w) 8:v_bus(1w) 9:v_sc(1w) 10:v_bat(1w)
+    11:d_1(1w) 12:d_2(1w)
+@endverbatim
 
-A packet holds at most ten payload bytes (the 4-bit length field and the
-firmware's 96-bit internal path), and a value is never split across two
-packets. Four chunks are enough for any selection; see :data:`CANONICAL`.
-Key 4 is the command reply, and 5-15 are unused.
+### Time axis
 
-Time
-----
-There is no sample counter on the wire. The board samples on a hardware
-divider of the 250 kHz control clock, publishes the divider in register 0x03,
-and the interface reconstructs ``t[n] = n * divider / 250000``.
-
-Host arrival times are not usable for this and are not used: the USB serial
-adapter delivers bytes in batches and holds each one between 1 and 16 ms, so
-when a batch arrived says nothing about when its contents were measured.
+There is no sample counter on the wire. The FPGA publishes its sampling divider
+in register `0x03`, and the host reconstructs `t[n] = n * divider / 250000`.
+Host arrival timestamps are never used due to 1-16 ms USB serial batching.
 """
 from typing import Callable, Dict, List, NamedTuple, Sequence, Tuple
 
@@ -45,32 +32,22 @@ from gui import calibration
 from gui.serial_protocol.framing import (FIXED_SCALE, GAIN_SCALE,
                                          PROTOCOL_VERSION)
 
-#: PROTOCOL_VERSION comes from framing and is checked against register 0x71.
-#: Version 3 maps all numbered signals to hardware tags: battery 1, SC 2.
-#: Old version 2 exports keep their original SC 1 / battery 2 meaning.
+# PROTOCOL_VERSION comes from framing and is checked against register 0x71.
+# Version 3 maps numbered signals to hardware tags: battery = 1, SC = 2.
 
-#: Control-loop frequency, in hertz. The PLL divides the 50 MHz board clock by
-#: 200 (``ip/clk_generator/clk_generator.v``), and the sampling divider counts
-#: this clock.
+## Control-loop clock in Hz (50 MHz crystal / 200 in `clk_generator.v`).
 LOOP_HZ = 250_000.0
 
-#: KLV key of the first chunk of a row. Chunk *k* travels on ``FIRST_KEY + k``,
-#: so with the base at zero the key and the chunk index are the same number.
+## First KLV telemetry key; chunk *k* travels on `FIRST_KEY + k`.
 FIRST_KEY = 0
 
-#: Payload bytes a single packet can carry: ten, which is five 16-bit words.
-#: Set by the 4-bit KLV length field and the firmware's 96-bit packet path.
+## Max 16-bit words per packet (10 payload bytes, matching FPGA 96-bit path).
 MAX_CHUNK_WORDS = 5
 
-#: Chunks a row can need. Four, and that is a proven bound rather than a hope:
-#: ``tb_telemetry_planner`` walks all 8191 non-empty selections and none exceeds
-#: it. It is why keys 0-3 are enough and 5-15 stayed free.
+## Exhaustively verified upper bound on chunks per row (keeps keys 0..3 separate from key 4 replies).
 MAX_CHUNKS = 4
 
-#: Full-scale duty cycle count. ``pwm_generator`` compares a ufix12 duty
-#: against a counter that wraps at 4095, so this is what turns a raw count into
-#: a fraction. ``duty_cycle_calculator`` clamps at 3686 (~90%) to protect the
-#: hardware, so a healthy capture never reaches 1.0.
+## Full-scale 12-bit PWM counter value (`duty_cycle_calculator` clamps near 90%).
 DUTY_FULL_SCALE = 4095
 
 
@@ -82,33 +59,27 @@ def _signed(raw: int, bits: int) -> int:
 
 
 class Signal(NamedTuple):
-    """One measurable quantity, and everything needed to read it off the wire.
+    """One measurable quantity and its wire encode/decode pair.
 
-    ``decode`` takes the raw integer exactly as it arrived and returns
-    engineering units. ``encode`` is its inverse, used only by the synthetic
-    board to build packets the real receive path can decode -- so there is one
-    conversion in the codebase per signal, not two that can drift.
+    `decode` turns raw wire counts into engineering units; `encode` is its
+    inverse for `VirtualHessPort` so both directions stay pinned together.
     """
 
-    #: Identifier used on the wire table, in the mask, and as the CSV column.
+    ## Wire/mask identifier and CSV column stem.
     name: str
-    #: What the interface shows a human. The controller signals are named for
-    #: the role they play in the law, because "alpha_1" tells an operator
-    #: nothing about what moving it would do.
+    ## Human-readable label shown in plots, tooltips, and reference controls.
     label: str
-    #: Which pill the checkbox lives under: HESS, STC or DC-DC.
+    ## Logical signal group (`HESS`, `STC`, or `DC-DC`).
     group: str
-    #: 16-bit words this signal occupies. 1 or 2.
+    ## Size on the wire in 16-bit words (`1` or `2`).
     words: int
-    #: Whether the raw word is two's complement.
+    ## Whether the raw integer is two's complement signed.
     signed: bool
-    #: Engineering unit, or "" for a dimensionless quantity.
+    ## Engineering unit, or `""` for dimensionless quantities.
     unit: str
-    #: How the fixed point is scaled, for the export metadata. Free text
-    #: because the three families genuinely differ.
+    ## Scaling description recorded in `.meta.json` sidecars.
     scale: str
-    #: Where the value comes from in the firmware, for anyone reading a
-    #: capture later and asking what exactly was measured.
+    ## Firmware signal provenance recorded in `.meta.json` sidecars.
     source: str
     decode: Callable[[int], float]
     encode: Callable[[float], int]
@@ -119,7 +90,7 @@ class Signal(NamedTuple):
 
 
 def _fixed(scale: int, bits: int) -> Tuple[Callable, Callable]:
-    """Signed fixed point with ``scale`` = 2**fraction bits."""
+    """Signed fixed point with `scale = 2**fraction_bits`."""
     def decode(raw: int) -> float:
         return _signed(raw, bits) / scale
 
@@ -159,27 +130,15 @@ def _duty_encode(value: float) -> int:
     return max(0, min(int(round(value * DUTY_FULL_SCALE)), 0x0FFF))
 
 
-#: Group names. They are the pill labels, so they are spelled the way they are
-#: shown.
+## Logical signal group labels.
 HESS = "HESS"
 STC = "STC"
 DCDC = "DC-DC"
 
 
-#: Every signal, **in the order it travels on the wire**. Not the order the
-#: interface shows them in, nor the CSV column order -- see
-#: :data:`DISPLAY_ORDER` -- but the one that makes greedy packing waste
-#: nothing.
-#:
-#: Why it looks shuffled: a packet holds five 16-bit words, the six controller
-#: quantities take two each and the seven others one. Grouped by family, greedy
-#: packing leaves a one-word hole in three consecutive packets and a full
-#: selection needs five. Interleaving the narrow signals between the wide ones
-#: fills those holes and brings it to four -- the arithmetic minimum (19 words
-#: at 5 per packet), and what makes keys 0-3 sufficient.
-#:
-#: ``tb_telemetry_planner`` and :func:`test_no_selection_needs_a_fifth_chunk`
-#: both check that bound exhaustively, so this order cannot change casually.
+## All 13 signals in wire order (interleaved 1-word and 2-word signals so
+## greedy 5-word packing fits every non-empty mask into <= 4 chunks).
+## Exhaustively verified in `tb_telemetry_planner.v` and `tests/test_telemetry.py`.
 CANONICAL: Tuple[Signal, ...] = (
     Signal("s_1", "Battery converter sliding surface", STC, 2, True, "", "raw / 2**20",
            "control_subsystem s_bat_selected (s_bat), sfix32_En20",
@@ -229,27 +188,22 @@ CANONICAL: Tuple[Signal, ...] = (
            _duty_decode, _duty_encode),
 )
 
-#: Canonical index of each signal, which is also its bit in the selection mask.
+## Canonical index of each signal (also its bit position in `Register.TELEM_SEL`).
 INDEX: Dict[str, int] = {s.name: i for i, s in enumerate(CANONICAL)}
 
 BY_NAME: Dict[str, Signal] = {s.name: s for s in CANONICAL}
 
-#: The order the interface shows signals in, and the order of the CSV columns:
-#: by group, and within a group by converter. Deliberately *not* the wire
-#: order -- that one is arranged for packing, and a column layout arranged for
-#: packing would be unreadable.
+## Human-facing UI and CSV column order (distinct from wire-packed `CANONICAL`).
 DISPLAY_ORDER: Dict[str, Tuple[str, ...]] = {
     HESS: ("i_sc", "i_bat", "v_bus", "v_sc", "v_bat"),
     STC: ("s_1", "s_2", "alpha_1", "lambda_1", "alpha_2", "lambda_2"),
     DCDC: ("d_1", "d_2"),
 }
 
-#: The pills, in the order they appear on the control.
+## Ordered tuple of signal group keys.
 GROUPS: Tuple[str, ...] = (HESS, STC, DCDC)
 
-#: Signals whose raw word is a 12-bit ADC count. A larger value means the
-#: reader lost alignment. The interface knows the mask, so it knows which words
-#: in a chunk are ADC counts.
+## Subset of signals carrying 12-bit unsigned ADC counts (values > `0x0FFF` flag misalignment).
 ADC_SIGNALS = frozenset(
     s.name for s in CANONICAL if s.source.startswith("adc_channel"))
 
@@ -287,13 +241,13 @@ def display_order(names: Sequence[str]) -> List[str]:
 # the packing plan
 # ----------------------------------------------------------------------
 class Chunk(NamedTuple):
-    """One KLV packet's worth of a row."""
+    """One KLV packet's worth of a telemetry row."""
 
-    #: KLV key it travels on.
+    ## KLV key it travels on (`FIRST_KEY + index`).
     key: int
-    #: Position in the row, 0-based. ``key - FIRST_KEY``.
+    ## Zero-based chunk position in the row.
     index: int
-    #: The signals it carries, in payload order.
+    ## Signal names carried in payload order.
     signals: Tuple[str, ...]
 
     @property
@@ -350,21 +304,12 @@ def bytes_per_row(mask: int) -> int:
 
 
 def divider(mask: int) -> int:
-    """The control-clock divider the board will use for this selection.
+    """Compute the 250 kHz loop-clock divider matching `telemetry_planner.v`.
 
-    Repeats ``telemetry_planner.v`` exactly, including the integer rounding. The
-    interface needs it before the board answers, to show a rate next to the
-    Export button; the value the board reports in register 0x03 is the one that
-    actually governs, and the workers check the two agree.
-
-    The budget: 921600 baud, 8N1, is about 92,600 bytes/s, and each packet
-    costs roughly one extra byte-time while the packer notices the transmitter
-    went idle. Charging that as one unit per chunk and running at about 65% of
-    the line gives 31/8 loop cycles per unit.
-
-    The margin is not politeness. Without it a row's last packet is still going
-    out when the next sample tick arrives; the board drops that row, and the
-    host's time axis -- which assumes consecutive rows -- silently shifts.
+    At 921600 baud (8N1, ~92.6 kB/s) with one idle byte-time per chunk and
+    ~35% UART headroom, `units = 2*words + 3*chunks` and
+    `div = max(16, ceil(units * 31 / 8))`. The FPGA's register `0x03` governs
+    at runtime; this predicts the rate for UI display and cross-checking.
     """
     chunks = plan(mask)
     words = sum(c.words for c in chunks)
@@ -378,7 +323,7 @@ def sample_hz(mask: int) -> float:
 
 
 def sample_period(mask: int) -> float:
-    """Seconds between rows. The CSV time column is ``n`` times this."""
+    """Seconds between rows. The CSV time column is `n` times this."""
     return divider(mask) / LOOP_HZ
 
 
@@ -391,11 +336,10 @@ def period_from_divider(div: int) -> float:
 # decoding
 # ----------------------------------------------------------------------
 def unpack_chunk(chunk: Chunk, payload: bytes) -> Dict[str, int]:
-    """Raw integers out of one packet's payload. ``None`` if it is malformed.
+    """Decode big-endian raw integers from one chunk payload.
 
-    Raises ValueError on a length mismatch: a payload that is not the length
-    the plan says means the reader is misaligned, and guessing at it would
-    manufacture plausible-looking samples.
+    Raises `ValueError` on a length mismatch so misalignment fails cleanly
+    instead of manufacturing plausible-looking samples.
     """
     if len(payload) != chunk.payload_len:
         raise ValueError(

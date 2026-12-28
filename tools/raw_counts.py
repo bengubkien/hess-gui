@@ -1,16 +1,15 @@
-"""Print raw ADC counts from the board, with NO calibration applied.
+"""@brief Dump uncalibrated raw 12-bit ADC counts for bench recalibration.
+@ingroup tools
 
-Use this to collect calibration data: the numbers printed here are exactly what
-the FPGA sampled, independent of whatever version of calibration.py this machine
-happens to have checked out.
+Captures raw wire counts independent of `gui.calibration` so calibration curves
+can be fit directly against bench reference instruments:
 
-    python -m tools.raw_counts                      # auto-detect the port
+@verbatim
+    python -m tools.raw_counts                      # auto-detect port
     python -m tools.raw_counts COM3                 # explicit port
     python -m tools.raw_counts COM3 50              # port + sample count
     python -m tools.raw_counts --signals i_sc,v_bus
-
-Columns follow wire order. The default selection is the five physical
-measurements; --signals takes any subset of telemetry.CANONICAL.
+@endverbatim
 """
 import platform
 import sys

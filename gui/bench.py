@@ -1,17 +1,40 @@
-"""The bench: the instruments, the capture, and every rule about them.
+"""@brief Single-threaded bench coordinator, instruments, and safety interlocks.
+@ingroup bench
 
-Everything the operator can do goes through :meth:`Bench.command`, and nothing
-else talks to the hardware. The web page is a view: it draws what
-:meth:`Bench.view` returns and sends commands back. That split is the point.
-The interlocks below -- the PWM lock, the dependency chain under the
-decoupling, gain ownership -- are enforced here, on the machine that owns the
-serial ports, so a stale browser tab or a second one cannot get round them. A
-command for a control the view shows as disabled is refused, not obeyed.
+Everything the operator can do goes through `Bench.command()`, and nothing
+else talks to the hardware. The web page is a pure view: it renders what
+`Bench.view()` returns and posts commands back. Enforcing all interlocks on
+the host that owns the instrument links ensures a stale or second browser tab
+cannot bypass them.
 
-Threading mirrors the Qt window this replaced. One thread runs all of this in
-order, like a GUI thread, along with its timers (:class:`EventLoop`). Only the
-capture reads the port, from its own thread. Web requests arrive through
-:meth:`EventLoop.call` and wait their turn.
+@verbatim
+  Browser(s) <-- POST /api/<cmd> ---+---> server.py (Hub)
+             --- SSE /events    <---+          |
+                                               v  EventLoop.call / post
+                                      +------------------+
+                                      |  Bench (1 thread)|
+                                      +------------------+
+                                       |       |        |
+                      Capture thread --+       |        +-- Flasher thread
+                      (port RX owner)          |            (openFPGALoader)
+                             |                 |
+                DE10-Lite <--+    IT8514B <----+----> UDP5080-60
+                 (UART)           (RS-232)             (USBTMC)
+@endverbatim
+
+STC control-mode interlock dependency chain (register `0x00`):
+
+@verbatim
+  CROSS_SURFACE_SC (conv 2) --> CROSS_SURFACE_BAT (conv 1) --> DECOUPLING --> ADAPTIVE_SC / ADAPTIVE_BAT
+        [one-way live]                [one-way live]           [PWM-locked]          [PWM-locked]
+@endverbatim
+
+- **PWM-locked** (`_LIVE_LOCKED`, architecture selector, adaptive laws):
+  refused while either PWM switch (`SW[1:0]`) is closed or unknown.
+- **One-way live** (`_LIVE_ONE_WAY`): may be enabled while switching, never
+  disabled until the PWM switch is opened.
+- **FLASH**: refused while exporting, virtual board connected, load input or
+  preset active, supply output live/unknown, or any PWM switch closed/unknown.
 """
 import asyncio
 import concurrent.futures
@@ -47,20 +70,20 @@ from gui.serial_protocol.virtual_port import (VIRTUAL_PORT_ID,
 # ----------------------------------------------------------------------
 # the control panel, as tables
 # ----------------------------------------------------------------------
-#: How the two converters are named wherever the interface groups by them: the
-#: control card's boxes and the signal pickers' headings.
+# How the two converters are named wherever the interface groups by them: the
+# control card's boxes and the signal pickers' headings.
 _BATTERY = "Converter 1 · Battery"
 _SUPERCAPACITOR = "Converter 2 · Supercapacitor"
 
-#: The control configuration bits, grouped by the converter they act on.
-#:
-#: The two converters are not interchangeable and the bits are not symmetric --
-#: gain scheduling exists on converter 2 only. Converter 2 is the
-#: supercapacitor side: i_sc inside, the bus outside. Converter 1 is the
-#: battery side: i_bat inside, v_sc outside. See boost-fw control_subsystem.v.
-#:
-#: Each group is (caption, signal path, rows); each row is (flag, checkbox
-#: text, status-bar chip, tooltip).
+# The control configuration bits, grouped by the converter they act on.
+#
+# The two converters are not interchangeable and the bits are not symmetric --
+# gain scheduling exists on converter 2 only. Converter 2 is the
+# supercapacitor side: i_sc inside, the bus outside. Converter 1 is the
+# battery side: i_bat inside, v_sc outside. See boost-fw control_subsystem.v.
+#
+# Each group is (caption, signal path, rows); each row is (flag, checkbox
+# text, status-bar chip, tooltip).
 _PI_GROUPS = (
     (_BATTERY, "v_sc → i_bat", (
         (ControlFlag.CASCADE_VSC, "Outer voltage loop", "PI_V-1",
@@ -77,9 +100,9 @@ _PI_GROUPS = (
     )),
 )
 
-#: The same two converters under the super-twisting architecture. The captions
-#: match the PI ones; the paths differ because there is no cascade here -- the
-#: surface goes straight to a duty cycle.
+# The same two converters under the super-twisting architecture. The captions
+# match the PI ones; the paths differ because there is no cascade here -- the
+# surface goes straight to a duty cycle.
 _STC_GROUPS = (
     (_BATTERY, "s → d_1", (
         (ControlFlag.CROSS_SURFACE_BAT, "Cross-coupled surface", "XS-1",
@@ -99,9 +122,9 @@ _STC_GROUPS = (
     )),
 )
 
-#: Super-twisting bits that act on both converters at once. The decoupling
-#: inverts a single 2x2 input matrix, so it belongs to neither converter; it
-#: joins the shared card, and only under STC.
+# Super-twisting bits that act on both converters at once. The decoupling
+# inverts a single 2x2 input matrix, so it belongs to neither converter; it
+# joins the shared card, and only under STC.
 _STC_SHARED_ROWS = (
     (ControlFlag.DECOUPLING, "Diffeomorphic decoupling", "DEC",
      "On: w → duty cycle through the inverse of the plant's input matrix, so "
@@ -110,20 +133,20 @@ _STC_SHARED_ROWS = (
      "Needs both cross-coupled surfaces."),
 )
 
-#: Bits that survive the architecture switch. Feedforward is summed into the
-#: duty cycle *after* the PI/STC mux (duty_cycle_calculator), so it belongs to
-#: neither law.
+# Bits that survive the architecture switch. Feedforward is summed into the
+# duty cycle *after* the PI/STC mux (duty_cycle_calculator), so it belongs to
+# neither law.
 _SHARED_GROUP = ("Both converters", "w → u", (
     (ControlFlag.FEEDFORWARD, "Feedforward", "FF",
      "Adds d_ff = 1 − v_sc / v_bus_ref to both duty cycles.\nSummed after "
      "the controller, so it applies under PI and STC alike."),
 ))
 
-#: Where each signal sits in the pickers: (box heading, short label). The box
-#: names the converter, so the short label leaves it out; the full label stays
-#: for plots, readouts and the reference card, which have no box around them.
-#: The bus belongs to neither converter, so its box takes the shared card's
-#: name. Order within a box is the telemetry display order.
+# Where each signal sits in the pickers: (box heading, short label). The box
+# names the converter, so the short label leaves it out; the full label stays
+# for plots, readouts and the reference card, which have no box around them.
+# The bus belongs to neither converter, so its box takes the shared card's
+# name. Order within a box is the telemetry display order.
 _SIGNAL_PICKER = {
     "i_bat": (_BATTERY, "Current"), "v_bat": (_BATTERY, "Voltage"),
     "s_1": (_BATTERY, "Sliding surface"), "alpha_1": (_BATTERY, "Integral gain"),
@@ -134,7 +157,7 @@ _SIGNAL_PICKER = {
     "v_bus": (_SHARED_GROUP[0], "Bus voltage"),
 }
 
-#: (label, flag contributed to the word, groups, tooltip, shared-card rows).
+# (label, flag contributed to the word, groups, tooltip, shared-card rows).
 _ARCHITECTURES = (
     ("PI", ControlFlag(0), _PI_GROUPS,
      "an outer voltage loop sets each inner current loop's reference.", ()),
@@ -143,7 +166,7 @@ _ARCHITECTURES = (
      "cascade.", _STC_SHARED_ROWS),
 )
 
-#: Flag -> (caption, text, chip, tooltip), for every checkbox there is.
+# Flag -> (caption, text, chip, tooltip), for every checkbox there is.
 _ROWS = {
     row[0]: (caption,) + row[1:]
     for caption, _path, rows in _PI_GROUPS + _STC_GROUPS + (_SHARED_GROUP,)
@@ -151,41 +174,41 @@ _ROWS = {
 }
 _ROWS.update({row[0]: ("Both converters",) + row[1:] for row in _STC_SHARED_ROWS})
 
-#: The flags each architecture owns: its own groups *and* what it lends the
-#: shared card, so a decoupling ticked under STC does not survive into the
-#: word sent under PI.
+# The flags each architecture owns: its own groups and what it lends the
+# shared card, so a decoupling ticked under STC does not survive into the
+# word sent under PI.
 _ARCH_FLAGS = tuple(
     tuple(row[0] for _c, _p, rows in groups for row in rows)
     + tuple(row[0] for row in extra)
     for _n, _f, groups, _t, extra in _ARCHITECTURES)
 _SHARED_FLAGS = tuple(row[0] for row in _SHARED_GROUP[2])
 
-#: Configuration bits an operator must not change while a power stage is
-#: switching, because the duty cycle steps when they do. The architecture
-#: selector belongs to the same set and is handled beside these.
-#:
-#: Short on purpose. Feedforward and the two cascade bits step the duty cycle
-#: as well, but they are changed live on this bench as a matter of course, and
-#: locking a control an operator relies on is its own kind of hazard.
+# Configuration bits an operator must not change while a power stage is
+# switching, because the duty cycle steps when they do. The architecture
+# selector belongs to the same set and is handled beside these.
+#
+# Short on purpose. Feedforward and the two cascade bits step the duty cycle
+# as well, but they are changed live on this bench as a matter of course, and
+# locking a control an operator relies on is its own kind of hazard.
 _LIVE_LOCKED = (ControlFlag.DECOUPLING,)
 
-#: Switched on while a converter is switching, but not off again.
-#:
-#: On steps the duty cycle by 4094 * lambda * sqrt(|s|), with s the bus error
-#: at that instant -- a couple of hundred counts near the reference, over a
-#: thousand volts away. The integrator is untouched, so the loop re-converges
-#: and the step is the whole cost. Bringing the pair up is a staged job, so
-#: this direction has to stay open with a stage running.
-#:
-#: Off is refused: dropping converter 2's surface takes converter 1 and the
-#: decoupling with it, stepping both duty cycles at once and falling back to a
-#: surface whose integrator state is now meaningless. An operator backing out
-#: of a cross-coupled run opens a PWM switch first.
+# Switched on while a converter is switching, but not off again.
+#
+# On steps the duty cycle by 4094 * lambda * sqrt(|s|), with s the bus error
+# at that instant -- a couple of hundred counts near the reference, over a
+# thousand volts away. The integrator is untouched, so the loop re-converges
+# and the step is the whole cost. Bringing the pair up is a staged job, so
+# this direction has to stay open with a stage running.
+#
+# Off is refused: dropping converter 2's surface takes converter 1 and the
+# decoupling with it, stepping both duty cycles at once and falling back to a
+# surface whose integrator state is now meaningless. An operator backing out
+# of a cross-coupled run opens a PWM switch first.
 _LIVE_ONE_WAY = (ControlFlag.CROSS_SURFACE_SC, ControlFlag.CROSS_SURFACE_BAT)
 
 _ADAPTIVE = (ControlFlag.ADAPTIVE_SC, ControlFlag.ADAPTIVE_BAT)
 
-#: The four gain registers, supercapacitor then battery: label, converter.
+# The four gain registers, supercapacitor then battery: label, converter.
 _GAIN_FIELDS = (
     (Register.LAMBDA_SC, "λ_sc", 2),
     (Register.ALPHA_SC, "α_sc", 2),
@@ -193,7 +216,7 @@ _GAIN_FIELDS = (
     (Register.ALPHA_BAT, "α_bat", 1),
 )
 
-#: Which adaptive-law bit owns each gain, and where its live value is read.
+# Which adaptive-law bit owns each gain, and where its live value is read.
 _GAIN_OWNER = {
     Register.LAMBDA_SC: (ControlFlag.ADAPTIVE_SC, Register.LAMBDA_SC_LIVE),
     Register.ALPHA_SC: (ControlFlag.ADAPTIVE_SC, Register.ALPHA_SC_LIVE),
@@ -204,8 +227,8 @@ _GAIN_OWNER = {
 _GAIN_TOOLTIP = ("%s — converter %d super-twisting gain.\nType it here, then "
                  "press LOAD to write all four to the board.")
 
-#: The most a gain will be sent as. Zero is the floor because the board refuses
-#: negatives; the ceiling only stops the register overflowing.
+## Maximum gain accepted from the UI. Zero is the floor because the board
+## refuses negatives; this ceiling prevents register overflow.
 GAIN_MAX = 9999.0
 
 BOARD_BAUD_RATES = ('115200', '250000', '500000', '921600')
@@ -213,30 +236,24 @@ BOARD_BAUD_RATES = ('115200', '250000', '500000', '921600')
 # ----------------------------------------------------------------------
 # timing
 # ----------------------------------------------------------------------
-#: Status poll: what is watched is a finger on a toggle, so twice a second is
-#: already far faster than the event.
+## Status poll interval while idle (watching physical toggle switches).
 STATUS_POLL_S = 0.5
-#: After the board stopped answering: a silent board would otherwise hold the
-#: bench thread for a fixed slice of every tick.
+## Status poll interval after consecutive read failures.
 STATUS_POLL_QUIET_S = 1.0
-#: While streaming. A poll costs a telemetry row -- a reply outranks telemetry
-#: in the packer -- so half the rate, for half the rows. During an export the
-#: poll stops altogether: a lost row there is a hole in the CSV.
+## Status poll interval while streaming (replies outrank telemetry in the
+## packer, so polling halves its rate and stops altogether during CSV export).
 STATUS_POLL_STREAM_S = 1.0
-#: The reply is 230 us of wire, but the USB adapter holds each transaction for
-#: 1-16 ms, so a healthy round trip can take some 32 ms.
+## Timeout per status read (USB adapters add 1-16 ms per transaction).
 STATUS_POLL_TIMEOUT = 0.15
-#: Consecutive failed polls before the switch positions are called unknown,
-#: which locks the controls again. Not one: greying half the panel over a
-#: single dropped reply teaches an operator to ignore the interlock.
+## Consecutive failed polls before switch state becomes unknown and relocks
+## live-guarded controls.
 STATUS_POLL_FAILURES = 3
 
-#: Seconds with no browser connected before the load's input is opened. A
-#: reload reconnects within one; a closed laptop lid does not.
+## Seconds with no browser connected before opening the load input and turning
+## the supply output off.
 VIEWER_GRACE_S = 10.0
 
-#: Wait after opening a real port before talking to it. Inherited from an
-#: Arduino-era bootloader reset and never re-measured against the DE10-Lite.
+## Delay after opening a real serial port before probing the board.
 SETTLE_S = 2.0
 
 LOG_LENGTH = 30
@@ -254,7 +271,7 @@ class EventLoop:
         self._thread.start()
 
     def call(self, fn, *args):
-        """Run ``fn`` on the loop thread and return its result, or raise."""
+        """Run `fn` on the loop thread and return its result, or raise."""
         if threading.current_thread() is self._thread:
             return fn(*args)
         done = concurrent.futures.Future()
@@ -269,11 +286,11 @@ class EventLoop:
         return done.result()
 
     def post(self, fn, *args):
-        """Queue ``fn`` for the loop thread and return at once. Any thread."""
+        """Queue `fn` for the loop thread and return at once. Any thread."""
         self._loop.call_soon_threadsafe(fn, *args)
 
     def later(self, seconds, fn, *args):
-        """Run ``fn`` after ``seconds``. Loop thread only; returns a handle."""
+        """Run `fn` after `seconds`. Loop thread only; returns a handle."""
         return self._loop.call_later(seconds, fn, *args)
 
     def close(self):
@@ -286,11 +303,10 @@ class EventLoop:
 class Bench:
     """The instruments and the rules about them. See the module docstring.
 
-    captures -- directory the CSV exports are written to
-    publish  -- ``publish(event, payload)`` sends to every browser; called
-                from the bench thread and from the capture thread
-    flasher  -- the :class:`~gui.flasher.Flasher` FLASH runs, or None for a
-                bench that cannot write the board's flash
+    - `captures`: directory where CSV exports and `.meta.json` sidecars are written.
+    - `publish(event, payload)`: broadcasts to every browser; called from the
+      bench thread and from the capture thread.
+    - `flasher`: `gui.flasher.Flasher` instance run by FLASH, or `None`.
     """
 
     def __init__(self, captures, publish, flasher=None):
@@ -301,7 +317,7 @@ class Bench:
         self.load = LoadController(self.loop, self._changed, self._say)
         self.load_source = "manual"
         self.supply = SupplyController(self.loop, self._changed, self._say)
-        #: ``(label, path)`` per USBTMC device; the supply's own port list.
+        ## `(label, path)` per USBTMC device; the supply's own device list.
         self.supply_devices = []
 
         self.port = None
@@ -394,7 +410,7 @@ class Bench:
     def command(self, name: str, args: dict = None):
         """Run one operator command on the bench thread. Safe from any thread.
 
-        Only methods named ``cmd_*`` are reachable. A command the bench refuses
+        Only methods named `cmd_*` are reachable. A command the bench refuses
         says why in the status bar every browser shows, rather than to the one
         that asked.
         """
@@ -951,9 +967,9 @@ class Bench:
     def cmd_flash(self, confirmed=False):
         """Write the firmware image to the board's flash.
 
-        ``confirmed`` is the operator's word, from the dialog in the browser,
+        `confirmed` is the operator's acknowledgement, from the browser dialog,
         that the power stage is de-energized: the one thing the bench cannot
-        check for a board that does not answer.
+        verify for a board that is not answering.
         """
         enabled, tip = self._flash_state()
         if not enabled:
@@ -1191,7 +1207,7 @@ class Bench:
         return telemetry.display_order(set(self.stream_sel) | set(self.plot_sel))
 
     def _restream(self):
-        """Bring a running stream onto ``_stream_names``.
+        """Bring a running stream onto `_stream_names`.
 
         The board holds one selection per capture, so a change while
         streaming stops and starts again -- a few milliseconds. Only a
@@ -1422,8 +1438,7 @@ class Bench:
     # commands: the supply
     # ------------------------------------------------------------------
     def cmd_supply_connect(self, port: str):
-        """``port`` is a ``/dev/usbtmcN`` path, named like the other cards'
-        so the page builds all three connection cards the same way."""
+        """Open a USBTMC supply at `port` (`/dev/usbtmcN` or virtual ID)."""
         if not port:
             raise ValueError("no supply device selected")
         self.supply.connect_to(port)

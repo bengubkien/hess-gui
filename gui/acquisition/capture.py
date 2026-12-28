@@ -1,31 +1,32 @@
-"""One telemetry capture: live streaming, or an export to CSV.
+"""@brief Live telemetry streaming and CSV export worker.
+@ingroup acquisition
 
-Both are the same wire path -- start the board, read rows, stop the board --
-and an export only adds a file, a duration and an optional trigger. So there is
-one worker, and streaming is an export with nowhere to write.
+Both streaming and export use the same wire path -- start the board, read rows,
+stop the board -- and an export only adds a file, a duration, and an optional
+trigger. Streaming is therefore an export with nowhere to write.
 
-Starting and stopping, in an order that matters -- get a step wrong and the
-result looks fine but is not:
+Starting and stopping follow an order that matters:
 
-0. **Check the mapping version** (0x71). Matching mask widths alone cannot
+0. **Check the mapping version** (`0x71`). Matching mask widths alone cannot
    detect exchanged converter identities.
 1. **Stop first.** The board refuses a selection change while telemetry is
-   running (``Status.BUSY``), since two row shapes on the wire at once would
-   be indistinguishable.
-2. **Send the selection, check the reply.** The board echoes the mask it
-   kept; a changed mask means firmware and interface disagree about the
-   signal table, and every later row would be misread.
+   running (`Status.BUSY`), since two row shapes on the wire at once would be
+   indistinguishable.
+2. **Send the selection, check the reply.** The board echoes the mask it kept;
+   a changed mask means firmware and interface disagree about the signal table,
+   and every later row would be misread.
 3. **Ask for the divider.** The board sets the sampling period, not the PC --
    the reply is what the time axis is built from.
 4. **Start, and confirm.** An unacknowledged start leaves the interface saying
    "capturing" over a plot that never moves.
 
-On the way out, read the board's dropped-row counter: it is the only sign that
-the time axis is wrong, since a row that never arrived leaves no trace.
+On exit, the worker reads the board's dropped-row counter (`0x04`): it is the
+only sign that the time axis shifted, since a row dropped on the FPGA leaves no
+trace on the wire.
 
-Time is ``t = n * Ts``, with ``n`` counted from the packet stream and ``Ts``
-from the board's own divider. Host arrival times are not usable: the USB serial
-adapter delivers bytes in batches and holds each one for 1-16 ms.
+Time is `t = n * Ts`, with `n` counted from the packet stream and `Ts` from the
+board's divider. Host arrival times are not usable because USB serial adapters
+batch bytes in 1-16 ms chunks.
 """
 import csv
 import datetime
@@ -39,9 +40,9 @@ from gui.acquisition.row_assembler import RowAssembler
 from gui.serial_protocol import telemetry
 from gui.serial_protocol.framing import Register
 
-#: Cap on how often a sample is handed to the display. Every row still reaches
-#: the file; at up to 12 kHz, decoding every row only to throw it away would
-#: starve everything else.
+## Cap on how often a sample is handed to the display. Every row still reaches
+## the file; at up to 12 kHz, decoding every row only to throw it away would
+## starve everything else.
 PLOT_HZ = 50.0
 
 VALID_TRIGGER_EDGES = frozenset({"rising", "falling"})
@@ -55,7 +56,7 @@ class TelemetryError(IOError):
 # pure helpers
 # ----------------------------------------------------------------------
 def ordered_signal_subset(available, requested):
-    """Return requested signals in ``available`` order, rejecting unknowns."""
+    """Return requested signals in `available` order, rejecting unknowns."""
     available = tuple(available)
     requested = tuple(dict.fromkeys(requested))
     unknown = set(requested) - set(available)
@@ -65,7 +66,7 @@ def ordered_signal_subset(available, requested):
 
 
 def threshold_crossed(previous, current, level, edge):
-    """Whether two consecutive samples cross ``level`` in ``edge`` direction."""
+    """Whether two consecutive samples cross `level` in `edge` direction."""
     if edge == "rising":
         return previous < level <= current
     if edge == "falling":
@@ -89,9 +90,9 @@ def verify_protocol(port, timeout: float = 0.25):
 def start(port, mask: int, timeout: float = 0.25):
     """Configure the board and start telemetry; see the module docstring.
 
-    Returns ``(divider, warning)``: the divider the board reported, and either
-    ``None`` or a message worth putting in front of the operator. Raises
-    :class:`TelemetryError` if the board did not answer, refused, or accepted
+    Returns `(divider, warning)`: the divider the board reported, and either
+    `None` or a message worth putting in front of the operator. Raises
+    `TelemetryError` if the board did not answer, refused, or accepted
     something other than what was asked for.
     """
     if not mask:
@@ -142,7 +143,7 @@ def start(port, mask: int, timeout: float = 0.25):
 
 
 def stop(port, timeout: float = 0.25):
-    """Stop telemetry and return the board's dropped-row count, or ``None``.
+    """Stop telemetry and return the board's dropped-row count, or `None`.
 
     Called on every exit path, including ones already handling a failure, so it
     never raises: a board that stopped answering must not turn tearing down a
@@ -167,27 +168,27 @@ def stop(port, timeout: float = 0.25):
 # the worker
 # ----------------------------------------------------------------------
 class Export(NamedTuple):
-    """What turns a capture into a file."""
+    """Parameters that turn a capture into a CSV file."""
 
-    #: Seconds of board time to record, counted from the first row written.
+    ## Seconds of board time to record, counted from the first row written.
     duration: float
-    #: CSV columns: a subset of the capture's selection.
+    ## CSV columns: a subset of the capture's selection.
     columns: tuple
     directory: Path
-    #: ``(channel, edge, level)`` to wait for before recording, or None.
+    ## `(channel, edge, level)` to wait for before recording, or `None`.
     trigger: Optional[tuple] = None
 
 
 class Capture(threading.Thread):
     """Run one capture on its own thread, reporting through three callbacks.
 
-    on_sample(t, values)  -- the newest row, at most PLOT_HZ times a second
-    on_status(text, level) -- something to put in front of the operator
-    on_finished(filename) -- once, last; the CSV path, or None
+    - `on_sample(t, values)`: newest row, throttled to `PLOT_HZ`.
+    - `on_status(text, level)`: operator status update.
+    - `on_finished(filename)`: called once last with the CSV path or `None`.
 
-    The callbacks run on this thread. The thread owns the port's read side for
-    its whole life: anyone else wanting a register reply sends the frame and
-    drains :meth:`HessSerialPort.take_responses` instead of reading.
+    Callbacks run on the capture thread. This thread owns the port's read side
+    for its entire lifetime; other threads wanting a register reply send the
+    frame and drain `HessSerialPort.take_responses()` instead of reading.
     """
 
     def __init__(self, port, mask, on_sample, on_status, on_finished,
@@ -200,7 +201,7 @@ class Capture(threading.Thread):
         self.on_status = on_status
         self.on_finished = on_finished
         self._halt = threading.Event()
-        #: The sampling period the board reported, once it has answered.
+        ## Sampling period the board reported, once it has answered.
         self.period = 0.0
 
     def stop(self):
@@ -376,7 +377,7 @@ class Capture(threading.Thread):
             json.dump(meta, handle, indent=2)
 
     def _report(self, assembler, rows, dropped):
-        """Say how healthy the link was. ``rows`` is None for a stream."""
+        """Say how healthy the link was. `rows` is `None` for a stream."""
         health = []
         if self.port.frames_dropped:
             health.append(f"{self.port.frames_dropped} frame(s) dropped")

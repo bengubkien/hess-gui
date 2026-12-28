@@ -1,12 +1,13 @@
-/* HESS GUI browser client.
+/* HESS GUI browser client (vanilla JS, zero build step).
  *
- * The page is a VIEW. Every `state` event from the server is drawn in full by
- * render(), which only sets things (values, checked, disabled, titles), so
- * calling it again is harmless. The only things kept here are the ones that
- * belong to this browser: which signal group is shown, the reference channel
- * and the numbers being typed, the load mode and preset picked, the open plots
- * and the theme. Tables (signals, control groups, gains, references, load
- * modes, presets) are built once from the `meta` event.
+ * Pure view over the server's SSE feed (`GET /events`) and JSON command API
+ * (`POST /api/<command>`):
+ *   - `meta`   (once on connect): builds signal pickers, control cards, spans.
+ *   - `state`  (on every change): idempotent full re-render via render().
+ *   - `sample` (up to 50 Hz):     updates status-bar readouts & pop-up plots.
+ *
+ * Only per-browser UI state lives locally: selected reference channel, inputs
+ * actively being edited, load mode/preset choice, open pop-up plots, and theme.
  */
 (() => {
 'use strict';

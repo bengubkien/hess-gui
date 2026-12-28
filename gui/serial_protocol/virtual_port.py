@@ -1,21 +1,9 @@
-"""A synthetic HESS board, for exercising the interface without hardware.
+"""@brief Protocol-accurate synthetic HESS board for hardware-free operation and tests.
+@ingroup serial_protocol
 
-Selecting the test device in the port list connects to this instead of a real
-serial port. It answers the same command frames and produces the same KLV byte
-stream, so samples travel the genuine framing, validation and calibration path
-rather than being injected straight into the plots -- what gets validated is
-the real receive pipeline.
-
-It also models the register file the way the firmware does, statuses included:
-an unknown address is refused rather than ignored, a write to a read-only
-register comes back as such, the configuration word is masked to sixteen bits
-and reported back masked, and a stream value other than 0 or 1 is rejected
-without changing anything. A GUI that handles the synthetic board's replies
-correctly handles the real one's.
-
-The waveforms are scaled the way the plant is: currents of a few amps against
-a bus of tens of volts. Drawn on one axis the currents flatten into a line at
-the bottom, which is the case that multiple plot windows exist to solve.
+Implements the exact command-frame register file and KLV telemetry stream so
+samples exercise the real framing, CRC, reassembly, and calibration pipeline
+with only the serial transport replaced.
 """
 import math
 import threading
@@ -33,48 +21,32 @@ from gui.serial_protocol.framing import (CONFIG_MASK, FRAME_LEN, PROTOCOL_VERSIO
                                          to_fixed)
 from gui.serial_protocol.protocol import HessSerialPort
 
-#: What the port lists offer for the test device, and what selecting it sends.
+## Sentinel port ID and display label for the synthetic board.
 VIRTUAL_PORT_ID = "__virtual__"
 VIRTUAL_PORT_LABEL = "Virtual device"
 
-#: Rows of catch-up this device will synthesise in one go. The row period is
-#: whatever the selection implies, so at the fastest selection this is a little
-#: under a second of backlog; past that, a stalled consumer simply loses
-#: samples, which is what a real link does too.
+## Cap on catch-up rows synthesized per read so a stalled consumer drops rows like real hardware.
 MAX_BURST = 12_000
 
-#: Board time each synthesised value is held for. The waveforms are computed
-#: once per hold and the packet repeated for every row inside it. Every row is
-#: still on the wire at the board's own period, so framing, reassembly and the
-#: time axis are exercised exactly as before; a one-millisecond step is
-#: invisible on a ten-second plot. Computing all the waveforms for each of
-#: 12,500 rows a second cost a Raspberry Pi 3 more than the decoding did, and
-#: together they were more than the Pi could do.
+## Board-time hold per waveform evaluation (1 ms). Every row still goes on the
+## wire at the hardware divider period, keeping Raspberry Pi CPU load bounded.
 HOLD_S = 0.001
 
-#: How long a read with nothing to hand over waits. A USB serial adapter
-#: delivers bytes in batches every 1-16 ms, so a reader woken every
-#: millisecond is not something a real link ever asks of it -- and on a Pi
-#: the per-wake overhead was a large share of the cost.
+## Idle read sleep (seconds) matching USB serial batching cadence.
 IDLE_READ_S = 0.005
 
-#: The command frame's sync byte. Named apart from protocol.SYNC (0xFF, the
-#: telemetry header) because both appear in this file and confusing them would
-#: be silent.
+## Command frame sync byte (`0xAA`), kept distinct from telemetry sync `0xFF`.
 SYNC_CMD = 0xAA
 
-#: The four gain registers, in the order RECOMMENDED_GAINS lists them.
+## Gain setpoint registers in `RECOMMENDED_GAINS` order.
 GAIN_REGISTERS = (Register.LAMBDA_SC, Register.ALPHA_SC,
                   Register.LAMBDA_BAT, Register.ALPHA_BAT)
 
-#: Their read-only counterparts, in the same order: what the controller is
-#: actually using. Paired by position, so index i of one belongs with index i
-#: of the other.
+## Read-only active gain registers paired positionally with `GAIN_REGISTERS`.
 LIVE_REGISTERS = (Register.LAMBDA_SC_LIVE, Register.ALPHA_SC_LIVE,
                   Register.LAMBDA_BAT_LIVE, Register.ALPHA_BAT_LIVE)
 
-#: Which reference register holds which signal. Inverted from the protocol's
-#: own table rather than written out again, so the two cannot disagree.
+## Inverted `REFERENCE_REGISTERS` lookup (`register -> signal name`).
 REFERENCE_OF = {register: name
                 for name, register in REFERENCE_REGISTERS.items()}
 
@@ -87,12 +59,7 @@ def _triangle(t, period):
 
 
 def waveforms(t: float, refs: dict) -> dict:
-    """Instantaneous value of every channel at time ``t``, in A and V.
-
-    Each signal swings around its loaded reference, so writing a reference from
-    the GUI visibly moves the trace -- enough to tell that the reference path
-    works end to end.
-    """
+    """Instantaneous synthetic plant and controller signals at board time `t`."""
     return {
         'i_sc':  refs['i_sc'] + 2.0 * math.sin(2 * math.pi * t / 3.0),
         'i_bat': refs['i_bat'] + 0.8 * math.sin(2 * math.pi * t / 7.0),
@@ -121,11 +88,10 @@ def waveforms(t: float, refs: dict) -> dict:
 
 
 class VirtualHessPort(HessSerialPort):
-    """Quacks like :class:`HessSerialPort`, backed by a signal generator.
+    """Drop-in `HessSerialPort` subclass backed by a synthetic signal generator.
 
-    Only the transport is replaced. ``read_packets`` and its framing come from
-    the real class, so a bug in the packet layout here would surface exactly as
-    it would with a misbehaving board.
+    Inherits `read_packets()` and KLV framing from `HessSerialPort` while
+    replacing only the byte transport.
     """
 
     def __init__(self, *args, **kwargs):
@@ -135,8 +101,8 @@ class VirtualHessPort(HessSerialPort):
         Serial.__init__(self)
         self._init_framing()
 
-        # write() runs on the GUI thread while read_packets() runs on the
-        # acquisition thread, so every field below is guarded.
+        # write() runs on the bench EventLoop thread while read_packets() runs
+        # on the capture thread, so shared fields are guarded by _lock.
         self._lock = threading.RLock()
         self._pending = bytearray()
         self._rx = bytearray()
@@ -145,35 +111,20 @@ class VirtualHessPort(HessSerialPort):
         self._planned = None        # the selection _generate last planned for
         self._refs = dict(DEFAULT_REFS)
 
-        #: Register 0x01: whether telemetry is running.
+        # Register 0x01: whether telemetry is running.
         self._running = False
-        #: Register 0x02: the selection mask. Nothing is sent until it is set,
-        #: mirroring the firmware, where an empty plan produces no packets.
+        # Register 0x02: 13-bit selection mask (0 produces no packets).
         self._sel = 0
-        #: Register 0x04. This device never actually falls behind -- it
-        #: synthesises exactly as many rows as wall-clock time allows -- but it
-        #: models the counter's *lifetime* so the host's stop-then-read
-        #: sequence is exercised: cleared when a run starts, preserved across
-        #: the stop that precedes the read. Hardcoding it to zero is what let a
-        #: firmware bug that always reported zero go unnoticed.
+        # Register 0x04: models the counter's lifecycle (cleared on start,
+        # preserved across stop so post-capture reads exercise the real path).
         self._drops = 0
-        #: Register 0x00, the control configuration word. Stored so a write is
-        #: accepted and can be inspected from a test; it deliberately does not
-        #: alter the synthetic waveforms, which model a plant, not a controller.
+        ## Register `0x00` control configuration word.
         self.control_config = 0
-        #: Register 0x70, the PWM enables. On a real board these are two
-        #: physical switches; here they are a plain attribute, so a test can
-        #: energise the synthetic converters and watch the interface lock the
-        #: controls that must not change while they switch.
+        ## Register `0x70` simulated PWM switches (`BoardStatus`), mutable for tests.
         self.pwm_enable = BoardStatus(0)
-        #: Registers 0x20-0x23. Power-up is the undecoupled set, matching the
-        #: firmware's reset values.
+        ## Registers `0x20-0x23` STC gain setpoints (initialized to undecoupled defaults).
         self.gains = dict(zip(GAIN_REGISTERS, RECOMMENDED_GAINS[False]))
-        #: Registers 0x24-0x27. This stand-in models the register file, not the
-        #: control law, so nothing here adapts on its own: writing a setpoint
-        #: updates the matching live value, which is what a real board does
-        #: with the adaptive law off. A test that wants to watch a gain move
-        #: sets these directly, the same way it moves pwm_enable.
+        ## Registers `0x24-0x27` active STC gains (mutable directly in tests).
         self.live_gains = dict(zip(LIVE_REGISTERS, RECOMMENDED_GAINS[False]))
 
         self.is_open = True

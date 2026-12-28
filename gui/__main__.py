@@ -1,11 +1,16 @@
-"""Run the bench server: ``python -m gui``, then open the address it prints.
+"""@brief CLI entry point for the HESS bench web server.
+@ingroup server
 
+Run with `python -m gui`, then open the address it prints:
+
+@verbatim
     python -m gui --set-password        choose the password, once
     python -m gui [--host H] [--port P] [--data DIR]
                   [--firmware POF] [--loader PROGRAM]
+@endverbatim
 
-The data directory holds the password hash and the captures/ folder. The
-firmware image is what FLASH writes to the board, with the loader named.
+The data directory holds the password hash and the `captures/` folder. The
+firmware image is what FLASH writes to the board with the named loader.
 """
 import argparse
 import getpass

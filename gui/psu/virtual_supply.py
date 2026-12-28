@@ -1,15 +1,9 @@
-"""A synthetic UDP5080-60, for exercising the supply card without the instrument.
+"""@brief Synthetic UNI-T UDP5080-60 supply for hardware-free operation and tests.
+@ingroup psu
 
-Choosing "Virtual supply" in the device list connects to this instead of a
-``/dev/usbtmcN``. It reads SCPI spelled the way the manual spells it, written
-out here and not borrowed from the driver's table, so a mnemonic the driver gets
-wrong fails a test instead of passing by agreeing with itself. It refuses what
-the datasheet says the supply refuses -- a setpoint above 95 % of its protection
-value -- and queues the refusal for ``:SYST:ERR?``, the way SCPI does.
-
-Behind the output is a fixed 8 ohm resistor, so the supply holds CV until the
-current limit is set below V / 8, and CC after that. Noiseless, like the
-virtual load.
+Parses SCPI commands independently of `gui.psu.protocol`'s command table,
+enforces the 95% setpoint-to-protection margin via `:SYST:ERR?`, and drives a
+noiseless 8 ohm resistor load so CV/CC transitions are deterministic.
 """
 from collections import deque
 
@@ -18,48 +12,39 @@ VIRTUAL_SUPPLY_LABEL = "Virtual supply"
 
 IDENTITY = "Unitrend,UDP5080-60,VIRTUAL,1.02.0822"
 
-#: The resistor across the output.
+## Fixed output load resistance (ohm) determining CV vs CC operation.
 LOAD_R = 8.0
 
-#: The tops of what the instrument accepts, from the datasheet: 105 % of the
-#: rating for both setpoints and protection values.
+## Instrument hard limits (105% of nominal rating).
 LIMITS = {"VOLT": 84.0, "CURR": 63.0, "VOLT:PROT": 84.0, "CURR:PROT": 63.0}
 
-#: A setpoint may be at most this fraction of its protection value.
+## Maximum allowed ratio of setpoint to protection threshold (95%).
 MARGIN = 0.95
 
-#: Questionable-status bits it sets by itself.
+## Questionable-status bit positions driven by this simulator.
 BIT_CV, BIT_CC, BIT_OVP, BIT_OCP = 0, 1, 9, 10
 
 
 def _sci(value: float) -> str:
-    """A number the way the manual says the supply answers: ``2.400e+001``.
-
-    Four significant figures, so the driver's read-back has to tolerate
-    24.002 V coming back as 24.00.
-    """
+    """Format a number in 4-sig-fig manual notation (e.g. `2.400e+001`)."""
     mantissa, exponent = f"{value:.3e}".split("e")
     return f"{mantissa}e{int(exponent):+04d}"
 
 
 class VirtualSupplyLink:
-    """A link-shaped object that answers like the supply on the other end.
-
-    ``write`` takes commands and ``read`` hands back one reply, or nothing,
-    which is what a USBTMC read that timed out looks like to the driver.
-    """
+    """In-memory USBTMC-like link emulating a UDP5080-60 supply."""
 
     def __init__(self):
         self.is_open = True
-        #: In local mode commands are taken and then ignored, as on the load.
+        ## Remote-control latch; in local mode writes are silently ignored.
         self.remote = False
         self.output = False
         self.values = {"VOLT": 12.0, "CURR": 2.0,
                        "VOLT:PROT": 84.0, "CURR:PROT": 63.0}
         self.enabled = {"VOLT:PROT": True, "CURR:PROT": False}
-        #: Protection latched by a trip: "VOLT:PROT" or "CURR:PROT".
+        ## Latched protection trips (`"VOLT:PROT"` and/or `"CURR:PROT"`).
         self.tripped = set()
-        #: Further questionable-status bits, for a test to raise.
+        ## Extra questionable-status fault bitmask injectable by tests.
         self.faults = 0
         self.errors = deque()
         self.history = []

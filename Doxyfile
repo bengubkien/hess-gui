@@ -1,0 +1,45 @@
+# Doxyfile for hess-gui (HESS bench web interface)
+# Generate HTML docs from the repository root:
+#   doxygen Doxyfile
+
+PROJECT_NAME           = "hess-gui"
+PROJECT_BRIEF          = "Web Operator Interface for the Dual-Boost Hybrid Energy Storage Bench"
+OUTPUT_DIRECTORY       = docs
+CREATE_SUBDIRS         = NO
+OPTIMIZE_OUTPUT_JAVA   = YES
+PYTHON_DOCSTRING       = NO
+MARKDOWN_SUPPORT       = YES
+USE_MDFILE_AS_MAINPAGE = README.md
+IMAGE_PATH             = . assets
+
+# Input sources (Python packages, bench tools, and README; excludes tests and web assets)
+INPUT                  = README.md gui tools
+FILE_PATTERNS          = *.py *.md
+RECURSIVE              = YES
+EXCLUDE_PATTERNS       = */__pycache__/* */web/* */tests/* */.venv/*
+
+# Extraction & presentation
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = NO
+EXTRACT_STATIC         = NO
+HIDE_UNDOC_MEMBERS     = NO
+SORT_MEMBER_DOCS       = NO
+FULL_PATH_NAMES        = YES
+STRIP_FROM_PATH        = .
+JAVADOC_AUTOBRIEF      = NO
+QT_AUTOBRIEF           = NO
+
+# Outputs
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+GENERATE_LATEX         = NO
+GENERATE_TREEVIEW      = YES
+SEARCHENGINE           = YES
+
+# Warnings (flag broken markup without forcing redundant boilerplate)
+QUIET                  = NO
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = NO
+WARN_AS_ERROR          = NO

@@ -1,19 +1,20 @@
-"""Talking to the supply: the USBTMC link, and SCPI over it.
+"""@brief Linux USBTMC transport and SCPI driver for the UNI-T UDP5080-60 supply.
+@ingroup psu
 
-The UDP5080-60 has no serial port. Its USB socket is a USBTMC device, which
-Linux's own ``usbtmc`` driver exposes as ``/dev/usbtmcN``: a write is one
-command, a read is one reply, and the kernel does the USB framing. That needs
-nothing beyond the standard library, which is why the supply is reached this way
-on the Pi. Windows has no such driver, so there the list holds only the virtual
-supply.
+Communicates over Linux's kernel `usbtmc` class driver (`/dev/usbtmcN`) using
+only the Python standard library; on Windows only `VirtualSupplyLink` is
+available. SCPI mnemonics are centralized in the command table below so manual
+discrepancies can be fixed in one place.
 
-The command set is SCPI, from UNI-T's UDP5000 programming manual (REV 0, August
-2024). That revision has copy-paste errors in it, so the mnemonics are kept in
-one table below, where a spelling the instrument turns out not to read is fixed
-once.
+Because the supply rejects any setpoint above 95% of its protection threshold,
+`PowerSupply.apply()` orders each `(setpoint, limit)` pair safely before
+reading settings back:
 
-Everything here is synchronous and runs on the bench's thread. A USBTMC round
-trip takes milliseconds, so the six questions of a poll cost nothing to speak of.
+@verbatim
+  Protection rising  (new_limit >= held_limit):  write limit    --> write setpoint
+  Protection falling (new_limit <  held_limit):  write setpoint --> write limit
+  Then write OVP/OCP enables and verify readback against held values.
+@endverbatim
 """
 import math
 import os
@@ -22,25 +23,21 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-#: How long a read waits for a reply before calling the instrument absent.
+## Read timeout in seconds applied via `USBTMC_IOCTL_SET_TIMEOUT`.
 TIMEOUT_S = 1.0
 
-#: Gap after a command when the instrument cannot be asked whether it took it.
-#: With the error queue available, waiting for its answer is the gap.
+## Fallback inter-command delay when the instrument lacks `:SYST:ERR?`.
 GAP_S = 0.02
 
-#: The most a single reply is read as. Replies here are a few dozen bytes.
+## Maximum single USBTMC reply read buffer size in bytes.
 READ_SIZE = 4096
 
-#: ``USBTMC_IOCTL_SET_TIMEOUT`` from ``linux/usb/tmc.h``: _IOW('[', 10, __u32).
-#: The kernel's own default is five seconds, which would make an unplugged
-#: supply hold the bench for that long on every question.
+# USBTMC_IOCTL_SET_TIMEOUT (_IOW('[', 10, __u32)) overrides the 5 s kernel default.
 _SET_TIMEOUT = 0x40045B0A
-#: ``USBTMC_IOCTL_CLEAR``: _IO('[', 2). A device clear, which empties the
-#: instrument's input and output queues.
+# USBTMC_IOCTL_CLEAR (_IO('[', 2)) flushes stale input/output queues after a timeout.
 _CLEAR = 0x5B02
 
-#: Where the kernel lists its USBTMC devices, and where it describes them.
+## Device and sysfs roots scanned by `devices()`.
 DEV = Path("/dev")
 SYSFS = Path("/sys/class/usbmisc")
 
@@ -51,12 +48,7 @@ class SupplyError(Exception):
 
 @dataclass(frozen=True)
 class Rating:
-    """What one model may be asked for, in volts and amps.
-
-    ``ovp`` and ``ocp`` are the tops of the protection ranges, 105 % of the
-    rated output. The power bounds no single box: the supply caps volts times
-    amps by itself, and turns its output off near 105 % of the rating.
-    """
+    """Operating and protection limits (105% rated max for `ovp`/`ocp`)."""
     model: str
     voltage: float
     current: float
@@ -65,41 +57,35 @@ class Rating:
     ocp: float
 
     def span(self, key) -> tuple:
-        """``(low, high)`` of one numeric setting."""
+        """Return `(0.0, max)` for one numeric setting key."""
         return (0.0, getattr(self, key))
 
 
-#: From UNI-T's UDP5000 datasheet. The model string is the second field of the
-#: instrument's ``*IDN?`` answer, which is how a connected unit is matched to
-#: its row: a UDP5040-40 on this table's numbers could be asked for twice its
-#: rated voltage.
+## Nameplate ratings for the UNI-T UDP5080-60, matched by the 2nd `*IDN?` field.
 UDP5080_60 = Rating("UDP5080-60", voltage=80.0, current=60.0, power=1200.0,
                     ovp=84.0, ocp=63.0)
 RATINGS = {UDP5080_60.model: UDP5080_60}
 
 # -- the command table -------------------------------------------------
 IDENTIFY = "*IDN?"
-#: ``0,"No error"`` when the queue is empty. SCPI answers a command with
-#: silence whether it worked or not, so this is the only acknowledgement.
+## Error-queue query (`0,"No error"` when empty); SCPI writes are otherwise silent.
 ERROR_QUERY = ":SYST:ERR?"
-#: Faults left over from before connecting, cleared at most this many times.
+## Maximum stale faults cleared at connect.
 ERROR_DRAIN = 8
-#: Remote locks the front panel; local hands it back.
 REMOTE = ":SYST:REM"
 LOCAL = ":SYST:LOC"
 OUTPUT = ":OUTP"
-#: Volts, amps and watts in one reply, comma separated.
+## Comma-separated `voltage,current,power` query.
 MEASURE = ":MEAS:ALL?"
-#: ``CV`` or ``CC``: which of the two setpoints is holding the output.
+## Active regulation mode query (`CV` or `CC`).
 REGULATION = ":OUTP:CVCC?"
-#: Protection that has tripped, and turned the output off.
+## Protection trip queries and latch-clear commands.
 TRIPPED = (("OVP", ":VOLT:PROT:TRIP?"), ("OCP", ":CURR:PROT:TRIP?"))
 CLEAR = (":VOLT:PROT:CLE", ":CURR:PROT:CLE")
-#: The questionable-status condition register, as an integer.
+## Questionable-status condition register query.
 QUESTIONABLE = ":STAT:QUES:COND?"
 
-#: The settings SET writes: (key, header, kind). Written as ``header value``,
-#: read back as ``header?``.
+## Settings managed by `SET`: `(key, scpi_header, python_type)`.
 SETTINGS = (
     ("voltage", ":VOLT", float),
     ("current", ":CURR", float),
@@ -111,14 +97,10 @@ SETTINGS = (
 KINDS = {key: kind for key, _header, kind in SETTINGS}
 _HEADERS = {key: header for key, header, _kind in SETTINGS}
 
-#: Each setpoint and the protection value above it. The supply refuses a
-#: setpoint over 95 % of its protection value, so the order they are written
-#: in matters; see :meth:`PowerSupply.apply`.
+## `(setpoint, protection)` pairs subject to the 95% write-ordering constraint.
 PAIRS = (("voltage", "ovp"), ("current", "ocp"))
 
-#: Questionable-status bits that mean something tripped or is wrong, beyond the
-#: two the trip queries already ask about. Bits 0 and 1 are CV and CC, and 12
-#: and 13 report missing calibration points, which is not a trip.
+## Questionable-status fault bit positions (`0`/`1` are CV/CC; `12`/`13` are cal info).
 FAULT_BITS = ((4, "OTP"), (7, "OPP"), (9, "OVP"), (10, "OCP"),
               (11, "front-panel OCP"), (2, "fan fault"), (8, "sense fault"),
               (5, "PFC overheating"), (6, "MOSFET overheating"))
@@ -128,11 +110,7 @@ FAULT_BITS = ((4, "OTP"), (7, "OPP"), (9, "OVP"), (10, "OCP"),
 # the link
 # ----------------------------------------------------------------------
 class UsbtmcLink:
-    """One open ``/dev/usbtmcN``: a write sends a command, a read takes a reply.
-
-    A read with nothing to collect waits for the timeout and comes back empty,
-    the same as the virtual supply's, so silence looks alike from either.
-    """
+    """Open Linux `/dev/usbtmcN` file descriptor with timeout and clear-on-stall."""
 
     def __init__(self, path, timeout: float = TIMEOUT_S):
         import fcntl                  # Linux only; nothing else has the device
@@ -172,11 +150,7 @@ class UsbtmcLink:
 
 
 def devices(dev: Path = DEV, sysfs: Path = SYSFS) -> list:
-    """``(label, path)`` for every USBTMC device the kernel has found.
-
-    The label comes from the USB descriptor in sysfs, so refreshing the list
-    never sends the instrument anything.
-    """
+    """Return `(label, path)` for every USBTMC device from sysfs (no USB traffic)."""
     out = []
     for path in sorted(dev.glob("usbtmc*")):
         usb = (sysfs / path.name / "device").resolve().parent
@@ -197,12 +171,10 @@ def _read(path: Path) -> str:
 # the instrument
 # ----------------------------------------------------------------------
 class PowerSupply:
-    """An open link to one supply.
+    """Open link to one supply.
 
-    ``settings`` is what the supply reports holding, read at connect and again
-    after every write, so the card never shows a number the instrument did not
-    take. What it is doing -- its output, its readings, its trips -- is asked
-    for by :meth:`poll`.
+    `settings` caches the last confirmed readback from the instrument; live
+    measurements, output state, regulation mode, and trips come from `poll()`.
     """
 
     def __init__(self, link, label: str):
@@ -210,18 +182,17 @@ class PowerSupply:
         self.label = label
         self.identity = None
         self.rating = None
-        #: Whether this instrument answers :data:`ERROR_QUERY`, decided at
-        #: connect. Checking against one that does not would fail every write.
+        ## Whether this instrument answers `ERROR_QUERY`, detected at connect.
         self.checks_errors = False
         self.settings = {}
 
     # -- opening and closing -------------------------------------------
     @classmethod
     def attach(cls, link, label: str):
-        """Greet whatever is on ``link``, take remote, and read its settings.
+        """Identify the supply on `link`, take remote control, and read settings.
 
-        Separate from :meth:`open` so the virtual supply goes through this
-        same path, greeting and all.
+        Shared by `open()` and `VirtualSupplyLink` so tests exercise the real
+        handshake.
         """
         supply = cls(link, label)
         reply = supply._ask(IDENTIFY)
@@ -241,7 +212,7 @@ class PowerSupply:
 
     @classmethod
     def open(cls, path):
-        """Open a real ``/dev/usbtmcN`` and attach to what answers on it."""
+        """Open `/dev/usbtmcN` and attach to the supply answering on it."""
         link = UsbtmcLink(path)
         try:
             return cls.attach(link, path)
@@ -275,17 +246,10 @@ class PowerSupply:
                 for key, header, kind in SETTINGS}
 
     def apply(self, wanted: dict):
-        """Write the settings in ``wanted`` that differ from what is held.
+        """Validate, write changed settings in 95%-safe order, and verify readback.
 
-        Every value is checked against the rating before anything is sent. The
-        writes are then ordered so that each setpoint stays under its
-        protection value at every step: when a protection value rises it goes
-        first, and when it falls the setpoint goes first. Either way the supply
-        never sees a pair it would refuse on the way to one it would accept.
-
-        The settings are read back afterwards. A value the supply holds
-        differently from what was sent is an error, because a refusal is not
-        always reported: some are a silent clamp.
+        Raises `SupplyError` if any value is out of range, refused, or silently
+        clamped to a different readback value.
         """
         wanted = self._checked(wanted)
         keys = []
@@ -319,11 +283,9 @@ class PowerSupply:
             self._write(command)
 
     def poll(self) -> dict:
-        """What the supply is doing now.
+        """Query measurements, regulation mode, output state, and active trips.
 
-        An answer that does not parse is a fumble and comes back as None. No
-        answer at all is the link going, and raises -- see
-        :meth:`gui.eload.protocol.ScpiDialect.measure`, which this follows.
+        Unparseable numeric fields return `None`; silence raises `SupplyError`.
         """
         fields = self._ask(MEASURE).split(",")
         values = [_number(text) for text in fields]
@@ -343,7 +305,7 @@ class PowerSupply:
 
     # -- the wire ------------------------------------------------------
     def _checked(self, wanted: dict) -> dict:
-        """``wanted`` as numbers and booleans, every one inside the rating."""
+        """Validate and normalize `wanted` against `self.rating`."""
         if set(wanted) != set(KINDS):
             raise SupplyError("SET needs " + ", ".join(KINDS))
         out = {}
@@ -417,12 +379,7 @@ def _format(key, value) -> str:
 
 
 def _same(a, b) -> bool:
-    """Whether a value read back is the one written.
-
-    The manual gives replies as four significant figures (``2.400e+01``), so
-    24.002 V can come back as 24.00. The tolerance is that rounding, plus the
-    supply's own 1 mV / 1 mA step.
-    """
+    """Compare written vs readback value allowing 4-sig-fig formatting (`2.400e+01`) + 1 mV/mA."""
     if isinstance(a, bool) or isinstance(b, bool):
         return a is b
     return abs(a - b) <= max(0.001, 5e-4 * abs(a)) + 1e-9

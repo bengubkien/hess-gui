@@ -1,19 +1,9 @@
-"""A synthetic IT8514B, for exercising the load card without the instrument.
+"""@brief Synthetic ITECH IT8514B load supporting both SCPI and binary dialects.
+@ingroup eload
 
-Selecting the test device in the load's port list connects to this instead of a
-serial port. It parses the real command frames -- both dialects -- and answers
-the way the instrument does: acknowledgements with status bytes, a model string
-for the greeting, and measurements that move when a setpoint is written. The
-negotiation, the encoders, the range checks and the card's state machine are
-all the real ones in a test; only the wire is replaced.
-
-It also refuses what the instrument refuses, including acknowledging and then
-dropping a setpoint written in local mode -- a failure that is silent on the
-bench, so a GUI that survives it here will not produce it there.
-
-The source behind the input is an ideal 24 V bench supply through 0.15 ohm, and
-it is noiseless: a test that asserts 5.000 A reads better than one that asserts
-5 A give or take, and noise would be modelling the converter, not the load.
+Parses real SCPI lines or 26-byte binary frames against a noiseless 24 V /
+0.15 ohm source model so negotiation, encoding, range checks, and local-mode
+gating run identically without hardware.
 """
 import math
 from collections import deque
@@ -21,21 +11,19 @@ from collections import deque
 from gui.eload import framing
 from gui.eload.commands import IT8514B, LoadMode
 
-#: Sentinel stored as the load port combo userData for the test device.
+## Sentinel port ID and display label for the virtual load.
 VIRTUAL_LOAD_ID = "__virtual_load__"
 VIRTUAL_LOAD_LABEL = "Virtual load"
 
-#: What the synthetic instrument calls itself, in both dialects.
+## Synthetic model string (binary) and `*IDN?` response (SCPI).
 MODEL = "8514B"
 IDENTITY = "ITECH Ltd., IT8514B, 000000000000000, 1.05-1.03"
 
-#: The bench supply the synthetic load is wired across: open-circuit volts and
-#: the series resistance that makes the bus sag under current.
+## Ideal Thevenin source behind the virtual load terminals (24 V, 0.15 ohm).
 SOURCE_V = 24.0
 SOURCE_R = 0.15
 
-#: Mode code -> the SCPI keyword and the binary setpoint command agree on it,
-#: so both parsers land in the same table.
+# Mode lookup tables shared by both synthetic dialect parsers.
 _BY_CODE = {mode.code: mode for mode in LoadMode}
 _BY_KEYWORD = {mode.value: mode for mode in LoadMode}
 
@@ -77,15 +65,9 @@ def operating_point(mode, setpoint, input_on: bool) -> dict:
 
 
 class VirtualLoadPort:
-    """A port-shaped object that answers like a load on the other end.
+    """In-memory serial-like port emulating one ITECH dialect (`"scpi"` or `"binary"`).
 
-    Implements the handful of :class:`serial.Serial` methods the dialects use
-    and nothing else; unlike the board's virtual port there is no framing to
-    inherit.
-
-    ``dialect`` decides which language it understands. A real instrument speaks
-    one, so this one does too -- a device that answered both would make the
-    negotiation untestable, since every attempt would succeed.
+    Only one dialect answers per instance so `negotiate()` is genuinely tested.
     """
 
     def __init__(self, dialect: str = "scpi", rating=IT8514B):
@@ -96,24 +78,20 @@ class VirtualLoadPort:
         self.is_open = True
         self.timeout = 0.0
 
-        #: What the instrument is holding. ``remote`` is the one that gates the
-        #: others: in local mode a setpoint is taken and then ignored.
+        ## Remote-control latch; in local mode writes are acknowledged and ignored.
         self.remote = False
         self.input_on = False
         self.mode = None
         self.setpoints = {mode: 0.0 for mode in LoadMode}
 
-        #: Frames or lines written but not yet parsed, and bytes produced but
-        #: not yet read.
+        # Pending RX/TX byte buffers.
         self._in = bytearray()
         self._out = bytearray()
 
-        #: SCPI's error queue: faults raised by commands that were accepted
-        #: silently, waiting for somebody to ask ``:SYST:ERR?``.
+        ## SCPI error queue drained by `:SYST:ERR?`.
         self.errors = deque()
 
-        #: Everything that was written, in order, for a test that wants to
-        #: assert on the traffic rather than on the resulting state.
+        ## Ordered log of received commands for test assertions.
         self.history = []
 
     # -- the serial.Serial surface the dialects use --------------------
@@ -176,12 +154,7 @@ class VirtualLoadPort:
         self._out.extend((text + "\n").encode("ascii"))
 
     def _fault(self, code: int, text: str):
-        """Queue a fault, the way SCPI does. Read back with ``:SYST:ERR?``.
-
-        Queued rather than answered on the spot: that is the awkwardness of
-        SCPI this models -- the command is accepted silently and the complaint
-        has to be collected afterwards, by asking.
-        """
+        """Queue a SCPI error for subsequent `:SYST:ERR?` collection."""
         self.errors.append(f'{code},"{text}"')
 
     def _answer_scpi(self, line: str):
@@ -240,13 +213,7 @@ class VirtualLoadPort:
 
     # -- binary --------------------------------------------------------
     def _consume_frames(self):
-        """Take whole frames off the front, skipping anything that is not one.
-
-        Resynchronising on the sync byte rather than assuming a frame boundary
-        is what a real instrument does, and it is needed here: negotiation says
-        hello in SCPI first, so a binary unit has six bytes of ``*IDN?`` in
-        front of the first frame it is ever sent.
-        """
+        """Resync on `0xAA` and process complete 26-byte frames (skips leading `*IDN?`)."""
         while True:
             start = self._in.find(framing.SYNC)
             if start < 0:
@@ -319,9 +286,7 @@ class VirtualLoadPort:
             self._acknowledge(0xB0)
 
 
-#: Binary setpoint command -> the mode it belongs to. Inverted from the
-#: protocol's own table rather than written out again, so the two cannot
-#: disagree about which register holds which quantity.
+# Binary setpoint command -> LoadMode (inverted from framing.SETPOINT_COMMANDS).
 _SETPOINT_MODES = {command: _BY_CODE[code]
                    for code, (command, _scale)
                    in framing.SETPOINT_COMMANDS.items()}

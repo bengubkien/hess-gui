@@ -18,6 +18,9 @@ env/
 .coverage
 htmlcov/
 
+# Generated documentation
+docs/
+
 # Editors
 .vscode/*
 !.vscode/settings.json

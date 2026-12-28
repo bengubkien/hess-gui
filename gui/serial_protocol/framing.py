@@ -1,147 +1,92 @@
-"""The PC -> board command frame, and the board's reply to it.
+"""@brief FPGA command frames, KLV key-4 replies, register map, and CRC-16/MODBUS.
+@ingroup serial_protocol
 
-This is the authoritative definition on the host side; its counterpart is
-``boost-fw/src/rtl/communication/uart/uart_rx_decoder.v``. The two are pinned
-against each other by the test vectors in :data:`CRC_VECTORS`, which appear
-verbatim in that module's testbench -- if one side changes, the vectors stop
-matching and something fails loudly instead of corrupting a live converter.
+Authoritative host-side definition paired with
+`boost-fw/src/rtl/communication/uart/uart_rx_decoder.v`. Both implementations
+are pinned against each other by `CRC_VECTORS`, duplicated verbatim in
+`tb_crc16.v`.
 
-Command frame, always nine bytes::
-
+@verbatim
+  Command (9 B, PC -> FPGA):
     AA | OP | ADDR | V3 | V2 | V1 | V0 | CRC_LO | CRC_HI
 
-``0xAA`` is the sync byte. It cannot be produced by a stuck line the way
-``0x00`` and ``0xFF`` can, and it differs from the ``0xFF`` that starts every
-telemetry packet, so a captured trace says which direction a byte came from
-without any further context.
-
-Fixed length rather than a length field: the board counts to nine and checks
-the CRC, with nothing to parse and nothing to get wrong. A read wastes four
-value bytes, which at ~92,600 bytes/s is 97 us on a command that happens when
-an operator clicks something.
-
-``CRC16`` is CRC-16/MODBUS (reflected polynomial ``0xA001``, init ``0xFFFF``)
-over the seven preceding bytes, sync included, sent **low byte first** -- the
-conventional Modbus wire order. That ordering is the single most likely place
-for the two implementations to disagree, which is why there are test vectors.
-
-Reply, a KLV packet on key 4::
-
+  Reply (12 B, FPGA -> PC, KLV key 4):
     FF | 4A | OP | STATUS | ADDR_H | ADDR_L | V3 V2 V1 V0 | CRC_LO CRC_HI
+@endverbatim
 
-Key 4 sits immediately above the telemetry chunk keys, which run 0-3: a row's
-packets are numbered by their key, and the reply is the next number along.
-
-Ten payload bytes: even, and within the 15 the 4-bit KLV length field allows.
-The address takes two bytes rather than one because ``protocol.py`` rejects an
-odd payload -- payloads are whole 16-bit words.
-
-The value is what the register actually holds after the operation, not what was
-asked for. Asking for one value and being told another is information: it means
-the board masked or refused the write.
-
-A frame that fails its CRC gets no reply at all. The board cannot say "the
-write to register X failed" when it has no reason to believe X is the address
-that was sent. The host sees silence, and silence is the honest answer.
+- `0xAA` sync cannot be forged by a stuck line (`0x00`/`0xFF`) and distinguishes
+  PC -> board frames from `0xFF`-prefixed telemetry packets.
+- CRC-16/MODBUS (reflected polynomial `0xA001`, init `0xFFFF`) covers all
+  preceding bytes (sync/KLV header included) and travels **low byte first**.
+- Frames that fail CRC get no reply: the board cannot trust the decoded address,
+  so silence is the honest response.
+- Every valid reply echoes the value the register actually holds after the
+  operation, revealing masking or refusal.
 """
 from enum import IntEnum
 from struct import pack, unpack
 from typing import NamedTuple, Optional
 
-#: Start of a command frame. See the module docstring for why this value.
+## Start byte of a PC -> FPGA command frame.
 SYNC = 0xAA
 
-#: Every command frame is exactly this long.
+## Fixed byte length of every command frame.
 FRAME_LEN = 9
 
-#: KLV key the board replies on, and the payload length it always carries.
-#:
-#: The CRC covers the KLV header, so this value is baked into
-#: :data:`CRC_VECTORS` and into ``tb_crc16.v``. Moving it means recomputing
-#: both, which is the point of having the vectors at all.
+## KLV key (`4`) and payload length (`10`) for command replies.
+## Covered by the CRC and baked into `CRC_VECTORS` and `tb_crc16.v`.
 RESPONSE_KEY = 4
 RESPONSE_PAYLOAD_LEN = 10
 
-#: Fixed-point scale shared with the firmware: Q12.20.
+## Fixed-point scale shared with firmware measurements/references (`sfix32_En20`).
 FIXED_SCALE = 1 << 20
 
-#: The super-twisting gains use a different one. ``stc.v`` declares alpha and
-#: lambda as sfix32_En12, not En20 like everything else: a gain needs range
-#: rather than resolution -- the published alpha is about 40 and the decoupled
-#: lambda about 2, while a current reference never leaves single digits.
+## Fixed-point scale for super-twisting gains (`sfix32_En12` in `stc.v`).
 GAIN_SCALE = 1 << 12
 
 
 class Op(IntEnum):
-    """What a frame asks the board to do."""
+    """Register operation code carried in byte 1 of a command frame."""
 
     WRITE = 0x01
     READ = 0x02
 
 
 class Status(IntEnum):
-    """What the board did about it.
+    """Status code returned in a key-4 reply.
 
-    ``OK`` means the value in the reply is the value that was asked for. Any
-    other code means the reply's value is what the register holds instead --
-    which is the useful thing to show an operator.
+    `OK` means the reply value matches the write; any other code means the
+    reply carries what the register still holds.
     """
 
     OK = 0x00
-    #: No such register.
+    ## Unknown register address.
     BAD_ADDR = 0x01
-    #: The register exists but cannot be written.
+    ## Register exists but cannot be written.
     READ_ONLY = 0x02
-    #: The operation byte was neither WRITE nor READ.
+    ## Operation byte was neither WRITE nor READ.
     BAD_OP = 0x03
-    #: The value is outside what the register accepts; nothing was changed.
+    ## Value outside valid register range; nothing changed.
     RANGE = 0x04
-    #: The register cannot be changed right now. Only the telemetry selection
-    #: uses it: it is frozen while telemetry is running, because changing the
-    #: plan mid-capture would give the host rows of two different shapes with
-    #: nothing on the wire to tell them apart. Stop first.
+    ## Register frozen while telemetry is running (`TELEM_SEL`). Stop first.
     BUSY = 0x05
 
 
 class Register(IntEnum):
-    """The board's register map.
+    """Board register map (`0x20-0x2F` STC gains, `0x30-0x3F` reserved for PI gains)."""
 
-    Adding a tunable later means picking an unused address here and in the
-    firmware's matching table -- it costs no new opcodes.
-
-    0x20-0x2F are reserved for the super-twisting gains and 0x30-0x3F for the
-    PI gains, so reconnecting those controllers does not touch the wire
-    format again.
-    """
-
-    #: Control configuration word. Only the low 16 bits exist; the board masks
-    #: the rest and reports back what it kept. See :data:`CONFIG_MASK`.
+    ## Control configuration word (masked to `CONFIG_MASK`).
     CONFIG = 0x00
-    #: Telemetry: 0 stops, 1 runs. What to send comes from :attr:`TELEM_SEL`.
+    ## Telemetry stream run bit (`0` = stopped, `1` = running).
     STREAM = 0x01
 
-    #: Which signals to send, as the thirteen-bit mask defined by
-    #: ``telemetry.CANONICAL``. Written once before a capture starts. The board
-    #: masks it to thirteen bits and reports back what it kept, and refuses the
-    #: write with :attr:`Status.BUSY` while telemetry is running.
+    ## 13-bit telemetry selection mask (`telemetry.CANONICAL`); frozen (`Status.BUSY`) while running.
     TELEM_SEL = 0x02
 
-    #: Read-only: the control-clock divider the board derived from the
-    #: selection, which sets the sampling period. The host reconstructs its
-    #: time axis from this and nothing else -- see
-    #: :func:`gui.serial_protocol.telemetry.period_from_divider`.
-    #:
-    #: The board decides it rather than accepting one, because the constraint
-    #: is the board's: a period the UART cannot sustain makes it drop rows.
+    ## Read-only: 250 kHz loop-clock divider derived by the FPGA (`telemetry.period_from_divider`).
     TELEM_DIV = 0x03
 
-    #: Read-only: rows the board discarded because the previous row was still
-    #: going out. Zero for a healthy capture, and cleared every time telemetry
-    #: starts.
-    #:
-    #: It exists to be able to prove the time axis rather than assume it. With
-    #: no sample counter on the wire, a dropped row shifts every later
-    #: timestamp and leaves no other trace.
+    ## Read-only: rows dropped by the FPGA because UART TX was busy; cleared on stream start.
     TELEM_DROPS = 0x04
 
     I_SC_REF = 0x10
@@ -149,69 +94,38 @@ class Register(IntEnum):
     V_SC_REF = 0x12
     V_BUS_REF = 0x13
 
-    #: Super-twisting gains, supercapacitor then battery, in Q20.12 (see
-    #: :data:`GAIN_SCALE`).
-    #:
-    #: The board refuses a negative gain with ``RANGE``. Both are positive by
-    #: construction in the super-twisting law, and a sign error does not give a
-    #: worse controller -- it gives one that pushes away from the surface.
-    #: There is no upper limit: a huge gain saturates the duty cycle, which is
-    #: visible immediately and breaks nothing.
+    ## Super-twisting gain setpoints (`sfix32_En12`, negative values rejected with `Status.RANGE`).
     LAMBDA_SC = 0x20
     ALPHA_SC = 0x21
     LAMBDA_BAT = 0x22
     ALPHA_BAT = 0x23
 
-    #: The gains the controller is *actually using*, same format and order,
-    #: read-only. Two blocks of addresses: 0x20 is what was asked for, 0x24
-    #: is what is happening.
-    #:
-    #: With the adaptive law off they agree. With it on, the law drives
-    #: lambda and alpha and the setpoints sit there without effect, so this
-    #: is the only way to see the gain evolve.
+    ## Read-only: active STC gains currently driving the controllers (tracks adaptive law when enabled).
     LAMBDA_SC_LIVE = 0x24
     ALPHA_SC_LIVE = 0x25
     LAMBDA_BAT_LIVE = 0x26
     ALPHA_BAT_LIVE = 0x27
 
-    #: Read-only board state: which power stages are switching. See
-    #: :class:`~gui.serial_protocol.commands.BoardStatus` for the bits.
-    #:
-    #: The PWM enables are physical switches on the board, so this is the only
-    #: way the interface can know whether a converter is live -- and it has to
-    #: know, because the controls it must not let an operator change mid-flight
-    #: are exactly the ones that step the duty cycle.
-    #:
-    #: Read on connection alongside the mapping version.
+    ## Read-only board status (`BoardStatus` PWM switches `SW[1:0]`).
     STATUS = 0x70
 
-    #: Wire-contract version. Version 3 numbers battery as 1 and SC as 2.
-    #: An older bitstream refuses this address; the GUI refuses that mapping.
+    ## Read-only wire-contract version (`3` = battery 1, supercapacitor 2).
     PROTOCOL = 0x71
 
 
-#: Must match uart_rx_decoder.v. Also recorded in CSV metadata.
+## Must match `uart_rx_decoder.v`; also recorded in `.meta.json` export sidecars.
 PROTOCOL_VERSION = 3
 
 
-#: Bits of :attr:`Register.CONFIG` the board actually stores. The rest are
-#: masked away and the reply reports the masked value, so a word that does not
-#: fit comes home visibly changed rather than silently truncated.
-#:
-#: Bits 8-15 are free: the register was widened before they were needed, so
-#: an 8-bit-vs-16-bit split never has to be told apart here.
+## Implemented bits of `Register.CONFIG` (higher bits masked off by firmware).
 CONFIG_MASK = 0xFFFF
 
 
-#: Whether the firmware instantiates ``adaptive_law``. Kept in step with the
-#: firmware by hand: the board accepts and acknowledges the two adaptive bits
-#: either way, so this cannot be discovered by asking. While False the
-#: interface greys both boxes out.
+## Whether firmware instantiates `adaptive_law`; kept in step with `boost-fw`.
 ADAPTIVE_LAW_BUILT = True
 
 
-#: Which register holds which signal's reference. One table; the synthetic
-#: board inverts it rather than keeping a second copy.
+## Reference signal name -> register address (inverted by `VirtualHessPort`).
 REFERENCE_REGISTERS = {
     'i_sc': Register.I_SC_REF,
     'i_bat': Register.I_BAT_REF,
@@ -224,11 +138,7 @@ REFERENCE_REGISTERS = {
 # CRC
 # ----------------------------------------------------------------------
 def crc16(data: bytes) -> int:
-    """CRC-16/MODBUS over ``data``.
-
-    Bit-serial, to match the firmware's implementation shape rather than to be
-    fast: these run on nine-byte frames a few times per operator action.
-    """
+    """CRC-16/MODBUS over `data` (bit-serial to match `crc16.v`)."""
     crc = 0xFFFF
     for byte in data:
         crc ^= byte
@@ -240,9 +150,8 @@ def crc16(data: bytes) -> int:
     return crc
 
 
-#: (bytes covered, expected CRC). These are duplicated verbatim in
-#: ``tb/phase_1/tb_crc16.v``; the pair is what keeps the two implementations
-#: honest while there is no shared protocol document.
+## Shared `(payload_bytes, expected_crc)` test vectors duplicated verbatim in
+## `boost-fw/tb/phase_1/tb_crc16.v`.
 CRC_VECTORS = (
     # write 0x04 to the control configuration word
     (bytes([0xAA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04]), 0x1811),
@@ -269,31 +178,23 @@ def to_fixed(value: float) -> int:
 
 
 def to_gain(value: float) -> int:
-    """Engineering units -> the Q20.12 word a gain register holds.
+    """Engineering units -> Q20.12 gain word.
 
-    Rounds rather than truncating, unlike :func:`to_fixed`. A reference is a
-    physical quantity where losing the last count means nothing; a gain is
-    typed by an operator, and 2.0 arriving as 1.99976 because the float landed
-    a hair low is the kind of difference that shows up later as a mystery.
-
-    Clamped at zero: the board refuses negatives, and sending one to be told so
-    is a round trip that teaches nobody anything.
+    Rounds rather than truncating (unlike `to_fixed`) so typed gain values do
+    not drift by 1 LSB on readback. Clamped at zero because firmware refuses
+    negative gains.
     """
     raw = round(value * GAIN_SCALE)
     return max(min(raw, (1 << 31) - 1), 0)
 
 
 def from_gain(raw: int) -> float:
-    """Inverse of :func:`to_gain`. Unsigned: the board refuses negatives."""
+    """Inverse of `to_gain` (unsigned)."""
     return raw / GAIN_SCALE
 
 
 def from_fixed(raw: int) -> float:
-    """Inverse of :func:`to_fixed`, treating ``raw`` as a signed 32-bit word.
-
-    Signed matters: both current references are bipolar, and reading one as
-    unsigned turns a small negative value into a number in the thousands.
-    """
+    """Inverse of `to_fixed`, treating `raw` as signed 32-bit two's complement."""
     if raw >= 1 << 31:
         raw -= 1 << 32
     return raw / FIXED_SCALE
@@ -303,11 +204,11 @@ def from_fixed(raw: int) -> float:
 # command frames
 # ----------------------------------------------------------------------
 def frame(op: int, address: int, value: int = 0) -> bytes:
-    """Build one command frame, ready for a single ``write()``.
+    """Build one 9-byte command frame for a single `write()` call.
 
-    One write, always. Split across two USB transactions the adapter inserts
-    1-16 ms between them, and the board abandons an unfinished frame after
-    100 ms. See ``BYTE_TIMEOUT`` in ``uart_rx_decoder.v``.
+    Must be sent in one write: split across two USB transactions the adapter
+    adds 1-16 ms and firmware aborts unfinished frames after `BYTE_TIMEOUT`
+    (100 ms in `uart_rx_decoder.v`).
     """
     body = pack('>BBBI', SYNC, int(op) & 0xFF, int(address) & 0xFF,
                 int(value) & 0xFFFFFFFF)
@@ -315,22 +216,19 @@ def frame(op: int, address: int, value: int = 0) -> bytes:
 
 
 def write_frame(address: int, value: int) -> bytes:
-    """One register write."""
+    """Build one register write frame."""
     return frame(Op.WRITE, address, value)
 
 
 def read_frame(address: int) -> bytes:
-    """One register read. The value bytes are sent and ignored."""
+    """Build one register read frame (value bytes are sent as zero and ignored)."""
     return frame(Op.READ, address, 0)
 
 
 def parse_frame(data: bytes) -> Optional[tuple]:
-    """Decode a command frame the way the board does. ``None`` if it is bad.
+    """Decode a 9-byte command frame the way firmware does, or `None` if invalid.
 
-    Only the virtual device needs this -- the host never receives frames -- but
-    it lives here so the synthetic board validates with exactly the same code
-    the real one is specified against, rather than a second implementation that
-    can drift.
+    Used by `VirtualHessPort` so synthetic validation shares the exact host spec.
     """
     if len(data) != FRAME_LEN or data[0] != SYNC:
         return None
@@ -392,11 +290,10 @@ def response_packet(op: int, status: int, address: int, value: int) -> bytes:
 
 
 def parse_response(payload: bytes) -> Optional[Response]:
-    """Decode a reply payload. ``None`` if the length or the CRC is wrong.
+    """Decode a 10-byte key-4 reply payload, or `None` on length/CRC error.
 
-    The CRC covers the KLV header too, so it is reconstructed here rather than
-    carried in: those two bytes are fixed for this key and length, and a packet
-    that reached this function has already been framed against them.
+    The CRC covers the KLV header (`0xFF`, `0x4A`), which is reconstructed
+    here because framing has already matched those two bytes.
     """
     if len(payload) != RESPONSE_PAYLOAD_LEN:
         return None

@@ -1,72 +1,57 @@
-"""ITECH's fixed 26-byte command frame, as the IT8500 series speaks it.
+"""@brief ITECH IT8500-series fixed 26-byte binary framing.
+@ingroup eload
 
-    AA | addr | cmd | 22 data bytes | checksum
+@verbatim
+  Frame (26 B, both directions):
+    AA | addr | cmd | data[0..21] (little-endian, zero-padded) | sum(0..24) & 0xFF
+@endverbatim
 
-Every frame is 26 bytes whether or not the command has anything to say, the
-checksum is the low byte of the sum of the other 25, and multi-byte fields are
-little-endian. The instrument answers every frame with another 26-byte frame:
-either the data that was asked for, or command 0x12 carrying a status byte.
-
-Everything is in integer units of a thousandth, except current, which is in
-ten-thousandths -- 0.1 mA. Not a typo: an IT8514B sinks 240 A, and a milliamp
-step across that range would be four and a half digits. :func:`encode` and
-:func:`decode` are the only two places that know it.
-
-The older of the two dialects; :mod:`gui.eload.protocol` picks between them by
-asking. Nothing here is specific to the IT8514B, so an IT8511+ or IT8512+ on
-the same bench speaks it too.
+All quantities use integer thousandths (mV, mW, mohm) except current, which
+uses ten-thousandths (0.1 mA) to cover the 240 A range. `gui.eload.protocol`
+negotiates between SCPI and this older binary dialect automatically.
 """
 import struct
 
-#: First byte of every frame, in both directions.
+## Start byte of every frame in both directions.
 SYNC = 0xAA
 
-#: Frame length, header and checksum included. Fixed by the protocol.
+## Fixed frame length including header and checksum.
 FRAME_LEN = 26
 
-#: Bytes of payload between the command and the checksum.
+## Payload length between the command byte and checksum.
 DATA_LEN = FRAME_LEN - 4
 
-#: The address the load answers on. Settable from its front panel; zero is the
-#: factory value and the only one this GUI offers.
+## Factory-default instrument address.
 DEFAULT_ADDRESS = 0x00
 
 
 class Command:
-    """The command bytes this GUI uses. ITECH's numbering, not a re-mapping."""
+    """ITECH binary command bytes used by this interface."""
 
-    #: data[0]: 0 hands the front panel back, 1 takes control. Nothing else is
-    #: accepted until this has been sent -- a load in local mode acknowledges a
-    #: setpoint and then ignores it.
+    ## `data[0]`: `0` = local front panel, `1` = remote (required before writes take effect).
     REMOTE = 0x20
-    #: data[0]: 0 opens the input, 1 arms it.
+    ## `data[0]`: `0` = input open, `1` = input armed.
     INPUT = 0x21
-    #: Protection limits, in mV / 0.1 mA / mW.
+    ## Protection limits in mV / 0.1 mA / mW.
     MAX_VOLTAGE = 0x22
     MAX_CURRENT = 0x24
     MAX_POWER = 0x26
-    #: data[0]: the mode's ``code`` (see :class:`gui.eload.commands.LoadMode`).
+    ## `data[0]`: mode code (`LoadMode.code`).
     MODE = 0x28
-    #: One setpoint register per mode, in that mode's own unit.
+    ## Mode-specific setpoint registers.
     CC_CURRENT = 0x2A
     CV_VOLTAGE = 0x2C
     CP_POWER = 0x2E
     CR_RESISTANCE = 0x30
-    #: Reads back what the input is actually doing: volts, amps, watts, and
-    #: the state bits behind them.
+    ## Read live voltage, current, power, and state flags.
     READ_INPUT = 0x5F
-    #: Model, serial and firmware. Used as the binary dialect's greeting, the
-    #: way ``*IDN?`` is used as SCPI's.
+    ## Read model, firmware version, and serial number (binary handshake greeting).
     READ_PRODUCT = 0x6A
-    #: What a write comes back as. The command byte of a reply, never sent.
+    ## Reply command byte carrying a status byte in `data[0]` (never sent by host).
     ACK = 0x12
 
 
-#: Status byte in an :attr:`Command.ACK` reply -> what it means. 0x80 is the
-#: only one that means the instrument did the thing; the others are worth
-#: telling apart, since a checksum error is a wire problem, an out-of-range
-#: parameter is this GUI's problem, and an unsupported command means the load
-#: is not the one this dialect was written for.
+## `Command.ACK` status byte -> human-readable meaning (`0x80` is success).
 STATUS_TEXT = {
     0x80: "OK",
     0x90: "checksum error",
@@ -75,17 +60,16 @@ STATUS_TEXT = {
     0xC0: "command not valid now",
 }
 
-#: The one status that means success.
+## Status byte indicating command accepted.
 STATUS_OK = 0x80
 
-#: Multiplier from an engineering unit to the integer the frame carries.
+## Integer scale factors from engineering units to wire counts.
 SCALE_VOLT = 1000        # mV
 SCALE_AMP = 10000        # 0.1 mA
 SCALE_WATT = 1000        # mW
 SCALE_OHM = 1000         # milliohm
 
-#: Mode -> the command that writes that mode's setpoint, and its scale.
-#: Filled in by :mod:`gui.eload.protocol`, which is where the two tables meet.
+## `LoadMode.code` -> `(setpoint_command, scale)`.
 SETPOINT_COMMANDS = {
     0: (Command.CC_CURRENT, SCALE_AMP),      # CC
     1: (Command.CV_VOLTAGE, SCALE_VOLT),     # CV
@@ -95,16 +79,12 @@ SETPOINT_COMMANDS = {
 
 
 def checksum(body: bytes) -> int:
-    """Low byte of the sum of the 25 bytes before it."""
+    """Low byte of the sum of the first 25 frame bytes."""
     return sum(body) & 0xFF
 
 
 def frame(command: int, data: bytes = b"", address: int = DEFAULT_ADDRESS) -> bytes:
-    """One 26-byte frame, zero-padded and checksummed.
-
-    ``data`` is shorter than the 22-byte field in every case this GUI uses; the
-    rest is zeros, which the instrument expects rather than merely tolerates.
-    """
+    """Build one zero-padded, checksummed 26-byte frame."""
     if len(data) > DATA_LEN:
         raise ValueError(f"{len(data)} bytes of data will not fit in a frame")
     body = bytes((SYNC, address & 0xFF, command & 0xFF)) \
@@ -113,12 +93,7 @@ def frame(command: int, data: bytes = b"", address: int = DEFAULT_ADDRESS) -> by
 
 
 def encode(value: float, scale: int) -> bytes:
-    """One setpoint as the four little-endian bytes the frame carries.
-
-    Rounded rather than truncated: truncation turns 1.0 A into 0.9999 A when
-    the float from a spin box lands a count low, and the load would then report
-    back a value that disagrees with the GUI over the last digit.
-    """
+    """Encode a setpoint into 4 little-endian bytes (rounded to avoid float-truncation drift)."""
     counts = int(round(value * scale))
     if not 0 <= counts <= 0xFFFFFFFF:
         raise ValueError(f"{value} does not fit a 32-bit setpoint")
@@ -164,12 +139,7 @@ class LoadReply:
 
 
 def parse(raw: bytes) -> LoadReply:
-    """Unpack a reply frame, raising :class:`ValueError` on a bad one.
-
-    Length, sync byte and checksum, in that order: each is cheaper than the
-    next and rules out a different failure -- a short read, a stream that has
-    lost its place, and corruption neither of those can see.
-    """
+    """Unpack a 26-byte reply frame, raising `ValueError` on length, sync, or checksum error."""
     if len(raw) != FRAME_LEN:
         raise ValueError(f"reply is {len(raw)} bytes, not {FRAME_LEN}")
     if raw[0] != SYNC:
@@ -180,13 +150,7 @@ def parse(raw: bytes) -> LoadReply:
 
 
 def measurement(reply: LoadReply) -> dict:
-    """Volts, amps and watts out of a :attr:`Command.READ_INPUT` reply.
-
-    The three live in the first twelve bytes of the payload. What follows is
-    the state word, which this GUI does not use: it set the input's on/off
-    state itself, and the protection bits read better off the instrument's own
-    display than paraphrased here.
-    """
+    """Extract `voltage`, `current`, and `power` from a `Command.READ_INPUT` reply."""
     return {
         "voltage": decode(reply.data[0:4], SCALE_VOLT),
         "current": decode(reply.data[4:8], SCALE_AMP),
@@ -195,11 +159,6 @@ def measurement(reply: LoadReply) -> dict:
 
 
 def product(reply: LoadReply) -> str:
-    """Model out of a :attr:`Command.READ_PRODUCT` reply.
-
-    Five ASCII bytes, then the firmware version, then the serial number. Only
-    the model is shown: it answers "is this the instrument I think it is",
-    which is why the greeting is sent at all.
-    """
+    """Extract the 5-byte ASCII model string from a `Command.READ_PRODUCT` reply."""
     model = reply.data[0:5].decode("ascii", "replace").strip("\x00 ")
     return model or "unknown"

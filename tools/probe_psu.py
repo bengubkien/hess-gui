@@ -1,17 +1,14 @@
-"""Ask the power supply every question the GUI asks, and print the raw replies.
+"""@brief Read-only SCPI query probe for validating a UNI-T UDP5080-60 unit.
+@ingroup tools
 
-The UDP5000 manual is a first revision with errors in it. This sends each query
-the driver uses, in the driver's own spelling, and prints exactly what comes
-back, with the error queue checked after every one. A wrong spelling, a reply
-the driver cannot parse, or silence shows up here before the GUI relies on it:
+Sends every query used by `gui.psu.protocol`, checks `:SYST:ERR?` after each,
+and prints raw replies without modifying settings or touching the output:
 
-    python -m tools.probe_psu                   # the first /dev/usbtmc* found
+@verbatim
+    python -m tools.probe_psu                   # first /dev/usbtmc* found
     python -m tools.probe_psu /dev/usbtmc1
-    python -m tools.probe_psu virtual           # the virtual supply, to compare
-
-It only asks. Nothing is written, the output is not touched, and the front panel
-is not locked. Disconnect the supply in the GUI first: two programs asking at
-once would get each other's answers.
+    python -m tools.probe_psu virtual           # compare against virtual supply
+@endverbatim
 """
 import sys
 
@@ -21,7 +18,7 @@ from gui.psu.protocol import (ERROR_DRAIN, ERROR_QUERY, FAULT_BITS, IDENTIFY,
                               _number, devices)
 from gui.psu.virtual_supply import VIRTUAL_SUPPLY_LABEL, VirtualSupplyLink
 
-#: Question -> how the driver reads its answer.
+## SCPI query string -> parser expectation checked by `_check()`.
 KINDS = {IDENTIFY: "identity",
          **{header + "?": kind for _key, header, kind in SETTINGS},
          MEASURE: "measure", REGULATION: "regulation", OUTPUT + "?": bool,

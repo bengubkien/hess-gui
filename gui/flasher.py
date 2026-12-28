@@ -1,10 +1,11 @@
-"""Writing the board's configuration flash with openFPGALoader.
+"""@brief Configuration-flash programmer wrapper around `openFPGALoader`.
+@ingroup bench
 
-The DE10-Lite's MAX 10 loads its internal flash at power-up, so a ``.pof``
+The DE10-Lite's MAX 10 loads its internal flash at power-up, so a `.pof`
 written there is the firmware the board boots from until the next write. That
 is what makes this a button in the bench and not a Quartus session: a board
 with no firmware never answers on the serial port, and the only way to give it
-some is through the blaster, which works whatever the FPGA holds.
+some is through the USB-Blaster, which works whatever the FPGA holds.
 
 The loader runs as a child process on a thread of its own -- a write takes a
 minute or more, which the bench's thread cannot sit out -- and everything it
@@ -18,35 +19,35 @@ import threading
 import time
 from pathlib import Path
 
-#: openFPGALoader's name for the board, which also picks the cable.
+## openFPGALoader's name for the board, which also picks the cable.
 BOARD = "de10lite"
 
-#: A write that prints nothing for this long is not going to finish: the
-#: blaster has gone or the loader is waiting for something that will not come.
-#: A write that is still printing progress is left alone, however slow the
-#: Pi's USB makes it.
+## A write that prints nothing for this long is not going to finish: the
+## blaster has gone or the loader is waiting for something that will not come.
+## A write that is still printing progress is left alone, however slow the
+## Pi's USB makes it.
 STALL_S = 180.0
 
-#: The whole write, as a backstop for a loader that keeps printing and never
-#: ends.
+## The whole write, as a backstop for a loader that keeps printing and never
+## ends.
 TIMEOUT_S = 3600.0
 
-#: How many progress bars a write of a MAX 10's ``.pof`` draws. The loader
-#: writes the flash a region at a time -- UFM1, UFM0, CFM2, CFM1, CFM0 -- and
-#: each gets a bar of its own, all called "Write Flash", from 0 to 100%.
+## How many progress bars a write of a MAX 10's `.pof` draws. The loader
+## writes the flash a region at a time -- UFM1, UFM0, CFM2, CFM1, CFM0 -- and
+## each gets a bar of its own, all called "Write Flash", from 0 to 100%.
 PASSES = 5
 
-#: What the bench keeps of the output for an error message.
+## What the bench keeps of the output for an error message.
 TAIL_LINES = 6
 
-#: The progress bar openFPGALoader redraws with carriage returns, e.g.
-#: ``Write CFM0: [=========>          ] 47.50%``.
+# The progress bar openFPGALoader redraws with carriage returns, e.g.
+# `Write CFM0: [=========>          ] 47.50%`.
 _PROGRESS = re.compile(r"^(?P<phase>[^\[]*?)[\s:]*\[[^\]]*\]\s*"
                        r"(?P<percent>\d+(?:\.\d+)?)\s*%")
 
 
 def parse_line(line: str):
-    """``(phase, percent)`` for a progress line, or None for any other."""
+    """Return `(phase, percent)` for a progress line, or `None` otherwise."""
     match = _PROGRESS.search(line)
     if not match:
         return None
@@ -56,10 +57,9 @@ def parse_line(line: str):
 class Flasher:
     """One loader and one image, and at most one write at a time.
 
-    loader -- the loader's command line up to its arguments, e.g.
-              ``["openFPGALoader"]``; a list so a test can put an
-              interpreter in front of a stub script
-    image  -- the ``.pof`` to write
+    - `loader`: command prefix up to arguments, e.g. `["openFPGALoader"]`
+      (kept as a list so tests can prepend an interpreter to a stub script).
+    - `image`: path to the `.pof` configuration image.
     """
 
     def __init__(self, loader, image):
@@ -108,14 +108,12 @@ class Flasher:
 
     # -- writing -------------------------------------------------------
     def start(self, on_line, on_done):
-        """Write the image. Returns at once; the work happens on a thread.
+        """Write the image. Returns at once; the work runs on a worker thread.
 
-        on_line -- ``on_line(text)`` for every line the loader prints,
-                   progress redraws included
-        on_done -- ``on_done(returncode, tail)`` once it has exited, with the
-                   last lines it printed; called exactly once
+        - `on_line(text)`: called for each loader line, progress redraws included.
+        - `on_done(returncode, tail)`: called once on exit with the trailing lines.
 
-        Both are called from the loader's thread.
+        Both callbacks run on the loader thread.
         """
         if self._process is not None:
             raise RuntimeError("a write is already running")
@@ -189,7 +187,7 @@ class Flasher:
 
 
 def _commit_of(path):
-    """The short hash of the last commit that touched ``path``, if git knows."""
+    """Short hash of the last commit that touched `path`, if git knows."""
     try:
         result = subprocess.run(
             ["git", "-C", str(path.parent), "log", "-1", "--format=%h",

@@ -1,30 +1,31 @@
-"""Reassemble telemetry rows from the chunks they arrive in.
+"""@brief Multi-chunk KLV telemetry row reassembler with gap-preserving slots.
+@ingroup acquisition
 
 One row is one instant of the converter, spread across up to four KLV packets.
 There is no sample number on the wire -- it would cost bytes on every packet --
-so the only thing that says which chunk is which is the packet key: chunk *k*
-of a row travels on key *k*.
+so chunk *k* of a row is identified solely by packet key *k*:
 
-That makes reassembly a matter of expecting the right key next:
+@verbatim
+  Normal 3-chunk row:
+    [K0] --> [K1] --> [K2]  ==>  Sample(slot=0), slot=1
 
-* key 0 always starts a row;
-* the following chunk must be the next key in the plan;
-* anything else means bytes were lost, so the partial row is discarded and the
-  assembler waits for the next key 0.
+  Missing chunk (resync on next K0, time gap preserved):
+    [K0] --> [K2] (mismatch) --> discard, partial_rows+=1, slot=2 (gap)
+    ... skip orphan chunks until [K0] --> [K1] --> [K2] ==> Sample(slot=2)
+@endverbatim
 
-What this cannot detect
------------------------
+### What this cannot detect
+
 If an entire row goes missing -- every one of its chunks -- nothing here
 notices: what arrives next is a clean key 0 and looks like the row that should
 follow, so the time axis has a gap that reads as continuous.
 
 Accepted rather than solved, because detecting it would need a counter on every
 packet. What guards it instead is the board's own dropped-row counter (register
-0x04), which the workers read at the end of a capture, plus a sampling divider
-chosen with about 35% of the line left spare.
+`0x04`), read at the end of a capture, plus a sampling divider chosen with
+about 35% of the line left spare.
 
-No Qt and no serial imports here, so this is testable without a display or a
-board.
+No web or serial imports here, so this is testable without a server or a board.
 """
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
@@ -34,11 +35,11 @@ from gui.serial_protocol import telemetry
 class Sample(NamedTuple):
     """One assembled row, and where it sits on the board's own time axis.
 
-    ``slot`` is the count of sampling ticks since the capture began, not the
+    `slot` is the count of sampling ticks since the capture began, not the
     count of rows delivered. The two differ whenever a row is discarded, and
-    the difference is the whole point: ``t = slot * Ts`` keeps a gap where the
-    lost sample was, while ``t = delivered * Ts`` would silently close it up
-    and slide every later sample earlier in time.
+    the difference is the whole point: `t = slot * Ts` keeps a gap where the
+    lost sample was, while `t = delivered * Ts` would silently close it up and
+    slide every later sample earlier in time.
     """
 
     slot: int
@@ -46,7 +47,7 @@ class Sample(NamedTuple):
 
 
 class RowAssembler:
-    """Feed it ``(key, payload)`` pairs, get finished rows of raw integers.
+    """Feed `(key, payload)` pairs, get finished rows of raw integers.
 
     Stateful and not thread safe: one assembler per capture, on the thread that
     reads the port.
@@ -56,27 +57,27 @@ class RowAssembler:
         self.mask = mask
         self.plan = telemetry.plan(mask)
         self._by_key = {chunk.key: chunk for chunk in self.plan}
-        #: How many chunks a complete row takes.
+        ## How many chunks a complete row takes.
         self.expected = len(self.plan)
 
-        #: Rows thrown away because their chunk sequence broke.
+        ## Rows thrown away because their chunk sequence broke.
         self.partial_rows = 0
-        #: Rows thrown away because an ADC word did not fit in 12 bits, which
-        #: means the reader was misaligned inside an otherwise well-formed
-        #: packet.
+        ## Rows thrown away because an ADC word did not fit in 12 bits, which
+        ## means the reader was misaligned inside an otherwise well-formed
+        ## packet.
         self.bad_rows = 0
-        #: Complete rows handed out since the assembler was created.
+        ## Complete rows handed out since the assembler was created.
         self.rows = 0
-        #: Sampling ticks accounted for since the capture began -- delivered
-        #: rows plus the ones detected and thrown away. This is the ``n`` of
-        #: ``t[n] = n * Ts``; see :class:`Sample`.
+        ## Sampling ticks accounted for since the capture began -- delivered
+        ## rows plus the ones detected and thrown away. This is `n` in
+        ## `t[n] = n * Ts`; see `Sample`.
         self.slot = 0
 
         self._pending: Dict[str, int] = {}
         self._next_index = 0
-        #: Whether we are already skipping the tail of a row we cannot finish.
-        #: Without it, a row that lost its *first* chunk would count once per
-        #: orphaned chunk instead of once.
+        # Whether we are already skipping the tail of a row we cannot finish.
+        # Without it, a row that lost its first chunk would count once per
+        # orphaned chunk instead of once.
         self._orphaned = False
 
     # ------------------------------------------------------------------
@@ -96,10 +97,10 @@ class RowAssembler:
     def feed(self, packets: Iterable[Tuple[int, bytes]]) -> List[Sample]:
         """Consume packets and return the rows they completed.
 
-        Each result is a :class:`Sample`: the physical slot it occupied and
-        ``{signal name: raw integer}`` covering the whole selection. Decoding to
-        engineering units is :func:`telemetry.decode_row`, kept separate so a
-        caller that needs only some columns does not pay for the rest.
+        Each result is a `Sample`: the physical slot it occupied and
+        `{signal_name: raw_int}` covering the whole selection. Decoding to
+        engineering units lives in `telemetry.decode_row`, kept separate so a
+        caller needing only some columns does not pay for the rest.
         """
         finished = []
         for key, payload in packets:
@@ -170,7 +171,7 @@ class RowAssembler:
         Two shapes of the same fault: chunks already collected means the row
         lost something in the middle, none collected means it lost its *first*
         chunk and everything until the next key 0 is an orphan. Both are one
-        lost row, and the ``_orphaned`` latch stops the second shape being
+        lost row, and the `_orphaned` latch stops the second shape being
         counted once per leftover chunk.
         """
         if self._next_index or not self._orphaned:
@@ -186,5 +187,5 @@ class RowAssembler:
     # ------------------------------------------------------------------
     @property
     def keys(self) -> frozenset:
-        """The KLV keys this selection uses, for ``read_packets``."""
+        """The KLV keys this selection uses, for `read_packets`."""
         return frozenset(self._by_key)

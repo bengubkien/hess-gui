@@ -1,20 +1,10 @@
-"""Canned load profiles: a sequence of setpoints, each held for a while.
+"""@brief Canned electronic-load test profiles (`STEP`, `PULSES`, placeholder `US06`).
+@ingroup eload
 
-A preset is a list of ``(seconds, mode, value)`` and nothing more, which is
-what keeps the runner in :mod:`gui.eload.controller` short: one thing to do on
-a tick, which is write the next setpoint.
-
-PROVISIONAL. The real set of profiles has not been decided, so what is below is
-the shape rather than the content. STEP and PULSES are real tests, fully
-described by their own parameters, with ordinary bench values for a 24 V bus
-that are meant to be edited. US06 is not: it is an EPA drive cycle given as
-vehicle speed against time, and turning that into a battery current needs a
-vehicle, a drivetrain and a pack this file has no business inventing. Its entry
-is a flagged stand-in, so the card can offer it without the GUI claiming to run
-a standard test.
-
-Nothing here reaches the instrument until LOAD is pressed, and the runner stops
-on the first write that fails.
+Each preset is a sequence of `LoadStep(seconds, mode, value)` entries played by
+`gui.eload.controller.LoadController`. `STEP` and `PULSES` are bench-ready
+transient tests; `US06` is flagged `provisional=True` as a stand-in until a
+pack-scaled current profile is defined.
 """
 from dataclasses import dataclass
 
@@ -23,12 +13,7 @@ from gui.eload.commands import LoadMode
 
 @dataclass(frozen=True)
 class LoadStep:
-    """Hold one setpoint for ``seconds``.
-
-    The mode travels with the step rather than with the preset so a profile
-    *can* cross modes -- a CC pulse train on a CR baseline is a real test.
-    Expect a visible glitch at each crossing: the instrument re-arms its loop.
-    """
+    """Hold one setpoint for `seconds` (mode travels per step so profiles can cross modes)."""
     seconds: float
     mode: LoadMode
     value: float
@@ -56,11 +41,7 @@ class Preset:
 
 
 def _pulse_train(count, high, low, high_s, low_s, mode=LoadMode.CC) -> tuple:
-    """``count`` pulses from ``low`` to ``high``, starting and ending low.
-
-    Generated rather than typed out: the interesting part of a pulse train is
-    its four numbers, and a table of forty rows hides them.
-    """
+    """Generate `count` pulses from `low` to `high`, starting and ending at `low`."""
     steps = [LoadStep(low_s, mode, low)]
     for _ in range(count):
         steps.append(LoadStep(high_s, mode, high))
@@ -68,9 +49,7 @@ def _pulse_train(count, high, low, high_s, low_s, mode=LoadMode.CC) -> tuple:
     return tuple(steps)
 
 
-#: The classic transient test: sit at a light load until the bus has settled,
-#: take a large step, hold it long enough for the outer loop to recover, then
-#: release it and watch the overshoot on the way back.
+## Single large load step and release for bus-voltage transient testing.
 STEP = Preset(
     name="STEP",
     summary="One large load step and its release.",
@@ -81,17 +60,14 @@ STEP = Preset(
     ),
 )
 
-#: Short pulses at a repetition rate the outer loop cannot follow. Where STEP
-#: asks what the controller does once, this asks what it does repeatedly --
-#: whether the supercapacitor is still doing the work by the tenth pulse, or
-#: the battery has been left holding it.
+## Ten 0.5 s pulses testing sustained supercapacitor peak-shaving.
 PULSES = Preset(
     name="PULSES",
     summary="Ten 0.5 s pulses on a light baseline.",
     steps=_pulse_train(count=10, high=12.0, low=1.0, high_s=0.5, low_s=1.0),
 )
 
-#: The EPA US06 supplemental cycle. Not this. See the module docstring.
+## Placeholder drive-cycle profile (`provisional=True`).
 US06 = Preset(
     name="US06",
     summary="Aggressive drive cycle, as a battery-current profile.",
@@ -105,8 +81,8 @@ US06 = Preset(
     provisional=True,
 )
 
-#: The order the picker lists them in: simplest test first.
+## Presets in UI selector order.
 PRESETS = (STEP, PULSES, US06)
 
-#: By name, for anything that stores a choice rather than an index.
+## Lookup table keyed by preset name.
 BY_NAME = {preset.name: preset for preset in PRESETS}

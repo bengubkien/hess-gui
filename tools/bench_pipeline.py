@@ -1,15 +1,13 @@
-"""How many telemetry rows per second this machine can decode, against what the
-board sends.
+"""@brief Offline telemetry receive-pipeline throughput benchmark.
+@ingroup tools
 
-Replays pre-built KLV bytes through the real receive path -- framing, row
-reassembly, decoding and, for an export, CSV formatting -- with no serial port
-and no GUI, and compares the rate it reaches with the rate the board produces
-for the same selection. Run it on the machine that will own the serial port:
+Replays pre-built KLV bytes through the real framing, row-reassembly,
+decoding, and CSV formatting path and reports headroom relative to the board's
+hardware sampling rate (under 1x means the host falls behind):
 
+@verbatim
     python -m tools.bench_pipeline
-
-A headroom under 1x means that machine falls behind the board for that
-selection: the serial buffer grows until it overflows and rows are lost.
+@endverbatim
 """
 import csv
 import io
@@ -22,7 +20,7 @@ from gui.serial_protocol import telemetry
 from gui.serial_protocol.protocol import HessSerialPort
 from gui.serial_protocol.virtual_port import DEFAULT_REFS, waveforms
 
-#: Bytes handed over per read, about what a USB adapter delivers in one batch.
+## Bytes returned per synthetic read (matches typical USB serial batch size).
 READ_CHUNK = 4096
 
 SELECTIONS = {

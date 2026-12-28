@@ -1,15 +1,14 @@
-"""Show the raw bytes on the board link, for when the GUI says it did not answer.
+"""@brief Raw serial link probe for debugging silent or garbled FPGA replies.
+@ingroup tools
 
-The GUI only reports that no valid reply arrived. This sends the same two reads
-it starts with (STATUS, then PROTOCOL) and prints every byte that comes back,
-so silence, a garbled line and a wrong reply stop looking alike:
+Sends `STATUS` and `PROTOCOL` read frames and prints raw hex responses so
+silence, TX/RX loopback, wrong baud rate, and bad CRCs are immediately clear:
 
-    python -m tools.probe_link                  # auto-detect the port
+@verbatim
+    python -m tools.probe_link                  # auto-detect port
     python -m tools.probe_link /dev/ttyUSB0
-    python -m tools.probe_link COM5 115200      # port + baud rate
-
-To test the adapter on its own, unplug it from the board, short its TX to its
-RX, and run this again: every frame sent should come straight back.
+    python -m tools.probe_link COM5 115200
+@endverbatim
 """
 import platform
 import sys
@@ -25,8 +24,7 @@ from tools.raw_counts import _print_ports, resolve_port
 
 BAUD = 921600
 
-#: How long to listen after each frame. A reply takes about 130 us on the
-#: wire; the rest is USB latency and margin.
+## Listen window per command frame in seconds.
 LISTEN_S = 0.5
 
 _HEADER = bytes([0xFF, (RESPONSE_KEY << 4) | RESPONSE_PAYLOAD_LEN])

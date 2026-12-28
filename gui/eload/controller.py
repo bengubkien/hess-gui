@@ -1,37 +1,28 @@
-"""The load's link and its two timers, apart from anything that draws.
+"""@brief Electronic load link manager, measurement poller, and preset runner.
+@ingroup eload
 
-Two things run on timers: the measurement poll, which is the only traffic on
-the wire when nothing is being asked and which stops the moment the link drops,
-and the preset runner, which writes one setpoint per step. Nothing else -- the
-mode and the setpoint are never re-sent, because the load holds what it was
-given and restating it would be writing to a power instrument for no reason.
-
-Every method runs on the bench's event-loop thread (see :mod:`gui.bench`),
-which is also where the timers fire, so nothing here needs a lock.
+Two timers run on the bench `EventLoop` thread (`gui.bench`): the 2 Hz
+measurement poll and the step-by-step preset runner. Because all methods and
+timers share that single thread, no internal locking is required.
 """
 from serial import SerialException
 
 from gui.eload.protocol import ElectronicLoad, LoadError
 from gui.eload.virtual_load import VIRTUAL_LOAD_ID, VirtualLoadPort
 
-#: How often to ask the load what it is measuring, in seconds. Fast enough to
-#: see a preset step land; at 9600 baud the poll uses a small fraction of the
-#: link.
+## Measurement poll period in seconds (2 Hz).
 POLL_S = 0.5
 
-#: Consecutive failed polls before the link is declared gone. Three rather than
-#: one: a USB link drops a transaction now and then without the device having
-#: gone anywhere. Three missed polls is a second and a half of silence.
+## Consecutive failed polls before dropping the link (tolerates transient USB glitches).
 POLL_FAILURES = 3
 
 
 class LoadController:
-    """Owns the link to the load and the timers that talk to it.
+    """Owns the load link, measurement poll, and preset step timer.
 
-    loop    -- anything with ``later(seconds, fn)`` returning a handle with
-               ``cancel()``; the bench's event loop
-    changed -- called with no arguments whenever something below changed
-    status  -- called with ``(text, level)`` for the status bar
+    - `loop`: timer scheduler providing `later(seconds, fn)` with `.cancel()`.
+    - `changed()`: notified whenever UI-visible state changes.
+    - `status(text, level)`: reports operator messages to the status bar.
     """
 
     def __init__(self, loop, changed, status):
@@ -39,13 +30,12 @@ class LoadController:
         self._changed = changed
         self.status = status
         self.load = None
-        #: The last reading, ``{"voltage", "current", "power"}`` with None for
-        #: any quantity the instrument fumbled; None with no load.
+        ## Latest `{"voltage", "current", "power"}` dict, or `None` when disconnected.
         self.reading = None
         self._poll_failures = 0
         self._poll_handle = None
         self._preset = None
-        #: Index of the step being held, or -1 with no preset running.
+        ## Active preset step index, or `-1` when idle.
         self.step_index = -1
         self._step_handle = None
 
@@ -59,11 +49,10 @@ class LoadController:
         return bool(self.load is not None and self.load.input_on)
 
     def connect_to(self, port_name: str, baudrate) -> bool:
-        """Open a load on ``port_name``. Returns whether it answered.
+        """Open a load on `port_name`, returning whether negotiation succeeded.
 
-        The synthetic device is opened through exactly the same call as a real
-        one, negotiation included, so what a test exercises here is the real
-        handshake with a different wire underneath it.
+        The virtual load uses the exact same `ElectronicLoad.attach()` handshake
+        as a real serial port.
         """
         if self.connected:
             self.disconnect_load()
@@ -86,12 +75,10 @@ class LoadController:
         return True
 
     def disconnect_load(self):
-        """Stop everything, open the input, and let the port go.
+        """Stop any running preset, open the input, and close the port.
 
-        In this order: stopping the preset first keeps a step from landing on a
-        port being closed underneath it, and opening the input before dropping
-        the link is the point of the whole method -- see
-        :meth:`gui.eload.protocol.ElectronicLoad.close`.
+        Stopping the preset first prevents a scheduled step from hitting a
+        closing port; `ElectronicLoad.close()` opens the input before teardown.
         """
         had_load = self.load is not None
         self.stop_preset(quiet=True)
@@ -141,12 +128,7 @@ class LoadController:
         return True
 
     def set_input(self, on: bool) -> bool:
-        """Arm or open the input.
-
-        Kept out of :meth:`apply` on purpose. Writing a setpoint and starting
-        to draw current are two decisions, and a typo in a value box should not
-        be able to make the second one.
-        """
+        """Arm or open the load input (deliberately separate from `apply()`)."""
         if not self._guard(lambda: self.load.set_input(on), "input state"):
             return False
         self.status("Electronic load input ON" if on

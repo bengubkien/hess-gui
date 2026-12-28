@@ -1,31 +1,27 @@
-"""The supply's link and its poll, apart from anything that draws.
+"""@brief Power supply link manager and 2 Hz status/trip poller.
+@ingroup psu
 
-One thing runs on a timer: the poll, which asks for the output state, the
-readings and any tripped protection twice a second, and stops the moment the
-link drops. Settings are never re-sent: the supply holds what it was given.
-
-Every method runs on the bench's event-loop thread (see :mod:`gui.bench`),
-which is also where the timer fires, so nothing here needs a lock.
+Runs synchronously on the bench `EventLoop` thread (`gui.bench`), polling
+output state, measurements, CV/CC regulation, and protection trips at 2 Hz.
+Settings are written explicitly on `SET` and never resent automatically.
 """
 from gui.psu.protocol import PowerSupply, SupplyError
 from gui.psu.virtual_supply import (VIRTUAL_SUPPLY_ID, VIRTUAL_SUPPLY_LABEL,
                                     VirtualSupplyLink)
 
-#: How often to ask the supply what it is doing, in seconds. A trip turns the
-#: output off within milliseconds; this is how soon the page says so.
+## Status poll period in seconds (2 Hz).
 POLL_S = 0.5
 
-#: Consecutive failed polls before the link is declared gone, as for the load.
+## Consecutive failed polls before declaring the USBTMC link lost.
 POLL_FAILURES = 3
 
 
 class SupplyController:
-    """Owns the link to the supply and the timer that talks to it.
+    """Owns the power supply link and its 2 Hz poll timer.
 
-    loop    -- anything with ``later(seconds, fn)`` returning a handle with
-               ``cancel()``; the bench's event loop
-    changed -- called with no arguments whenever something below changed
-    status  -- called with ``(text, level)`` for the status bar
+    - `loop`: timer scheduler providing `later(seconds, fn)` with `.cancel()`.
+    - `changed()`: notified whenever UI-visible state changes.
+    - `status(text, level)`: reports operator messages to the status bar.
     """
 
     def __init__(self, loop, changed, status):
@@ -33,8 +29,7 @@ class SupplyController:
         self._changed = changed
         self.status = status
         self.supply = None
-        #: The last poll: ``reading``, ``output``, ``regulation``, ``trips``.
-        #: None with no supply, or before the first answer.
+        ## Latest poll dict (`reading`, `output`, `regulation`, `trips`), or `None`.
         self.state = None
         self._poll_failures = 0
         self._poll_handle = None
@@ -61,11 +56,7 @@ class SupplyController:
                                    or self.state["output"] is not False)
 
     def connect_to(self, path: str) -> bool:
-        """Open the supply at ``path``. Returns whether it answered.
-
-        The virtual supply goes through the same greeting as a real one, so a
-        test exercises the real handshake with only the wire replaced.
-        """
+        """Open the supply at `path` (`/dev/usbtmcN` or virtual ID), returning success."""
         if self.connected:
             self.disconnect_supply()
         try:

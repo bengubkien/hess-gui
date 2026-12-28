@@ -1,20 +1,23 @@
-"""The web front door: a password, the page, and a live feed of the bench.
+"""@brief HTTP server, password authentication, and SSE live feed.
+@ingroup server
 
 Standard library only, so the Raspberry Pi needs nothing installed beyond
-pyserial::
+`pyserial`:
 
-    GET  /login, POST /login   the password form; a session cookie on success
-    POST /logout
-    GET  /                     the page
-    GET  /events               live feed: "meta" once, then "state" on every
-                               change and "sample" up to 50 times a second
-    POST /api/<command>        one operator command, arguments as JSON
-    GET  /files/<name>         download a capture
-    GET  /static/<name>        the page's script and stylesheet
+@verbatim
+    GET  /login, POST /login   password form; sets session cookie on success
+    POST /logout               invalidates session cookie
+    GET  /                     operator web page
+    GET  /events               SSE feed: "meta" once, "state" on change,
+                               and "sample" up to 50 Hz
+    POST /api/<command>        one operator command, JSON object arguments
+    GET  /files/<name>         download a capture (.csv or .meta.json)
+    GET  /static/<name>        browser script and stylesheet
+@endverbatim
 
 The feed is Server-Sent Events rather than a WebSocket: to the server it is
 one long HTTP response, which the standard library serves as it stands, and
-the browser's EventSource reconnects on its own. Everything the browser sends
+the browser's `EventSource` reconnects on its own. Everything the browser sends
 is an ordinary POST.
 
 The password travels in the clear, like everything else on plain HTTP. That
@@ -38,22 +41,22 @@ from urllib.parse import parse_qs, urlsplit
 from gui.bench import meta
 
 WEB = Path(__file__).with_name("web")
-#: Spelled out rather than guessed: on Windows ``mimetypes`` reads the
-#: registry, which can call a script text/plain -- and with nosniff set the
-#: browser then refuses to run it.
+## Spelled out rather than guessed: on Windows `mimetypes` reads the
+## registry, which can call a script text/plain -- and with nosniff set the
+## browser then refuses to run it.
 STATIC = {"app.js": "text/javascript", "app.css": "text/css"}
-#: Reachable without a session: the form, and what it is styled with.
+## Reachable without a session: the form, and what it is styled with.
 PUBLIC = {"/login", "/static/app.css"}
 
 COOKIE = "hess_session"
 SESSION_S = 30 * 24 * 3600
 PBKDF2_ROUNDS = 200_000
-#: A wrong password costs this long, which is all the brute-force protection a
-#: lab subnet needs.
+## A wrong password costs this long, which is all the brute-force protection a
+## lab subnet needs.
 FAILED_LOGIN_S = 1.0
-#: How long the feed may sit with nothing new before it says so anyway. The
-#: write is what finds a browser that has gone: TCP_USER_TIMEOUT below turns
-#: unacknowledged data into an error after ten seconds.
+## How long the feed may sit with nothing new before it says so anyway. The
+## write is what finds a browser that has gone: TCP_USER_TIMEOUT below turns
+## unacknowledged data into an error after ten seconds.
 KEEPALIVE_S = 1.0
 FILE_NAME = re.compile(r"^[\w.\-]+\.(csv|meta\.json)$")
 MAX_BODY = 64 * 1024

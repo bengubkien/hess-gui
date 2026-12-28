@@ -1,21 +1,15 @@
-"""What goes in the port lists: real devices, labelled.
+"""@brief Serial port discovery and USB adapter friendly naming.
+@ingroup serial_protocol
 
-Run this module directly to print the identifiers of everything attached, which
-is how you fill in FRIENDLY_NAMES for a new adapter::
+Run directly to inspect attached VID/PID descriptors for `FRIENDLY_NAMES`:
 
+@verbatim
     python -m gui.serial_protocol.ports
-
-pyserial already leaves out the legacy ``/dev/ttyS*`` nodes Linux exposes
-whether or not a UART is behind them, and hands back full device paths, so
-what is listed here can be opened as it stands on every platform.
+@endverbatim
 """
 from serial.tools import list_ports
 
-#: (vendor id, product id) -> what to call the board in the UI.
-#:
-#: The USB descriptors name the bridge chip, not the thing it is soldered to,
-#: so "FT232R USB UART" is as close as the OS gets to "DE10-Lite". Add the ids
-#: of the adapter on the bench and the port list says the board name instead.
+## `(vid, pid)` -> human-readable device name shown in port selectors.
 FRIENDLY_NAMES = {
     (0x10c4, 0xea60): "DE10-Lite",   # Silicon Labs CP2102
     (0x067b, 0x2303): "IT8514B",     # Prolific PL2303 on the electronic load
@@ -23,12 +17,10 @@ FRIENDLY_NAMES = {
 
 
 def real_ports() -> list:
-    """``(label, device)`` for every device actually attached.
+    """Return `(label, device)` for every attached serial port.
 
-    The label is what the user sees; the device is what gets opened, so
-    renaming a board in the UI cannot change which device is addressed. Both
-    instruments pick from this one list, each with its own synthetic device
-    appended by the interface.
+    The label is shown in the UI while `device` is what gets opened, so
+    friendly names cannot alter device addressing.
     """
     out = []
     for info in sorted(list_ports.comports(), key=lambda p: p.device):
