@@ -35,6 +35,7 @@ HTML_OUTPUT            = html
 GENERATE_LATEX         = NO
 GENERATE_TREEVIEW      = YES
 SEARCHENGINE           = YES
+HAVE_DOT               = NO
 
 # Warnings (flag broken markup without forcing redundant boilerplate)
 QUIET                  = NO
