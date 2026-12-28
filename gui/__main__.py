@@ -23,6 +23,17 @@ from gui.flasher import Flasher
 from gui.server import App, Hub, hash_password, make_server
 
 
+def default_firmware_path(home: Path = None) -> Path:
+    """Default `.pof` path (`~/hess-regulation/boost.pof`), falling back to
+    `~/boost-fw/boost.pof` if an existing bench checkout uses that folder."""
+    base = Path.home() if home is None else Path(home)
+    primary = base / "hess-regulation" / "boost.pof"
+    legacy = base / "boost-fw" / "boost.pof"
+    if not primary.is_file() and legacy.is_file():
+        return legacy
+    return primary
+
+
 def main():
     parser = argparse.ArgumentParser(prog="python -m gui",
                                      description="HESS bench web interface")
@@ -32,12 +43,12 @@ def main():
                         help="password and captures (default: ~/hess)")
     parser.add_argument("--set-password", action="store_true",
                         help="choose the password and exit")
-    parser.add_argument("--firmware", type=Path,
-                        default=Path.home() / "boost-fw" / "boost.pof",
-                        help="image FLASH writes (default: ~/boost-fw/boost.pof)")
+    parser.add_argument("--firmware", type=Path, default=None,
+                        help="image FLASH writes (default: ~/hess-regulation/boost.pof)")
     parser.add_argument("--loader", default="openFPGALoader",
                         help="openFPGALoader program (default: on the PATH)")
     args = parser.parse_args()
+    firmware = args.firmware if args.firmware is not None else default_firmware_path()
     password_file = args.data / "password"
 
     if args.set_password:
@@ -56,7 +67,7 @@ def main():
 
     hub = Hub()
     bench = Bench(args.data / "captures", hub.publish,
-                  Flasher([args.loader], args.firmware))
+                  Flasher([args.loader], firmware))
     app = App(bench, hub, password_file.read_text())
     server = make_server(app, args.host, args.port)
 

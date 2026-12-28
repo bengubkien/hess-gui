@@ -1,7 +1,7 @@
 """The signal table, the packing plan, and the fixed-point decoding.
 
 These are the tests that pin the host side against the firmware. Several of the
-numbers here appear verbatim in ``boost-fw/tb/phase_1/tb_telemetry_planner.v``: if
+numbers here appear verbatim in ``hess-regulation/tb/phase_1/tb_telemetry_planner.v``: if
 one side's packing or divider changes without the other's, one of the two
 starts failing instead of the two quietly disagreeing about what a capture
 means.

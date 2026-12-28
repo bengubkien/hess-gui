@@ -4,7 +4,7 @@
 Each channel is a 12-bit ADC count and each conversion is affine, so a channel
 is defined by a slope and offset calibrated against bench reference
 instruments. Values match the `sfix32_En20` fixed-point constants used by the
-FPGA scalers in `boost-fw` (`adc_scaler.v`):
+FPGA scalers in `hess-regulation` (`adc_scaler.v`):
 `COEFF = gain_int / 2**20` (per ADC count), `OFFSET = offset_int / 2**20`.
 
 These functions are the single source of truth for the coefficients.

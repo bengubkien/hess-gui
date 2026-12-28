@@ -329,3 +329,22 @@ def test_a_supply_with_its_output_on_blocks_the_write(bench, tmp_path):
     assert "supply's output" in refused(bench, "flash", {"confirmed": True})
     bench.command("supply_output", {"on": False})
     assert flash_view(bench)["enabled"]
+
+
+def test_default_firmware_path_prefers_hess_regulation_with_legacy_fallback(tmp_path):
+    from gui.__main__ import default_firmware_path
+
+    # Neither checkout present -> points at hess-regulation.
+    assert default_firmware_path(tmp_path) == tmp_path / "hess-regulation" / "boost.pof"
+
+    # Existing legacy boost-fw checkout -> falls back seamlessly.
+    legacy = tmp_path / "boost-fw" / "boost.pof"
+    legacy.parent.mkdir()
+    legacy.write_bytes(b"pof")
+    assert default_firmware_path(tmp_path) == legacy
+
+    # hess-regulation takes precedence once present.
+    primary = tmp_path / "hess-regulation" / "boost.pof"
+    primary.parent.mkdir()
+    primary.write_bytes(b"pof")
+    assert default_firmware_path(tmp_path) == primary

@@ -1,7 +1,7 @@
 # hess-gui
 
 Web operator interface for a dual-boost hybrid energy storage system (HESS)
-test bench: a Terasic DE10-Lite FPGA running the companion `boost-fw` converter
+test bench: a Terasic DE10-Lite FPGA running the companion `hess-regulation` converter
 firmware, an ITECH IT8514B electronic load (RS-232, SCPI or 26-byte binary),
 and a UNI-T UDP5080-60 programmable power supply (Linux USBTMC / SCPI).
 
@@ -32,7 +32,7 @@ three connection cards.
 
 Options: `--host H` (default `0.0.0.0`), `--port N` (default `8080`),
 `--data DIR` (default `~/hess`, storing the PBKDF2 password hash and
-`captures/`), `--firmware POF` (default `~/boost-fw/boost.pof`), and
+`captures/`), `--firmware POF` (default `~/hess-regulation/boost.pof`), and
 `--loader PROGRAM` (`openFPGALoader` on `PATH`).
 
 ## Architecture
@@ -61,7 +61,7 @@ Browser(s)  <-- POST /api/<cmd> (JSON) ---+---> server.py (Auth + SSE Hub)
   `t[n] = n * divider / 250000` from the FPGA's hardware sampling divider
   (register `0x03`), never from jittery USB arrival times.
 - **Pinned wire contract:** Host framing and telemetry tables share CRC-16/MODBUS
-  and chunk-planner test vectors verbatim with `boost-fw`.
+  and chunk-planner test vectors verbatim with `hess-regulation`.
 
 ## Layout
 

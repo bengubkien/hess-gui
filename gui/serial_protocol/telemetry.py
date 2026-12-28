@@ -2,7 +2,7 @@
 @ingroup serial_protocol
 
 Authoritative host-side definition paired with `telemetry_planner.v` and
-`telemetry_sequencer.v` in `boost-fw`. Shared test cases in
+`telemetry_sequencer.v` in `hess-regulation`. Shared test cases in
 `tb_telemetry_planner.v` and `tests/test_telemetry.py` pin dividers and chunk
 layouts across both repositories.
 

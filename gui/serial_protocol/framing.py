@@ -2,7 +2,7 @@
 @ingroup serial_protocol
 
 Authoritative host-side definition paired with
-`boost-fw/src/rtl/communication/uart/uart_rx_decoder.v`. Both implementations
+`hess-regulation/src/rtl/communication/uart/uart_rx_decoder.v`. Both implementations
 are pinned against each other by `CRC_VECTORS`, duplicated verbatim in
 `tb_crc16.v`.
 
@@ -121,7 +121,7 @@ PROTOCOL_VERSION = 3
 CONFIG_MASK = 0xFFFF
 
 
-## Whether firmware instantiates `adaptive_law`; kept in step with `boost-fw`.
+## Whether firmware instantiates `adaptive_law`; kept in step with `hess-regulation`.
 ADAPTIVE_LAW_BUILT = True
 
 
@@ -151,7 +151,7 @@ def crc16(data: bytes) -> int:
 
 
 ## Shared `(payload_bytes, expected_crc)` test vectors duplicated verbatim in
-## `boost-fw/tb/phase_1/tb_crc16.v`.
+## `hess-regulation/tb/phase_1/tb_crc16.v`.
 CRC_VECTORS = (
     # write 0x04 to the control configuration word
     (bytes([0xAA, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04]), 0x1811),

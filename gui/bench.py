@@ -80,7 +80,7 @@ _SUPERCAPACITOR = "Converter 2 · Supercapacitor"
 # The two converters are not interchangeable and the bits are not symmetric --
 # gain scheduling exists on converter 2 only. Converter 2 is the
 # supercapacitor side: i_sc inside, the bus outside. Converter 1 is the
-# battery side: i_bat inside, v_sc outside. See boost-fw control_subsystem.v.
+# battery side: i_bat inside, v_sc outside. See hess-regulation control_subsystem.v.
 #
 # Each group is (caption, signal path, rows); each row is (flag, checkbox
 # text, status-bar chip, tooltip).
